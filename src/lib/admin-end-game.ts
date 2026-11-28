@@ -258,7 +258,9 @@ export async function adminEndGame(
   // finished game, so the rounds are closed (and a Two Truths round revealed) once more now that the finish is committed.
   // The first pass leaves the game endable on failure; here the game is already finished, so a failure is surfaced for an
   // operator and the finish-bound cleanup (Play Again, a repeat) repairs it.
-  const after = await finishGameRounds(supabase, gameId, gameType, new Date().toISOString())
+  // Bound to the finish THIS request wrote (finished_at = now): Play Again may already have reopened the game, and a replay's
+  // own rounds are never closed (or revealed) by this pass.
+  const after = await finishGameRounds(supabase, gameId, gameType, now, now)
   if (after.error)
     console.error(`admin-end-game: closing the rounds after the finish failed for ${gameId}`, after.error)
   return { error: null, won: true }

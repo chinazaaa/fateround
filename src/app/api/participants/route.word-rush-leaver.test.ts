@@ -11,6 +11,9 @@ vi.mock('server-only', () => ({}))
 const PARTICIPANT_ID = '22222222-2222-4222-8222-222222222222'
 const LEAVER = 'leaver-player'
 const writes: string[] = []
+/** The filters of every participants delete: it must name the requested participant by id. */
+const deleted: Array<Record<string, unknown>> = []
+let failPlayers: 'link' | 'name' | false = false
 const leaves: Array<{ gameId: string; playerId: string }> = []
 let outcome: { status: string; [k: string]: unknown } = { status: 'deleted' }
 let gameType = 'word_rush'
@@ -25,10 +28,18 @@ vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
 const resolvers = new Proxy({} as Record<string, never>, {
   get: (_t, table: string) => (call: { op: string; filters: Record<string, unknown> }) => {
     if (call.op !== 'select') writes.push(`${table}:${call.op}`)
+    if (call.op === 'delete' && table === 'participants') deleted.push(call.filters)
     if (table === 'games')
       return { data: gameRow({ status: 'waiting', game_type: gameType, participant_mode: 'joiners' }), error: null }
     if (table === 'participants') return { data: { id: PARTICIPANT_ID, game_id: 'ABCD', name: 'Leaver' }, error: null }
     if (table === 'players') {
+      // The failing lookup: the one by link (it filters on participant_id) or the one by name.
+      const isLink = call.filters.participant_id !== undefined
+      if ((failPlayers === 'link' && isLink) || (failPlayers === 'name' && !isLink)) {
+        return { data: null, error: { message: 'players read failed' } }
+      }
+      // (a link lookup that finds nothing, so the name lookup runs)
+      if (failPlayers === 'name' && isLink) return { data: null, error: null }
       // The seat is linked to the participant but its NAME has diverged (a rename that only updated one of them): only the
       // link finds it.
       if (divergedName)
@@ -55,6 +66,8 @@ beforeEach(() => {
   outcome = { status: 'deleted' }
   gameType = 'word_rush'
   divergedName = false
+  failPlayers = false
+  deleted.length = 0
 })
 
 const call = () =>
@@ -106,6 +119,25 @@ describe('DELETE /api/participants on a Word Rush joiners game', () => {
     const res = await call()
     expect(res.status).toBe(500)
     expect(writes).toEqual([])
+  })
+
+  it.each(['link', 'name'] as const)(
+    'a failed %s lookup is an error, never "no seat": nothing is deleted',
+    async (which) => {
+      failPlayers = which
+      const res = await call()
+      expect(res.status).toBe(500)
+      expect(writes).toEqual([])
+    }
+  )
+
+  it('another game type deletes the REQUESTED participant by id even when the seat name diverged', async () => {
+    gameType = 'trivia'
+    divergedName = true
+    const res = await call()
+    expect(res.status).toBe(200)
+    expect(deleted).toEqual([expect.objectContaining({ id: PARTICIPANT_ID })])
+    expect(deleted[0]).not.toHaveProperty('name')
   })
 
   it('another game type still deletes the pair directly', async () => {

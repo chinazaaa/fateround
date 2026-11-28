@@ -585,12 +585,12 @@ select pg_temp.assert_eq('17e not callable by clients', has_function_privilege('
 select pg_temp.assert_eq('17d host-leave removal locks FOR UPDATE',
   pg_get_functiondef('public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean)'::regprocedure) ~* 'if p_host_leave or p_participant_name is not null then\s+select \* into v_game from public.games where id = upper\(p_game_id\) for update;', true);
 select pg_temp.assert_eq('17d the Word Rush removal locks the games row FOR UPDATE at every stage (host-alone finish; joiners participant delete)',
-  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)'::regprocedure) ~* 'select \* into v_game from public.games where id = upper\(p_game_id\) for update;\s+if not found', true);
+  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure) ~* 'select \* into v_game from public.games where id = upper\(p_game_id\) for update;\s+if not found', true);
 select pg_temp.assert_eq('17d the Word Rush function takes the session row lock AFTER the games row (the established order)',
-  position('word_rush_sessions where game_id = v_game.id for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)'::regprocedure))
-    > position('from public.games where id = upper(p_game_id) for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)'::regprocedure))
-  and position('from public.games where id = upper(p_game_id) for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)'::regprocedure)) > 0, true);
-select pg_temp.assert_eq('19 service role only', has_function_privilege('anon', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)', 'execute') or has_function_privilege('authenticated', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)', 'execute'), false);
+  position('word_rush_sessions where game_id = v_game.id for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure))
+    > position('from public.games where id = upper(p_game_id) for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure))
+  and position('from public.games where id = upper(p_game_id) for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure)) > 0, true);
+select pg_temp.assert_eq('19 service role only', has_function_privilege('anon', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)', 'execute') or has_function_privilege('authenticated', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)', 'execute'), false);
 select pg_temp.assert_eq('17d activation stamps started_at with clock_timestamp()',
   pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure) ~* 'clock_timestamp\(\) - statement_timestamp\(\)', true);
 select pg_temp.assert_eq('17d no function of this change takes the transaction-start time for an event',
@@ -811,7 +811,7 @@ select pg_temp.assert_eq('17 both delete exactly the locked rows, never by name 
      and pg_get_functiondef(oid) ~* 'delete from public.participants where id = any \(coalesce\(v_name_ids'
      and pg_get_functiondef(oid) !~* 'delete from public.participants where game_id = [^;]* and name = '), 2::bigint);
 select pg_temp.assert_eq('17 word_rush_remove_player locks the counted participants',
-  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)'::regprocedure) ~* 'pt\.name = v_name[^;]*for update', true);
+  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure) ~* 'pt\.name = v_name[^;]*for update', true);
 
 -- The finish transaction records the bookkeeping marker, bound to its own finished_at, for EVERY finish path (the route resumes
 -- it on the first answer and on a retry whose answer reports finished_now = false), and a repeat never rewrites it.
@@ -862,6 +862,22 @@ update public.players set name = 'Dup' where id = pg_temp.late('STU');
 select pg_temp.assert_eq('8 (Word Rush) the unlinked seat leaves a lobby: deleted, not ambiguous', public.word_rush_remove_player('STU', pg_temp.late('STU'))->>'status', 'deleted');
 select pg_temp.assert_eq('8 (Word Rush) ...only the unreferenced participant went, the linked one stays',
   (select count(*) from public.participants where id = (select free from nf2))::text || ':' || (select count(*) from public.participants where id = (select linked from nf2))::text, '0:1');
+
+-- 7/4. The delete stage is bound to the session the runner reconciled: another session's record is left alone.
+select pg_temp.remk('STU', 'active');
+insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, roster, leavers)
+  values ('19191919-0000-4000-8000-000000001915', 'STU', 'individual', 'automatic', 1, 3, 60, 'playing', array[pg_temp.early('STU')], array[pg_temp.late('STU')]);
+select pg_temp.assert_eq('7 a stale runner (another session): session_changed', public.word_rush_remove_player('STU', pg_temp.late('STU'), 'delete', p_session_id => '19191919-0000-4000-8000-0000000000ff')->>'status', 'session_changed');
+select pg_temp.assert_eq('7 ...the seat is untouched', (select count(*) from public.players where id = pg_temp.late('STU')), 1::bigint);
+select pg_temp.assert_eq('7 ...and the new record is left to its own runner', (select leavers from public.word_rush_sessions where game_id = 'STU'), array[pg_temp.late('STU')]);
+select pg_temp.assert_eq('7 the matching session completes normally', public.word_rush_remove_player('STU', pg_temp.late('STU'), 'delete', p_session_id => '19191919-0000-4000-8000-000000001915')->>'status', 'deleted');
+select pg_temp.assert_eq('7 a session id with NO session at all is also a mismatch', public.word_rush_remove_player('STU', pg_temp.early('STU'), 'delete', p_session_id => '19191919-0000-4000-8000-0000000000ee')->>'status', 'session_changed');
+
+-- 8. The pending round is locked in its own statement before the start time is computed.
+select pg_temp.assert_eq('8 the round is locked BEFORE the update computes started_at',
+  position('perform 1 from public.rounds' in pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure)) > 0
+  and position('perform 1 from public.rounds' in pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure))
+    < position('started_at = coalesce' in pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure)), true);
 
 -- 9. A leave for a seat that is already GONE records nothing (and retires a record whose seat is gone).
 select pg_temp.remk('STU', 'active');

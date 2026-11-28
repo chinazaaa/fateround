@@ -664,7 +664,7 @@ create trigger word_rush_detach_seat_before_delete
 -- crash can strand: the decision is a function of the current session (a round ends iff it can no longer be played), so
 -- any runner re-derives it, and the seat deletion is derived from the leavers list.
 -- Statuses: game_missing | left | deleted | host_ended | participant_ambiguous | game_finished | bookkeeping_owed |
---           finalizing | not_left
+--           finalizing | not_left | session_changed
 create or replace function public.word_rush_remove_player(
   p_game_id text,
   p_player_id uuid,
@@ -672,7 +672,12 @@ create or replace function public.word_rush_remove_player(
   p_host_leave boolean default false,
   p_sessions_played integer default null,
   p_track_bookkeeping boolean default true,
-  p_session_started_at timestamptz default null
+  p_session_started_at timestamptz default null,
+  -- The word_rush_sessions row (its uuid) the CALLER inspected / reconciled. A Play Again reuses the game id and can reuse turn
+  -- indexes, so a runner that was paused across a replay must not complete, on the new session's record, what it decided for
+  -- the old one: a mismatch answers `session_changed` before anything is read or written (the new record is left to the runner
+  -- that reconciles it). NULL: no binding (the leave stage, whose caller has no session yet).
+  p_session_id uuid default null
 )
 returns jsonb
 language plpgsql
@@ -703,6 +708,9 @@ begin
   end if;
   select * into v_session from public.word_rush_sessions where game_id = v_game.id for update;
   v_has_session := found;
+  if p_session_id is not null and (not v_has_session or v_session.id <> p_session_id) then
+    return jsonb_build_object('status', 'session_changed');
+  end if;
   v_in_leavers := v_has_session and p_player_id = any (v_session.leavers);
   select participant_id, name, true into v_participant_id, v_name, v_seat from public.players
     where id = p_player_id and game_id = v_game.id;
@@ -857,8 +865,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz) from public, anon, authenticated;
-grant execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz) to service_role;
+revoke execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid) from public, anon, authenticated;
+grant execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid) to service_role;
 
 
 
@@ -916,6 +924,11 @@ begin
   if v_pointer is not null and p_round_number < v_pointer then
     return jsonb_build_object('status', 'stale_round');
   end if;
+  -- The pending round is locked in its own statement FIRST, so a wait on a lock somebody else holds on it happens before the start
+  -- time below is computed (and counts against the lock wait added to the application time), not after.
+  perform 1 from public.rounds
+    where id = p_round_id and game_id = upper(p_game_id) and status = 'pending'
+    for no key update;
   update public.rounds
     -- clock_timestamp(): the round starts when it is activated, not when this transaction began waiting for the games lock.
     set status = 'active',

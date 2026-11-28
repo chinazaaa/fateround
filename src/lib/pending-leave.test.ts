@@ -260,6 +260,14 @@ describe('completePendingFinishedLeave: Word Rush (a player who LEFT a finished 
   const rpcCalls: Array<{ fn: string; args: unknown }> = []
   const client = (answer: { data?: unknown; error?: { message: string } | null }) =>
     ({
+      // The session the request found (its uuid binds the delete stage).
+      from: () => {
+        const q: Record<string, unknown> = {}
+        q.select = () => q
+        q.eq = () => q
+        q.maybeSingle = async () => ({ data: { id: 'S-1' }, error: null })
+        return q
+      },
       rpc: async (fn: string, args: unknown) => {
         rpcCalls.push({ fn, args })
         return { data: answer.data ?? null, error: answer.error ?? null }
@@ -270,7 +278,10 @@ describe('completePendingFinishedLeave: Word Rush (a player who LEFT a finished 
     rpcCalls.length = 0
     await completePendingFinishedLeave(client({ data: { status: 'deleted' } }), 'word_rush', 'G', 'a', 'Ann')
     expect(rpcCalls).toEqual([
-      { fn: 'word_rush_remove_player', args: { p_game_id: 'G', p_player_id: 'a', p_stage: 'delete' } },
+      {
+        fn: 'word_rush_remove_player',
+        args: { p_game_id: 'G', p_player_id: 'a', p_stage: 'delete', p_session_id: 'S-1' },
+      },
     ])
   })
 

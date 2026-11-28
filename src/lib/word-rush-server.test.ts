@@ -347,6 +347,11 @@ describe('individual round finalization is resumable', () => {
             return q
           }
         }
+        // `.filter(col, 'is' | 'eq', value)`: the same as the shorthand of that operator.
+        q.filter = (col: string, op: string, val: unknown) => {
+          filters.push({ method: op === 'is' ? 'is' : 'eq', col, val })
+          return q
+        }
         let listMode = false
         for (const m of ['select', 'not', 'order']) q[m] = () => q
         q.limit = () => {

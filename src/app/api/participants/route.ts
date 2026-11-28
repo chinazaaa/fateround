@@ -198,14 +198,18 @@ export async function DELETE(req: NextRequest) {
     // The seat is found by its LINK (participant_id): the names of a seat and its participant can diverge (a rename that
     // updated one of them only), and a name lookup would then miss the seat and delete just the participant. Only a seat with
     // no link at all is matched by name.
-    const { data: byLink } = await supabase
+    const { data: byLink, error: byLinkError } = await supabase
       .from('players')
       .select('id, name')
       .eq('game_id', auth.id)
       .eq('participant_id', participant.id)
       .maybeSingle()
-    const { data: linkedPlayer } = byLink
-      ? { data: byLink }
+    // A failed lookup is NOT "no seat": the participant-only delete below would then leave a seat behind and report success.
+    if (byLinkError) {
+      return NextResponse.json({ error: internalErrorMessage('participants', byLinkError) }, { status: 500 })
+    }
+    const { data: linkedPlayer, error: byNameError } = byLink
+      ? { data: byLink, error: null }
       : await supabase
           .from('players')
           .select('id, name')
@@ -213,6 +217,9 @@ export async function DELETE(req: NextRequest) {
           .eq('name', participant.name)
           .is('participant_id', null)
           .maybeSingle()
+    if (byNameError) {
+      return NextResponse.json({ error: internalErrorMessage('participants', byNameError) }, { status: 500 })
+    }
 
     if (linkedPlayer) {
       // Word Rush: the seat of a player who is leaving (or has left) belongs to word_rush_remove_player, which decides under the
@@ -234,7 +241,10 @@ export async function DELETE(req: NextRequest) {
             return NextResponse.json({ error: left.error }, { status: 500 })
         }
       }
-      await deleteJoinerPair(getSupabaseAdmin(), auth.id, linkedPlayer)
+      // The participant the host asked for goes by its id (never by the seat's name, which may have diverged).
+      const pair = await deleteJoinerPair(getSupabaseAdmin(), auth.id, linkedPlayer, participant.id)
+      if (pair.error)
+        return NextResponse.json({ error: internalErrorMessage('participants', pair.error) }, { status: 500 })
       return NextResponse.json({ success: true })
     }
   }

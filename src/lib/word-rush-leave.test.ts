@@ -30,6 +30,8 @@ import {
   ensureWordRushGameFinalized,
   leaveWordRushPlayer,
   processWordRushAdvance,
+  processWordRushExpireTurn,
+  processWordRushSubmit,
   processWordRushPrompt,
   resumeWordRushFinalization,
   reconcileWordRushRound,
@@ -91,8 +93,12 @@ function fake(
     teamRows?: Fake['teamRows']
     failMarkerQuery?: boolean
     failTeamRows?: boolean
+    /** The ids of the seats that exist: a `players` read-back answers by game AND player id (default: every seat exists). */
+    seatsPresent?: string[]
     /** Successive reads of the session row (the last one repeats), instead of the one `session`. */
     sessionReads?: Array<Record<string, unknown>>
+    /** Outcomes of successive session UPDATE claims (the last repeats); default: every claim wins. */
+    claimSequence?: boolean[]
   } = {}
 ): Fake {
   const out: Fake = {
@@ -103,6 +109,7 @@ function fake(
     events: [],
   }
   let sessionReads = 0
+  let claimIndex = 0
   out.client = {
     rpc: async (fn: string, args: Record<string, unknown>) => {
       out.rpcCalls.push({ fn, args })
@@ -119,6 +126,11 @@ function fake(
           get: (_t, prop) => {
             if (prop === 'maybeSingle')
               return async () => {
+                if (table === 'players' && opts.seatsPresent) {
+                  const id = filters.find(([k]) => k === 'id')?.[1] as string | undefined
+                  const gid = filters.find(([k]) => k === 'game_id')?.[1]
+                  return { data: gid === 'GAME' && id && opts.seatsPresent.includes(id) ? { id } : null, error: null }
+                }
                 if (table === 'word_rush_sessions' && opts.sessionReads) {
                   return {
                     data: opts.sessionReads[Math.min(sessionReads++, opts.sessionReads.length - 1)],
@@ -149,6 +161,12 @@ function fake(
                 filters.push([k, 'not'])
                 return api
               }
+            // `.filter(col, op, value)`: recorded as [col, value] for `eq` and `is` alike.
+            if (prop === 'filter')
+              return (k: string, _op: string, v: unknown) => {
+                filters.push([k, v])
+                return api
+              }
             if (prop === 'eq' || prop === 'is' || prop === 'in')
               return (k: string, v: unknown) => {
                 filters.push([k, v])
@@ -162,11 +180,13 @@ function fake(
               }
             if (prop === 'then')
               return (resolve: (v: unknown) => void) => {
-                if (updating)
-                  return resolve({
-                    data: table === 'word_rush_sessions' && opts.claimWins !== false ? [{ id: 'S-1' }] : [],
-                    error: null,
-                  })
+                if (updating) {
+                  const wins =
+                    table === 'word_rush_sessions' && opts.claimSequence
+                      ? opts.claimSequence[Math.min(claimIndex++, opts.claimSequence.length - 1)]
+                      : opts.claimWins !== false
+                  return resolve({ data: table === 'word_rush_sessions' && wins ? [{ id: 'S-1' }] : [], error: null })
+                }
                 if (table === 'word_rush_answers') {
                   return resolve(
                     opts.failAnswers
@@ -289,8 +309,8 @@ describe('completeWordRushLeaves: every recorded leaver is completed by the data
     const result = await completeWordRushLeaves(f.client, 'GAME')
     expect(result.statuses).toEqual({ b: 'deleted', c: 'bookkeeping_owed' })
     expect(f.rpcCalls.map((c) => c.args)).toEqual([
-      { p_game_id: 'GAME', p_player_id: 'b', p_stage: 'delete' },
-      { p_game_id: 'GAME', p_player_id: 'c', p_stage: 'delete' },
+      { p_game_id: 'GAME', p_player_id: 'b', p_stage: 'delete', p_session_id: 'S-1' },
+      { p_game_id: 'GAME', p_player_id: 'c', p_stage: 'delete', p_session_id: 'S-1' },
     ])
   })
 
@@ -314,7 +334,7 @@ describe('completeWordRushLeaves: every recorded leaver is completed by the data
   it('the recorded leavers are READ first, then the round is closed, then the seats are deleted (the order is the contract)', async () => {
     const f = fake(baseSession(), { rpc: () => ({ data: { status: 'deleted' } }) })
     await completeWordRushLeaves(f.client, 'GAME')
-    const read = f.events.indexOf('select:word_rush_sessions:leavers')
+    const read = f.events.indexOf('select:word_rush_sessions:id, leavers')
     // The round-closing update recorded for THIS fixture (nobody but the setter is left, so the round must be closed).
     const closed = f.events.indexOf('update:word_rush_sessions:finished')
     const firstDelete = f.events.indexOf('rpc:word_rush_remove_player:delete')
@@ -652,8 +672,17 @@ describe('review 6098178725', () => {
 
   it('a leave another runner already completed: a seat the database KEPT is not reported as deleted', async () => {
     // b is no longer in the recorded list (the finish with a reason dropped it) but the seat is still there.
-    const kept = fake(baseSession({ roster: ['a', 'd'], leavers: [] }), { rpc: () => ({ data: { status: 'left' } }) })
+    const kept = fake(baseSession({ roster: ['a', 'd'], leavers: [] }), {
+      rpc: () => ({ data: { status: 'left' } }),
+      seatsPresent: ['b'],
+    })
     expect(await leaveWordRushPlayer(kept.client, 'GAME', 'b')).toEqual({ status: 'game_finished' })
+    // ...while a seat another runner really deleted is `deleted` (the read-back is by game AND player id).
+    const gone = fake(baseSession({ roster: ['a', 'd'], leavers: [] }), {
+      rpc: () => ({ data: { status: 'left' } }),
+      seatsPresent: ['someone-else'],
+    })
+    expect(await leaveWordRushPlayer(gone.client, 'GAME', 'b')).toEqual({ status: 'deleted' })
   })
 
   it('a host whose seat deletion became a host-alone finish is reported to its own request, which owes the work', async () => {
@@ -752,6 +781,57 @@ describe('review 6098178725', () => {
         { failTeamRows: true }
       )
       const result = await processWordRushAdvance(f.client, 'GAME')
+      expect(result.internal).toBe(true)
+      expect(f.updates).toEqual([])
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('a runner paused across a replay decides nothing for the NEW session (the round decision is bound to the captured session)', async () => {
+    const f = fake(baseSession({ id: 'S-new' }))
+    expect(await reconcileWordRushRound(f.client, 'GAME', 'S-old')).toEqual({})
+    expect(f.updates).toEqual([])
+    // ...while the session it captured is decided as usual.
+    const same = fake(baseSession())
+    expect(await reconcileWordRushRound(same.client, 'GAME', 'S-1')).toMatchObject({ finished: true })
+  })
+
+  it('a round close that lost because the prompt SETTER changed re-decides once and records the new setter', async () => {
+    const f = fake(null, {
+      sessionReads: [
+        baseSession({ roster: ['a', 'c'], leavers: [], prompt_setter_player_id: 'a' }),
+        baseSession({ roster: ['b', 'c'], leavers: ['a'], prompt_setter_player_id: 'b', phase: 'playing' }),
+      ],
+      claimSequence: [false, true],
+    })
+    await processWordRushExpireTurn(f.client, 'GAME')
+    const claims = f.updates.filter((u) => u.patch.round_finalize)
+    expect(claims).toHaveLength(2)
+    expect(claims[0].filters).toContainEqual(['prompt_setter_player_id', 'a'])
+    expect(claims[1].filters).toContainEqual(['prompt_setter_player_id', 'b'])
+    expect(claims[1].patch.round_finalize).toMatchObject({ setter_id: 'b' })
+  })
+
+  it('an unreadable team read on submit is the endpoint JSON error (internal), not a throw, and nothing is written', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const f = fake(baseSession({ mode: 'team', phase: 'playing', leavers: [], roster: ['a', 'c'] }), {
+        failTeamRows: true,
+      })
+      const result = await processWordRushSubmit(f.client, 'GAME', 'c', 'cat')
+      expect(result.internal).toBe(true)
+      expect(f.updates).toEqual([])
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('...and the same when ending a team turn', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const f = fake(baseSession({ mode: 'team', leavers: [], roster: ['a', 'c'] }), { failTeamRows: true })
+      const result = await processWordRushExpireTurn(f.client, 'GAME')
       expect(result.internal).toBe(true)
       expect(f.updates).toEqual([])
     } finally {

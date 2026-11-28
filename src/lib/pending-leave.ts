@@ -65,17 +65,27 @@ export async function completePendingFinishedLeave(
   // Word Rush: a player who LEFT is recorded on the session (word_rush_remove_player); the seat of one who left a naturally
   // finished game is deleted once the game's bookkeeping no longer reads it. Decided in the database under the game lock.
   if (isWordRushGame(gameType)) {
+    // Bound to the session this request found: a Play Again may have replaced it, and the delete stage must then leave the new
+    // session's record to the runner that reconciles it (an unreadable session binds nothing, and the stage still checks the record).
+    const { data: sessionRow, error: sessionError } = await supabase
+      .from('word_rush_sessions')
+      .select('id')
+      .eq('game_id', gameId)
+      .maybeSingle()
+    if (sessionError) return fail('word-rush', sessionError)
+    const sessionId = (sessionRow as { id?: string } | null)?.id
     const { data, error } = await supabase.rpc('word_rush_remove_player', {
       p_game_id: gameId,
       p_player_id: playerId,
       p_stage: 'delete',
+      ...(sessionId ? { p_session_id: sessionId } : {}),
     })
     if (error) return fail('word-rush', error, true)
     const status = (data as { status?: string } | null)?.status
     if (status === 'deleted') return { error: null }
     // The leave is recorded but the finish's bookkeeping (or the round's owed effects) still reads the leaver's rows: a
     // retained seat is not the same thing. Retryable, and nothing was attempted.
-    if (status === 'bookkeeping_owed' || status === 'finalizing') {
+    if (status === 'bookkeeping_owed' || status === 'finalizing' || status === 'session_changed') {
       return {
         error: 'Your leave is waiting for the game results to finish saving — try again in a moment',
         status: 409,

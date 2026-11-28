@@ -501,7 +501,13 @@ export async function processWordRushSubmit(
   if (session.phase !== 'playing') return { error: 'Not accepting answers right now' }
   if (!session.start_letter || !session.end_letter) return { error: 'No active prompt' }
 
-  const teamRows = await loadTeamRows(supabase, gameId)
+  let teamRows: Awaited<ReturnType<typeof loadTeamRows>>
+  try {
+    teamRows = await loadTeamRows(supabase, gameId)
+  } catch (err) {
+    // Nothing was written: a retryable internal failure (the endpoint's JSON error), never an unhandled throw.
+    return internalFailure('word-rush:submit:teams', err)
+  }
   const mine = teamRows.find((r) => r.player_id === playerId)
   if (!mine) return { error: 'You are not in this game' }
 
@@ -652,7 +658,12 @@ async function endTeamTurn(
 
   const teamScore = count ?? 0
   const finishedRound = session.current_round
-  const teamRows = await loadTeamRows(supabase, gameId)
+  let teamRows: Awaited<ReturnType<typeof loadTeamRows>>
+  try {
+    teamRows = await loadTeamRows(supabase, gameId)
+  } catch (err) {
+    return internalFailure('word-rush:end-team-turn:teams', err)
+  }
 
   // Skip any team that can no longer field a turn; once at most one team can
   // still play, the game is decided.
@@ -714,7 +725,8 @@ async function endTeamTurn(
 async function endIndividualRound(
   supabase: SupabaseClient,
   gameId: string,
-  session: WordRushSession
+  session: WordRushSession,
+  retry = false
 ): Promise<{ error?: string; internal?: boolean; finished?: boolean }> {
   const { data: correctGuesses, error: guessesError } = await supabase
     .from('word_rush_answers')
@@ -790,12 +802,32 @@ async function endIndividualRound(
     .eq('id', session.id)
     .eq('turn_index', session.turn_index)
     .in('phase', ['playing', 'awaiting_prompt'])
+    // ...and to the setter whose prompt this close observed: the marker records THAT setter for the mirror points, so a setter
+    // who changed meanwhile (the setter left and another opened the prompt) must not be credited to the old one.
+    .filter('prompt_setter_player_id', setterId === null ? 'is' : 'eq', setterId === null ? null : setterId)
     // Never overwrite a previous round's still-owed effects (loadSession resumes them first).
     .is('round_finalize', null)
     .select('id')
 
   if (error) return internalFailure('word-rush:end-individual-round', error)
-  if (!claimed?.length) return {}
+  if (!claimed?.length) {
+    // Lost: either another request closed the round (nothing left to do) or the setter changed under this close: re-decide
+    // ONCE from the current session, so the marker names the setter who really set the prompt.
+    if (!retry) {
+      const { session: now } = await loadSession(supabase, gameId)
+      if (
+        now &&
+        now.id === session.id &&
+        now.turn_index === session.turn_index &&
+        now.status !== 'finished' &&
+        (now.phase === 'playing' || now.phase === 'awaiting_prompt') &&
+        now.prompt_setter_player_id !== session.prompt_setter_player_id
+      ) {
+        return endIndividualRound(supabase, gameId, now, true)
+      }
+    }
+    return {}
+  }
 
   // Answer admission checks the phase under a row lock, so once the claim has landed no new answer
   // can be admitted: finalization reads the final answer set. It is safe to fail from here on — the
@@ -1104,12 +1136,15 @@ export async function processWordRushAdvance(
  */
 export async function reconcileWordRushRound(
   supabase: SupabaseClient,
-  gameId: string
+  gameId: string,
+  /** The session (uuid) the caller captured its leavers from: a replacement session is another runner's to reconcile. */
+  expectedSessionId?: string
 ): Promise<{ error?: string; internal?: boolean; finished?: boolean }> {
   try {
     const { session, error, internal } = await loadSession(supabase, gameId)
     if (error) return { error, internal }
     if (!session || session.status === 'finished') return {}
+    if (expectedSessionId && session.id !== expectedSessionId) return {}
     if (session.phase !== 'playing' && session.phase !== 'awaiting_prompt') return {}
 
     if (session.mode === 'individual') {
@@ -1150,6 +1185,7 @@ export type WordRushLeaveStatus =
   | 'host_ended'
   | 'participant_ambiguous'
   | 'not_left'
+  | 'session_changed'
   | 'game_missing'
 
 /**
@@ -1176,18 +1212,23 @@ export async function completeWordRushLeaves(
   const hostEnded: Record<string, string> = {}
   const { data, error } = await supabase
     .from('word_rush_sessions')
-    .select('leavers')
+    .select('id, leavers')
     .eq('game_id', gameId)
     .maybeSingle()
   if (error) return { ...internalFailure('word-rush:complete-leaves:read', error), statuses, hostEnded }
-  const leavers = [...(((data as { leavers?: string[] | null } | null)?.leavers ?? []) as string[])]
-  const decided = await reconcileWordRushRound(supabase, gameId)
+  const captured = data as { id?: string; leavers?: string[] | null } | null
+  const leavers = [...(captured?.leavers ?? [])]
+  // Everything below is bound to THIS session: the round decision, and (under the database lock) each seat deletion. A replay
+  // that replaced it while this runner was paused leaves the new session's record to the runner that reconciles it.
+  const sessionId = captured?.id
+  const decided = await reconcileWordRushRound(supabase, gameId, sessionId)
   if (decided.error) return { error: decided.error, internal: decided.internal, statuses, hostEnded }
   for (const playerId of leavers) {
     const { data: answer, error: deleteError } = await supabase.rpc('word_rush_remove_player', {
       p_game_id: gameId,
       p_player_id: playerId,
       p_stage: 'delete',
+      ...(sessionId ? { p_session_id: sessionId } : {}),
     })
     if (deleteError) return { ...internalFailure('word-rush:complete-leaves:delete', deleteError), statuses, hostEnded }
     const result = answer as { status?: string; settled?: DeferredHostSettle; finished_at?: string } | null

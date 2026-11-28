@@ -304,17 +304,18 @@ export async function findJoinerParticipant(supabase: SupabaseClient, gameId: st
 export async function deleteJoinerPair(
   supabase: SupabaseClient,
   gameId: string,
-  player: { id: string; name: string }
+  player: { id: string; name: string },
+  /** The participant to delete, by id. Without it the seat's name picks it (the seat and its participant may have diverged). */
+  participantId?: string
 ): Promise<{ error: string | null }> {
   // Surface either failure instead of swallowing it — otherwise the caller reports
   // success while a row lingers, and the player reappears on the next reload.
   // Delete the participant first (a player row may FK-reference it); bail before
   // touching players if it fails, so we don't half-remove the pair.
-  const { error: participantError } = await supabase
-    .from('participants')
-    .delete()
-    .eq('game_id', gameId)
-    .eq('name', player.name)
+  const participants = supabase.from('participants').delete().eq('game_id', gameId)
+  const { error: participantError } = await (participantId
+    ? participants.eq('id', participantId)
+    : participants.eq('name', player.name))
   if (participantError) return { error: participantError.message }
   const { error } = await supabase.from('players').delete().eq('id', player.id)
   if (error) return { error: error.message }

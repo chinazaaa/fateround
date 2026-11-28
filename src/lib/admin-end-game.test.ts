@@ -163,6 +163,9 @@ describe('adminEndGame — finish outcome propagation', () => {
     })
     expect(beforeFinish).toBe(1)
     expect(recorded.roundUpdates).toBe(2)
+    // The second pass is bound to the finish this request wrote (the first is the plain close of an active game).
+    expect(recorded.roundBounds).toHaveLength(1)
+    expect(recorded.roundBounds[0]).toBe(markGameFinished.mock.calls[0][2])
   })
 
   it('a lost finish does not close anything a second time', async () => {

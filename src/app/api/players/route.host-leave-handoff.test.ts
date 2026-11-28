@@ -1869,8 +1869,12 @@ describe('DELETE /api/players: a Word Rush leave is ONE durable database step, n
     Object.assign(tables.games[0], { host_player_id: HOST_PID })
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active' }]
     wordRush.outcome = { status: 'host_ended', finishedAt: FINISHED_AT }
-    wordRush.onLeave = () =>
+    // The other player is still eligible at the end check; they have left by the time the database function looks (it only
+    // finishes a game whose host is alone).
+    wordRush.onLeave = () => {
+      tables.players = tables.players.filter((p) => p.id === HOST_PID)
       Object.assign(tables.games[0], { status: 'finished', finished_at: FINISHED_AT, result_reason: 'host_ended' })
+    }
     const res = await leave()
     expect(res.status).toBe(200)
     expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
@@ -1885,8 +1889,12 @@ describe('DELETE /api/players: a Word Rush leave is ONE durable database step, n
     Object.assign(tables.games[0], { host_player_id: HOST_PID })
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active' }]
     wordRush.outcome = { status: 'host_ended', finishedAt: FINISHED_AT }
-    wordRush.onLeave = () =>
+    // The other player is still eligible at the end check; they have left by the time the database function looks (it only
+    // finishes a game whose host is alone).
+    wordRush.onLeave = () => {
+      tables.players = tables.players.filter((p) => p.id === HOST_PID)
       Object.assign(tables.games[0], { status: 'finished', finished_at: FINISHED_AT, result_reason: 'host_ended' })
+    }
     failFinishRounds = true
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
