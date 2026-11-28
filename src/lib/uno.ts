@@ -1,7 +1,14 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { INTERNAL_ERROR_MESSAGE, internalErrorMessage } from '@/lib/api-errors'
 import { clearSessionTables } from './session-clear'
-import { callFinishRpc, roundPayload, type FinishResult, type FinishRound } from '@/lib/finish-session'
+import {
+  BOOKKEEPING_PENDING_ERROR,
+  callFinishRpc,
+  callStartRpc,
+  roundPayload,
+  type FinishResult,
+  type FinishRound,
+} from '@/lib/finish-session'
 import { secondsUntilDeadline } from '@/lib/round-timing'
 import type { Game, UnoCard, UnoCardColor, UnoColor, UnoPlayerHand, UnoSession } from '@/types'
 import { UNO_DEFAULT_MAX_PLAYERS, UNO_MAX_PLAYERS, UNO_MIN_PLAYERS } from '@/lib/player-limits'
@@ -831,14 +838,24 @@ export async function initializeUnoGame(
   // session and every hand are written, AND the game is flipped to `active`, together. There is no half-started room to
   // resume or to clean up (a failed start changes nothing and the next one deals again), a second overlapping start
   // finds the game no longer `waiting` and writes nothing, and a seat whose player row is gone is rejected up front.
-  const { data, error } = await supabase.rpc('start_uno_game', {
-    p_game_id: gameId,
-    p_session_row: sessionRow,
-    p_hand_rows: handRows,
-  })
+  const { data, error } = await callStartRpc(
+    supabase,
+    'start_uno_game',
+    {
+      p_game_id: gameId,
+      p_session_row: sessionRow,
+      p_hand_rows: handRows,
+      // the settings the deck and the seating were built from, compared with the stored ones under the games lock
+      p_uno_mode: mode,
+      p_team_mode: teamMode,
+    },
+    gameId
+  )
   if (error) return { error: internalErrorMessage('uno', error) }
   const outcome = (data ?? {}) as { status?: string; reason?: string }
   if (outcome.status === 'not_waiting') return { error: 'Game already in progress' }
+  if (outcome.status === 'settings_changed') return { error: 'Game settings changed — please start again.' }
+  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR }
   // a player joined after the roster was read: the deal would leave them without a hand, so nothing was started
   if (outcome.status === 'invalid' && outcome.reason === 'roster_changed')
     return { error: 'The player list changed — please start again.' }
@@ -1550,8 +1567,10 @@ function planMercyKnockout(input: {
     patch.phase = 'finished'
     patch.winner_player_id = winnerId
     patch.turn_deadline_at = null
+    // a winner who is still STANDING is the last standing; one taken from finish_order went out first
+    const standingWinner = standing[0] !== undefined
     patch.status_message = winnerId
-      ? `${note} · ${playerName(playerNames, winnerId as string)} is the last standing — wins!`
+      ? `${note} · ${playerName(playerNames, winnerId as string)} ${standingWinner ? 'is the last standing' : 'went out first'} — wins!`
       : `${note} · everyone knocked out — no winner`
   }
 
@@ -3713,7 +3732,7 @@ async function leaveUnoSeat(
   playerId: string,
   expectedUpdatedAt: string,
   patch: Record<string, unknown>
-): Promise<{ error: string | null } | 'retry'> {
+): Promise<{ error: string | null; retained?: boolean } | 'retry'> {
   const { updated_at: _updatedAt, ...sessionPatch } = patch
   void _updatedAt
   const { data, error } = await supabase.rpc('leave_uno_seat', {
@@ -3725,6 +3744,8 @@ async function leaveUnoSeat(
   if (error) return { error: internalErrorMessage('uno', error) }
   const outcome = (data ?? {}) as { status?: string; reason?: string }
   if (outcome.status === 'lost') return 'retry'
+  // `waiting`: an old deal under a game that never activated is a lobby, not a live round
+  if (outcome.status === 'waiting') return removeUnoLobbySeat(supabase, gameId, playerId)
   if (outcome.status !== 'left') {
     return {
       error: internalErrorMessage('uno', `leave_uno_seat rejected the call: ${outcome.reason ?? outcome.status}`),

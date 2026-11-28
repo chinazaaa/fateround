@@ -8,7 +8,7 @@
 # Session F2 runs the SAME finish (an identical payload, with series points) at the SAME expected version. The test
 # asserts F2 is observed WAITING on F1, and that once F1 commits F2 answers `already_finished` (not a second
 # `finished`), so the round's series points are added exactly once and the hand is written once.
-# Case H (a join racing a start): the late joiner is a spectator.
+# Case H (a join racing a start): the late seat is refused.
 # Case G (two overlapping starts): the second answers `not_waiting` and the first start's deal and activation stand.
 # Case B (Scrabble double finish): the same shape; the scores are written once and F2 is `already_finished`.
 #
@@ -104,8 +104,9 @@ P17=00000000-0000-0000-$RUN-00000000f017
 # ---- Case A: Uno ---------------------------------------------------------------------------------------------
 psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status, uno_series_scoring, uno_series_target)
-  values ('FINLU$S', 'lock test U', 'tok-finlu$S', 'uno', 'active', true, 1000);
+  values ('FINLU$S', 'lock test U', 'tok-finlu$S', 'uno', 'waiting', true, 1000);
 insert into public.players (id, game_id, name) values ('$P1', 'FINLU$S', 'A'), ('$P2', 'FINLU$S', 'B');
+update public.games set status = 'active' where id = 'FINLU$S';
 insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLU$S', array['$P1'::uuid, '$P2'::uuid], 'playing');
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLU$S', '$P1', '[{"id":"initial"}]', 0), ('FINLU$S', '$P2', '[{"id":"x"}]', 1);
 SQL
@@ -191,8 +192,9 @@ reap "$W_M" "case M"
 # ---- Case D: an Uno move racing a finish ------------------------------------------------------------------------
 # Same shape as case C for apply_uno_move(): the move waits on the finish's session lock and then answers `lost`.
 psqlq <<SQL
-insert into public.games (id, title, host_token, game_type, status) values ('FINLV$S', 'lock test V', 'tok-finlv$S', 'uno', 'active');
+insert into public.games (id, title, host_token, game_type, status) values ('FINLV$S', 'lock test V', 'tok-finlv$S', 'uno', 'waiting');
 insert into public.players (id, game_id, name) values ('$P7', 'FINLV$S', 'A'), ('$P8', 'FINLV$S', 'B');
+update public.games set status = 'active' where id = 'FINLV$S';
 insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLV$S', array['$P7'::uuid, '$P8'::uuid], 'playing');
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLV$S', '$P7', '[{"id":"a"}]', 0), ('FINLV$S', '$P8', '[{"id":"x"}]', 1);
 SQL
@@ -302,8 +304,8 @@ reap "$W_G" "case G"
 
 # ---- Case H: a join racing a start --------------------------------------------------------------------------
 # A join that read the lobby while it was `waiting` inserts its player row while start_uno_game holds the games lock. The
-# insert (trigger) waits on the start, re-reads the status once the lock is granted and, the game being active by then, stores
-# the player as a SPECTATOR: a seat with no hand and no turn in the started round can never exist.
+# insert (trigger) waits on the start, re-reads the status once the lock is granted and, the game being active by then, is
+# REFUSED: a seat with no hand and no turn in the started round can never exist (the joiner retries on a fresh read).
 psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('FINLH$S', 'lock test H', 'tok-finlh$S', 'uno', 'waiting');
 insert into public.players (id, game_id, name) values ('$P15', 'FINLH$S', 'A'), ('$P16', 'FINLH$S', 'B');
@@ -315,14 +317,15 @@ PGAPPNAME=fin-$RUN-first psqlw -v ON_ERROR_STOP=1 -c "begin; select public.start
 track $!
 wait_for "the start holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_H="$TMPD/out_H"
-PGAPPNAME=fin-$RUN-second psqlw -v ON_ERROR_STOP=1 -t -A -c "insert into public.players (id, game_id, name, spectator) values ('$P17', 'FINLH$S', 'Late', false) returning spectator" >"$OUT_H" 2>&1 &
+PGAPPNAME=fin-$RUN-second psqlw -v ON_ERROR_STOP=1 -t -A -c "do \$\$ begin insert into public.players (id, game_id, name, spectator) values ('$P17', 'FINLH$S', 'Late', false); raise notice 'JOIN-INSERTED'; exception when check_violation then raise notice 'JOIN-REFUSED'; end \$\$" >"$OUT_H" 2>&1 &
 W_H=$!
 track $W_H
 wait_for "the join waits on the start" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
 wait_for "the join answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-second')"
 reap "$W_H" "case H"
-[ "$(head -1 "$OUT_H")" = "t" ] || fail "case H: expected the late joiner to be stored as a spectator, got '$(cat "$OUT_H")'"
+grep -q JOIN-REFUSED "$OUT_H" || fail "case H: expected the late seat to be refused, got '$(cat "$OUT_H")'"
+[ "$(psqlq -c "select count(*) from public.players where id = '$P17'")" = "0" ] || fail "case H: the refused seat exists"
 [ "$(psqlq -c "select (select status from public.games where id = 'FINLH$S') || '/' || (select count(*) from public.uno_player_hands where game_id = 'FINLH$S')")" = "active/2" ] || fail "case H: the start did not complete with its two hands"
 
 echo "finish-session-locks: ok"

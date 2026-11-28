@@ -1,6 +1,13 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
-import { callFinishRpc, roundPayload, type FinishResult, type FinishRound } from '@/lib/finish-session'
+import {
+  BOOKKEEPING_PENDING_ERROR,
+  callFinishRpc,
+  callStartRpc,
+  roundPayload,
+  type FinishResult,
+  type FinishRound,
+} from '@/lib/finish-session'
 import { SCRABBLE_RACK_SIZE } from '@/lib/scrabble-constants'
 import {
   currentTurnPlayerId,
@@ -545,7 +552,11 @@ function finishOutcome(finished: FinishResult): { error?: string; skipped?: bool
 export async function initializeScrabbleGame(
   supabase: SupabaseClient,
   gameId: string,
-  playerIds: string[]
+  playerIds: string[],
+  opts?: {
+    /** The room deals only its expected members (tournament rooms): seated strangers are not part of the round. */
+    partialRoster?: boolean
+  }
 ): Promise<{ error?: string }> {
   if (playerIds.length < SCRABBLE_MIN_PLAYERS || playerIds.length > SCRABBLE_MAX_PLAYERS) {
     return { error: `Need ${SCRABBLE_MIN_PLAYERS}-${SCRABBLE_MAX_PLAYERS} players to start` }
@@ -597,18 +608,29 @@ export async function initializeScrabbleGame(
   // failed start changes nothing and the next one deals again). An overlapping second start finds the game no longer
   // `waiting` and never interleaves its racks with the first (this is also the guard that a live game is never
   // re-dealt, which would reset every score), and a seat whose player row is gone is rejected up front.
-  const { data, error } = await supabase.rpc('start_scrabble_game', {
-    p_game_id: gameId,
-    p_session_row: sessionRow,
-    p_state_rows: stateRows,
-    // the dictionary the tiles were dealt from, compared with the stored one under the games lock
-    p_dictionary_id: settings.dictionaryId,
-  })
+  const { data, error } = await callStartRpc(
+    supabase,
+    'start_scrabble_game',
+    {
+      p_game_id: gameId,
+      p_session_row: sessionRow,
+      p_state_rows: stateRows,
+      // the dictionary the tiles were dealt from, compared with the stored one under the games lock
+      p_dictionary_id: settings.dictionaryId,
+      // a tournament room deals only its expected members: every other start must cover every seated player
+      p_require_full_roster: opts?.partialRoster !== true,
+    },
+    gameId
+  )
   if (error) return { error: internalErrorMessage('scrabble', error) }
   const outcome = (data ?? {}) as { status?: string; reason?: string }
   if (outcome.status === 'not_waiting') return { error: 'Game already in progress' }
   // the lobby settings changed after they were read for this deal (decided under the games lock): nothing was started
   if (outcome.status === 'settings_changed') return { error: 'Game settings changed — please start again.' }
+  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR }
+  // a player joined after the roster was read: the deal would leave them without a rack, so nothing was started
+  if (outcome.status === 'invalid' && outcome.reason === 'roster_changed')
+    return { error: 'The player list changed — please start again.' }
   if (outcome.status !== 'started') {
     return {
       error: internalErrorMessage(
@@ -1227,6 +1249,8 @@ async function removeScrabblePlayerOnce(
     if (leaveError) return { error: internalErrorMessage('scrabble', leaveError) }
     const leftOutcome = (left ?? {}) as { status?: string; reason?: string }
     if (leftOutcome.status === 'lost') return 'retry'
+    // `waiting`: an old deal under a game that never activated is a lobby, not a live round
+    if (leftOutcome.status === 'waiting') return removeScrabbleLobbySeat(supabase, gameId, playerId)
     if (leftOutcome.status !== 'left') {
       return {
         error: internalErrorMessage(

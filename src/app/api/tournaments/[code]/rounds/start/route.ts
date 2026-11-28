@@ -59,7 +59,7 @@ function initializeGroupGame(
   playerIds: string[]
 ): Promise<{ error?: string }> {
   if (gameType === 'whot') return initializeWhotGame(admin, gameId, playerIds)
-  if (gameType === 'scrabble') return initializeScrabbleGame(admin, gameId, playerIds)
+  if (gameType === 'scrabble') return initializeScrabbleGame(admin, gameId, playerIds, { partialRoster: true })
   return Promise.resolve({ error: `Unsupported group game type: ${gameType ?? 'unknown'}` })
 }
 

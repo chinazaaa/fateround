@@ -100,6 +100,19 @@ describe('initializeUnoGame — one transactional start', () => {
     })
   })
 
+  it('settings that changed after they were read are reported (nothing was started)', async () => {
+    const { supabase } = makeMock({ outcome: { status: 'settings_changed' } })
+    expect(await initializeUnoGame(supabase, 'G', ['A', 'B'])).toEqual({
+      error: 'Game settings changed — please start again.',
+    })
+  })
+
+  it('sends the mode and team mode the deck and seating were built from, and refuses to start while bookkeeping is owed', async () => {
+    const { supabase, rpcCalls } = makeMock({ outcome: { status: 'bookkeeping_pending' } })
+    expect((await initializeUnoGame(supabase, 'G', ['A', 'B'])).error).toMatch(/still being finalised/)
+    expect(rpcCalls[0].args).toMatchObject({ p_uno_mode: 'classic', p_team_mode: false })
+  })
+
   it('a seat whose player row is gone fails the start', async () => {
     const { supabase } = makeMock({ outcome: { status: 'invalid', reason: 'hand_row' } })
     expect((await initializeUnoGame(supabase, 'G', ['A', 'B'])).error).toBe(INTERNAL_ERROR_MESSAGE)

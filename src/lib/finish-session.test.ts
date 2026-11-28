@@ -5,7 +5,7 @@ const recover = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/game-finish', () => ({ recoverFinishBookkeeping: recover }))
 
 import { INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
-import { callFinishRpc } from './finish-session'
+import { callFinishRpc, callStartRpc } from './finish-session'
 
 const call = (rpcResult: { data?: unknown; error?: unknown }) =>
   callFinishRpc(
@@ -81,5 +81,43 @@ describe('callFinishRpc', () => {
   it('a bookkeeping failure does not turn a landed finish into a failure', async () => {
     recover.mockResolvedValue({ state: 'error', error: 'x' })
     expect(await call({ data: { status: 'finished', games_flipped: true } })).toEqual({ won: true })
+  })
+})
+
+describe('callStartRpc', () => {
+  const mk = (answers: unknown[]) => {
+    const calls: string[] = []
+    const supabase = {
+      rpc: async (name: string) => {
+        calls.push(name)
+        return { data: answers.shift(), error: null }
+      },
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return { supabase: supabase as any, calls }
+  }
+  beforeEach(() => {
+    recover.mockReset()
+    recover.mockResolvedValue({ state: 'none' })
+  })
+
+  it('a start that is accepted is one call and runs no bookkeeping', async () => {
+    const { supabase, calls } = mk([{ status: 'started' }])
+    expect((await callStartRpc(supabase, 'start_uno_game', {}, 'G')).data).toEqual({ status: 'started' })
+    expect(calls).toEqual(['start_uno_game'])
+    expect(recover).not.toHaveBeenCalled()
+  })
+
+  it('owed bookkeeping is run once and the start attempted again', async () => {
+    const { supabase, calls } = mk([{ status: 'bookkeeping_pending' }, { status: 'started' }])
+    expect((await callStartRpc(supabase, 'start_scrabble_game', {}, 'G')).data).toEqual({ status: 'started' })
+    expect(calls).toEqual(['start_scrabble_game', 'start_scrabble_game'])
+    expect(recover).toHaveBeenCalledTimes(1)
+  })
+
+  it('bookkeeping that is still owed after the one retry is reported as pending (no third call)', async () => {
+    const { supabase, calls } = mk([{ status: 'bookkeeping_pending' }, { status: 'bookkeeping_pending' }])
+    expect((await callStartRpc(supabase, 'start_uno_game', {}, 'G')).data).toEqual({ status: 'bookkeeping_pending' })
+    expect(calls).toHaveLength(2)
   })
 })

@@ -377,7 +377,10 @@ create or replace function public.start_scrabble_game(
   p_session_row jsonb,
   p_state_rows jsonb,
   -- the dictionary the deal's tiles were built for (the app always sends it): compared with the stored one under the lock
-  p_dictionary_id text default null
+  p_dictionary_id text default null,
+  -- true (the default): the deal must cover EVERY seated player of the game, as read under the lock. A tournament room that
+  -- deals only its expected members (a stray joiner is never seated into the round) passes false.
+  p_require_full_roster boolean default true
 )
 returns jsonb
 language plpgsql
@@ -390,6 +393,7 @@ declare
   v_clock_mode text;
   v_clock_seconds integer;
   v_dictionary text;
+  v_pending jsonb;
   v_timer integer;
   v_now timestamptz;
   v_session public.scrabble_sessions%rowtype;
@@ -405,8 +409,8 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status, scrabble_clock_mode, scrabble_clock_seconds, scrabble_dictionary_id, timer_seconds
-    into v_status, v_clock_mode, v_clock_seconds, v_dictionary, v_timer
+  select status, scrabble_clock_mode, scrabble_clock_seconds, scrabble_dictionary_id, timer_seconds, finish_bookkeeping
+    into v_status, v_clock_mode, v_clock_seconds, v_dictionary, v_timer, v_pending
     from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
@@ -422,6 +426,11 @@ begin
   end if;
   select * into v_session from public.scrabble_sessions where game_id = v_id for update;
   v_exists := found;
+
+  -- The previous round's post-finish bookkeeping reads its player states by game id: a new deal would replace them under it.
+  if v_pending is not null then
+    return jsonb_build_object('status', 'bookkeeping_pending');
+  end if;
 
   if jsonb_typeof(p_session_row) <> 'object' or jsonb_typeof(p_state_rows) <> 'array'
      or (case when jsonb_typeof(p_state_rows) = 'array' then jsonb_array_length(p_state_rows) end) = 0
@@ -497,6 +506,17 @@ begin
      ) then
     return jsonb_build_object('status', 'settings_changed');
   end if;
+  -- ONE resolved clock mode for validation AND persistence: a deal that omits it must not keep the mode of the old
+  -- (finished) session row it replaces.
+  p_session_row := jsonb_set(p_session_row, '{clock_mode}', to_jsonb(coalesce(v_clock_mode, 'standard')));
+
+  if p_require_full_roster and exists (
+    select 1 from public.players p
+    where p.game_id = v_id and coalesce(p.spectator, false) = false
+      and not exists (select 1 from jsonb_array_elements(p_state_rows) e where (e->>'player_id')::uuid = p.id)
+  ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'roster_changed');
+  end if;
 
   delete from public.scrabble_player_state where game_id = v_id;
   insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order, clock_ms_remaining, timed_out)
@@ -542,8 +562,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.start_scrabble_game(text, jsonb, jsonb, text) from public, anon, authenticated;
-grant execute on function public.start_scrabble_game(text, jsonb, jsonb, text) to service_role;
+revoke execute on function public.start_scrabble_game(text, jsonb, jsonb, text, boolean) from public, anon, authenticated;
+grant execute on function public.start_scrabble_game(text, jsonb, jsonb, text, boolean) to service_role;
 
 -- A leave in a lobby (no session yet, a reopened lobby whose finished session row is still around, a spectator): the
 -- seat's rows and its turn_order entry go in ONE transaction under the games lock (the same lock a deal takes), so a
@@ -623,15 +643,21 @@ declare
   v_next public.scrabble_sessions%rowtype;
   v_bad text;
   v_cols text;
+  v_game_status text;
 begin
   if p_game_id is null or p_player_id is null or p_expected_updated_at is null or p_session_patch is null then
     raise exception 'leave_scrabble_seat: game id, player id, expected version and session patch are required';
   end if;
   v_id := upper(p_game_id);
 
-  perform 1 from public.games where id = v_id for update;
+  select status into v_game_status from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
+  end if;
+  -- A `waiting` game has no live round (an old deal that never activated is an orphan): its seat is a LOBBY seat, removed by
+  -- the caller through remove_scrabble_lobby_seat; a live-leave patch is never applied to an orphan session.
+  if v_game_status = 'waiting' then
+    return jsonb_build_object('status', 'waiting');
   end if;
   select * into v_session from public.scrabble_sessions where game_id = v_id for update;
   if not found then

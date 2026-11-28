@@ -45,11 +45,9 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
           return chain({ data: null, error: null })
         },
         update(vals: Record<string, unknown>) {
-          if (table === 'uno_sessions') {
-            sessionUpdates.push(vals)
-            // The leave's CAS write is `.update().eq().eq().select()`: report one claimed row.
-            return chain({ data: [{ game_id: 'G1' }], error: null })
-          }
+          // A leave claims the session ONLY through leave_uno_seat / finish_uno_session: a direct session update is a failure.
+          void vals
+          if (table === 'uno_sessions') return chain({ data: null, error: { message: 'direct uno_sessions update' } })
           return chain({ data: null, error: null })
         },
         delete() {

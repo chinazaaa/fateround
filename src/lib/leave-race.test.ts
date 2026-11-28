@@ -66,6 +66,9 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     const sess = tables[isUno ? 'uno_sessions' : 'scrabble_sessions'].find(
       (r) => r.game_id === String(args.p_game_id).toUpperCase()
     )
+    // a `waiting` game has no live round: its seat is a lobby seat (the caller removes it through the lobby function)
+    if (tables.games.find((g) => g.id === String(args.p_game_id).toUpperCase())?.status === 'waiting')
+      return { status: 'waiting' }
     if (!sess) return { status: 'invalid', reason: 'session_missing' }
     if (sess.phase === 'finished' || sess.updated_at !== args.p_expected_updated_at) return { status: 'lost' }
     Object.assign(sess, args.p_session_patch as Row)
@@ -97,8 +100,12 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
   if (name === 'complete_uno_departure') {
     const pid = args.p_player_id as string
     const sess = tables.uno_sessions.find((r) => r.game_id === String(args.p_game_id).toUpperCase())
-    // like the SQL: only a marked leaver of a FINISHED round is cleaned up
-    if (!sess || sess.phase !== 'finished' || !((sess.left_player_ids as string[] | undefined) ?? []).includes(pid))
+    // like the SQL: a marked leaver whose seat still exists is cleaned up (whatever the phase); anything else is `none`
+    if (
+      !sess ||
+      !((sess.left_player_ids as string[] | undefined) ?? []).includes(pid) ||
+      !tables.players.some((x) => x.id === pid)
+    )
       return { status: 'none' }
     tables.uno_player_hands = tables.uno_player_hands.filter((x) => x.player_id !== pid)
     tables.players = tables.players.filter((x) => x.id !== pid)
@@ -739,7 +746,8 @@ describe('processUnoCall — counters committed by a move in between are never r
     let raced = false
     const db = makeDb(t, {
       afterSessionRead: (tb) => {
-        if (tb !== 'uno_sessions' || raced) return
+        // after the call has READ its counters (the snapshot it would fold into)
+        if (tb !== 'uno_player_hands' || raced) return
         raced = true
         // the other move committed its counters and a new session version
         t.uno_player_hands[0].stats = { uno_uno_calls: 0, uno_jump_ins: 1 }
@@ -1072,9 +1080,10 @@ describe('Team-Up leave hardening', () => {
     expect(t.uno_sessions[0].phase).toBe('playing')
     expect(t.uno_sessions[0].team_decider_id ?? null).toBeNull()
     expect(t.uno_sessions[0].updated_at).toBe(before)
-    // the round is still running: the function (like the SQL) deletes a marked leaver's rows only once the round has
-    // finished, so they stay; the marker keeps the seat out of every rotation meanwhile
-    expect(t.players.map((p) => p.id)).toContain('A')
+    // the function deletes a marked leaver's rows whatever the phase: the retry completes the departure, and the session
+    // (its phase, its decider, its version) is left exactly as it was
+    expect(t.players.map((p) => p.id)).not.toContain('A')
+    expect(t.uno_player_hands.map((h) => h.player_id)).not.toContain('A')
     expect(t.uno_sessions[0].left_player_ids).toEqual(['A'])
   })
 
@@ -1369,6 +1378,33 @@ describe('an old deal under a game that never activated (waiting) is a lobby, no
   })
 })
 
+describe('a three-seat leave from a waiting game with an orphan live session is a lobby leave', () => {
+  it('uno: the seat is removed as a lobby seat, the orphan session is not patched', async () => {
+    const t = unoTables()
+    t.games[0].status = 'waiting'
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await removeUnoPlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
+    expect(t.players.map((p) => p.id)).not.toContain('C')
+    expect(t.uno_sessions[0].turn_order).toEqual(['A', 'B', 'D'])
+    expect(t.uno_sessions[0].phase).toBe('playing')
+    expect(t.uno_sessions[0].status_message ?? '').not.toMatch(/left/)
+    expect(rec.rpcs.map((c) => c.name)).toEqual(['leave_uno_seat', 'remove_uno_lobby_seat'])
+  })
+
+  it('scrabble: the seat is removed as a lobby seat, the orphan session is not patched', async () => {
+    const t = scrabbleTables()
+    t.games[0].status = 'waiting'
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await removeScrabblePlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
+    expect(t.players.map((p) => p.id)).not.toContain('C')
+    expect(t.scrabble_sessions[0].turn_order).toEqual(['A', 'B'])
+    expect(t.scrabble_sessions[0].phase).toBe('playing')
+    expect(rec.rpcs.map((c) => c.name)).toEqual(['leave_scrabble_seat', 'remove_scrabble_lobby_seat'])
+  })
+})
+
 describe('a Team-Up departure cleanup that deleted nothing is not reported as a completed leave', () => {
   const team = () => {
     const t = unoTables()
@@ -1394,25 +1430,31 @@ describe('a Team-Up departure cleanup that deleted nothing is not reported as a 
     expect(t.uno_sessions[0].left_player_ids).toContain('A')
   })
 
-  it('a marker that is still on the same live round is a pending cleanup, reported as success', async () => {
+  it('a marker still on the round while the leaver has no seat left (`none`) is a completed departure: success, nothing reopened', async () => {
     const t = team()
-    t.uno_sessions[0].left_player_ids = ['A']
-    t.uno_sessions[0].phase = 'team_leave_decision'
-    t.uno_sessions[0].team_decider_id = 'C'
+    Object.assign(t.uno_sessions[0], { phase: 'team_leave_decision', team_decider_id: 'C', left_player_ids: ['A'] })
+    // the seat is already gone (an earlier cleanup deleted it): the function answers `none`
+    t.players = t.players.filter((p) => p.id !== 'A')
+    t.uno_player_hands = t.uno_player_hands.filter((h) => h.player_id !== 'A')
     const db = makeDb(t)
     const rec = recordWrites(db)
     expect(await removeUnoPlayer(db.supabase, 'G', 'A', 'A')).toEqual({ error: null })
-    // the cleanup answered `none` (the round is still running): the marker was reread, nothing was deleted or rewritten,
-    // and the pending teammate decision was NOT reopened
+    // the marker was reread, nothing was written, and the teammate decision stays exactly as it was
     expect(rec.rpcs.map((c) => c.name)).toEqual(['complete_uno_departure'])
     expect(rec.mutations).toEqual([])
-    expect(t.players.map((p) => p.id)).toContain('A')
-    expect(t.uno_player_hands.map((h) => h.player_id)).toContain('A')
     expect(t.uno_sessions[0]).toMatchObject({
       phase: 'team_leave_decision',
       team_decider_id: 'C',
       left_player_ids: ['A'],
     })
+  })
+
+  it('a marked leaver on a LIVE round is cleaned up too (the teammate decision is not reopened)', async () => {
+    const t = team()
+    Object.assign(t.uno_sessions[0], { phase: 'team_leave_decision', team_decider_id: 'C', left_player_ids: ['A'] })
+    expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'A', 'A')).toEqual({ error: null })
+    expect(t.players.map((p) => p.id)).not.toContain('A')
+    expect(t.uno_sessions[0]).toMatchObject({ phase: 'team_leave_decision', team_decider_id: 'C' })
   })
 
   it('a marked leaver of a FINISHED round is cleaned up (completed)', async () => {
@@ -2139,6 +2181,35 @@ describe('Mercy knockout — committed in the same transaction as the move that 
     expect(t.games[0].uno_series_scores).toEqual({})
     expect(String(t.uno_sessions[0].status_message)).toMatch(/everyone knocked out/)
     expect((t.uno_player_hands[0].cards as unknown[]).length).toBe(0)
+  })
+
+  it('a knockout of the last standing seat after another seat went out names that seat the first out, not the last standing', async () => {
+    const t = unoTables()
+    Object.assign(t.games[0], { uno_mode: 'no_mercy', uno_no_mercy_win: 'first_out' })
+    Object.assign(t.uno_sessions[0], {
+      top_card: { id: 'top', color: 'red', kind: 'number', value: 3 },
+      draw_pile: Array.from({ length: 10 }, (_, i) => ({ id: `p${i}`, color: 'blue', kind: 'number', value: 0 })),
+      discard_pile: [],
+      draw_penalty: 6,
+      draw_penalty_kind: 'draw6',
+      last_play_player_id: 'B',
+      finish_order: ['B'],
+      eliminated_player_ids: ['C', 'D'],
+    })
+    t.uno_player_hands[0].cards = Array.from({ length: 24 }, (_, i) => ({
+      id: `A${i}`,
+      color: 'blue',
+      kind: 'number',
+      value: 0,
+    }))
+    t.uno_player_hands[1].cards = []
+    t.uno_player_hands[2].cards = []
+    t.uno_player_hands[3].cards = []
+    expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+    expect(t.uno_sessions[0].phase).toBe('finished')
+    expect(t.uno_sessions[0].winner_player_id).toBe('B')
+    expect(String(t.uno_sessions[0].status_message)).toMatch(/went out first/)
+    expect(String(t.uno_sessions[0].status_message)).not.toMatch(/last standing/)
   })
 
   it('a finish names each player once: a missed-UNO penalty hand and a knockout credit for the same seat are merged', async () => {

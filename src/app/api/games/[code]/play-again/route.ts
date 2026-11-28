@@ -467,6 +467,19 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // poll games); the special-cased games above (trivia / anonymous / secret) are not
   // in the registry. Several of these tables are RLS-locked to anon writes — admin client.
   const clearSession = (SESSION_CLEARERS as Partial<Record<GameType, SessionClearer>>)[gameType]
+  // A duplicate that lost to an earlier Play Again must not run a per-game clearer over the round that one started
+  // (the guarded games update below is the atomic claim; this keeps the clearer from running at all in the common case).
+  if (clearSession) {
+    const { data: current } = await getSupabaseAdmin()
+      .from('games')
+      .select('sessions_played')
+      .eq('id', gameId)
+      .maybeSingle()
+    if (current && current.sessions_played !== game.sessions_played) {
+      return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
+    }
+  }
+
   if (clearSession) {
     const { error: clearError, poolUsage: clearedPoolUsage } = await clearSession(getSupabaseAdmin(), gameId)
     if (clearError) return NextResponse.json({ error: clearError }, { status: 500 })
@@ -486,15 +499,17 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   )
   if (spectatorResetError) return NextResponse.json({ error: spectatorResetError }, { status: 500 })
 
-  const { data: updated, error: gameError } = await getSupabaseAdmin()
-    .from('games')
-    .update(gameUpdate)
-    .eq('id', gameId)
-    .select()
-    .single()
+  // The reset applies only to the round this request read and authorised: a delayed duplicate (two Play Again taps, a retry)
+  // must not put a rematch that has meanwhile been started and activated back into `waiting` (the next start would then
+  // replace a live round). `sessions_played` is the round identity; the first request advances it.
+  let reset = getSupabaseAdmin().from('games').update(gameUpdate).eq('id', gameId)
+  reset =
+    game.sessions_played == null ? reset.is('sessions_played', null) : reset.eq('sessions_played', game.sessions_played)
+  const { data: updated, error: gameError } = await reset.select().maybeSingle()
 
   if (gameError)
     return NextResponse.json({ error: internalErrorMessage('games/code/play-again', gameError) }, { status: 500 })
+  if (!updated) return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
 
   return NextResponse.json({ success: true, game: updated })
 }

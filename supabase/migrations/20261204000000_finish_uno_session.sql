@@ -485,15 +485,21 @@ declare
   v_bad text;
   v_cols text;
   v_team boolean;
+  v_game_status text;
 begin
   if p_game_id is null or p_player_id is null or p_expected_updated_at is null or p_session_patch is null then
     raise exception 'leave_uno_seat: game id, player id, expected version and session patch are required';
   end if;
   v_id := upper(p_game_id);
 
-  select uno_team_mode into v_team from public.games where id = v_id for update;
+  select uno_team_mode, status into v_team, v_game_status from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
+  end if;
+  -- A `waiting` game has no live round (an old deal that never activated is an orphan): its seat is a LOBBY seat. The caller
+  -- removes it through remove_uno_lobby_seat; a live-leave patch is never applied to an orphan session.
+  if v_game_status = 'waiting' then
+    return jsonb_build_object('status', 'waiting');
   end if;
   select * into v_session from public.uno_sessions where game_id = v_id for update;
   if not found then
@@ -639,7 +645,10 @@ grant execute on function public.remove_uno_lobby_seat(text, uuid) to service_ro
 create or replace function public.start_uno_game(
   p_game_id text,
   p_session_row jsonb,
-  p_hand_rows jsonb
+  p_hand_rows jsonb,
+  -- the settings the deck and the seating were built from (the app always sends them): compared under the games lock
+  p_uno_mode text default null,
+  p_team_mode boolean default null
 )
 returns jsonb
 language plpgsql
@@ -650,6 +659,9 @@ declare
   v_id text;
   v_status text;
   v_timer integer;
+  v_mode text;
+  v_team_mode boolean;
+  v_pending jsonb;
   v_now timestamptz;
   v_bad text;
   v_cols text;
@@ -662,12 +674,19 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status, timer_seconds into v_status, v_timer from public.games where id = v_id for update;
+  select status, timer_seconds, uno_mode, uno_team_mode, finish_bookkeeping
+    into v_status, v_timer, v_mode, v_team_mode, v_pending
+    from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
   if v_status is distinct from 'waiting' then
     return jsonb_build_object('status', 'not_waiting');
+  end if;
+
+  -- The previous round's post-finish bookkeeping reads its hands / stats by game id: a new deal would replace them under it.
+  if v_pending is not null then
+    return jsonb_build_object('status', 'bookkeeping_pending');
   end if;
 
   if jsonb_typeof(p_session_row) <> 'object' or jsonb_typeof(p_hand_rows) <> 'array'
@@ -724,6 +743,13 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'roster_changed');
   end if;
 
+  -- The deck and the seating were built from the lobby settings the caller READ earlier: under this lock they must still be
+  -- the stored ones, or a Classic deck would run under No Mercy rules (or a Team-Up four-seat order with teams off).
+  if (p_uno_mode is not null and p_uno_mode is distinct from v_mode)
+     or (p_team_mode is not null and p_team_mode is distinct from (coalesce(v_mode, 'classic') <> 'no_mercy' and coalesce(v_team_mode, false))) then
+    return jsonb_build_object('status', 'settings_changed');
+  end if;
+
   -- Every seat in turn_order is dealt a hand and vice versa, each exactly once (a round must never start on a seat with
   -- no hand, nor deal a hand to a seat that has no turn).
   if array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_row)).turn_order) > 1 then
@@ -774,12 +800,13 @@ begin
 end;
 $$;
 
-revoke execute on function public.start_uno_game(text, jsonb, jsonb) from public, anon, authenticated;
-grant execute on function public.start_uno_game(text, jsonb, jsonb) to service_role;
+revoke execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean) from public, anon, authenticated;
+grant execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean) to service_role;
 
 -- A join that read the game while it was still `waiting` can insert its player row AFTER start_uno_game committed: that
--- seat would hold no hand and no turn in the started round. The insert serializes with the start on the games row (the lock
--- start_uno_game holds), RE-reads the status once the lock is granted, and a player joining an ACTIVE UNO round is a spectator.
+-- seat would hold no hand and no turn in the started round. A SEAT can only be created while the game is `waiting`: the
+-- insert takes the games row lock start_uno_game holds, RE-reads the status once the lock is granted and refuses. The
+-- joiner retries and the ordinary join rules (viewer policy, a finished game) decide on a fresh read; spectators are never refused.
 create or replace function public.uno_players_join_after_start()
 returns trigger
 language plpgsql
@@ -791,8 +818,8 @@ declare
 begin
   if coalesce(new.spectator, false) = false then
     select status into v_status from public.games where id = new.game_id and game_type = 'uno' for share;
-    if found and v_status = 'active' then
-      new.spectator := true;
+    if found and v_status is distinct from 'waiting' then
+      raise exception 'uno: a seat can only be created while the game is waiting' using errcode = 'check_violation';
     end if;
   end if;
   return new;

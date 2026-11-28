@@ -115,6 +115,27 @@ describe('initializeScrabbleGame — one transactional deal', () => {
     expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).toEqual({ error: 'Game already in progress' })
   })
 
+  it('requires the full roster by default; a tournament room deals a partial one on purpose', async () => {
+    const full = makeMockSupabase({ status: 'started' })
+    await initializeScrabbleGame(full.supabase, 'GAME1', ['A', 'B'])
+    expect(full.rpcCalls[0].args.p_require_full_roster).toBe(true)
+    const partial = makeMockSupabase({ status: 'started' })
+    await initializeScrabbleGame(partial.supabase, 'GAME1', ['A', 'B'], { partialRoster: true })
+    expect(partial.rpcCalls[0].args.p_require_full_roster).toBe(false)
+  })
+
+  it('a player who joined after the roster was read is reported (nothing was started)', async () => {
+    const { supabase } = makeMockSupabase({ status: 'invalid', reason: 'roster_changed' })
+    expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).toEqual({
+      error: 'The player list changed — please start again.',
+    })
+  })
+
+  it('bookkeeping that is still owed is a retryable error', async () => {
+    const { supabase } = makeMockSupabase({ status: 'bookkeeping_pending' })
+    expect((await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).error).toMatch(/still being finalised/)
+  })
+
   it('settings that changed after they were read are reported, not an internal error', async () => {
     const { supabase } = makeMockSupabase({ status: 'settings_changed' })
     expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).toEqual({
