@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
+import { PARTICIPANT_AMBIGUOUS_MESSAGE } from '@/lib/codewords'
 import { completePendingRummyRemoval } from '@/lib/rummy'
 import {
   isCheckersGame,
@@ -80,6 +81,11 @@ export async function completePendingFinishedLeave(
         status: 409,
         deleteAttempted: false,
       }
+    }
+    // A same-name participant appeared after the leave was recorded: the database refused the deletion (nothing was deleted), the
+    // record stays and Play Again stays blocked on it. A conflict the host resolves, not a retained success.
+    if (status === 'participant_ambiguous') {
+      return { error: PARTICIPANT_AMBIGUOUS_MESSAGE, status: 409, deleteAttempted: false }
     }
     return null
   }

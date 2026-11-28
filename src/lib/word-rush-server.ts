@@ -3,7 +3,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalFailure } from '@/lib/api-errors'
 import { completeHostLeftCleanup } from '@/lib/admin-end-game'
-import { markGameFinished, recoverFinishBookkeeping, runPostFinishBookkeeping } from '@/lib/game-finish'
+import { markGameFinished, recoverFinishBookkeeping } from '@/lib/game-finish'
 import {
   pickRandomLetterPair,
   pairSupportsMinLengthForLetters,
@@ -1220,7 +1220,8 @@ type DeferredHostSettle = { status?: string; finished_now?: boolean; finished_at
 async function finishDeferredHostSettle(supabase: SupabaseClient, gameId: string, settled: DeferredHostSettle) {
   if (settled.status !== 'finished' || !settled.finished_now || !settled.finished_at) return
   try {
-    await runPostFinishBookkeeping(supabase, gameId, settled.finished_at, true)
+    // Bound to the finish the settlement wrote: the claim matches only that finish's marker.
+    await recoverFinishBookkeeping(supabase, gameId, settled.finished_at)
     const cleanup = await completeHostLeftCleanup(supabase, gameId, { finishedAt: settled.finished_at })
     if (cleanup.error)
       console.error(`word-rush: cleanup after a deferred host-left finish failed for ${gameId}`, cleanup.error)

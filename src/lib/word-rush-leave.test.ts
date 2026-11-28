@@ -9,10 +9,10 @@ vi.mock('@/lib/game-finish', async (importOriginal) => ({
     finish.opts = opts
     return { error: null, won: finish.won, bookkeeping: finish.bookkeeping }
   },
-  recoverFinishBookkeeping: async () => ({ state: 'none' }),
-  runPostFinishBookkeeping: async (...args: unknown[]) => {
-    deferred.bookkeeping.push(args.slice(1))
-    return 'done'
+  // The claim of a deferred host-left finish: recorded with the finish it is bound to.
+  recoverFinishBookkeeping: async (_s: unknown, gameId: string, expectedFinishedAt?: string) => {
+    if (expectedFinishedAt) deferred.bookkeeping.push([gameId, expectedFinishedAt])
+    return { state: 'none' }
   },
 }))
 // What a deferred host-left finish owes besides the bookkeeping: the session-bound cleanup.
@@ -149,9 +149,15 @@ function fake(
                 filters.push([k, 'not'])
                 return api
               }
-            if (prop === 'eq' || prop === 'is' || prop === 'in' || prop === 'neq')
+            if (prop === 'eq' || prop === 'is' || prop === 'in')
               return (k: string, v: unknown) => {
                 filters.push([k, v])
+                return api
+              }
+            // `neq` is recorded under its own key: `neq('status', 'finished')` must never read as `eq('status', 'finished')`.
+            if (prop === 'neq')
+              return (k: string, v: unknown) => {
+                filters.push([`neq:${k}`, v])
                 return api
               }
             if (prop === 'then')
@@ -183,7 +189,7 @@ function fake(
                   return resolve({ data: null, error: { message: 'marker query failed' } })
                 }
                 // The cron backstop's listing of sessions that still have recorded leavers.
-                if (table === 'word_rush_sessions' && filters.some(([k, v]) => k === 'leavers' && v === '{}')) {
+                if (table === 'word_rush_sessions' && filters.some(([k, v]) => k === 'neq:leavers' && v === '{}')) {
                   return resolve({ data: [{ game_id: 'GAME' }], error: null })
                 }
                 return resolve({ data: [], error: null })
@@ -336,7 +342,7 @@ describe('completeWordRushLeaves: every recorded leaver is completed by the data
       }),
     })
     await completeWordRushLeaves(f.client, 'GAME')
-    expect(deferred.bookkeeping).toEqual([['GAME', 'F1', true]])
+    expect(deferred.bookkeeping).toEqual([['GAME', 'F1']])
     expect(deferred.cleanup).toEqual([['GAME', { finishedAt: 'F1' }]])
   })
 
@@ -667,7 +673,7 @@ describe('review 6098178725', () => {
       rpc: () => ({ data: { status: 'host_ended', finished_at: 'F9' } }),
     })
     await completeWordRushLeaves(sweep.client, 'GAME')
-    expect(deferred.bookkeeping).toEqual([['GAME', 'F9', true]])
+    expect(deferred.bookkeeping).toEqual([['GAME', 'F9']])
   })
 
   it('team rows are read AFTER the recorded leavers (a leave in between can never leave a departed player in)', async () => {
@@ -728,7 +734,8 @@ describe('review 6098178725', () => {
     await reconcileWordRushRound(f.client, 'GAME')
     const advance = f.updates.find((u) => u.patch.phase === 'intermission')
     expect(advance).toBeDefined()
-    expect(advance!.filters).toContainEqual(['status', 'finished'])
+    expect(advance!.filters).toContainEqual(['neq:status', 'finished'])
+    expect(advance!.filters).not.toContainEqual(['status', 'finished'])
   })
 
   it('an unreadable team read while advancing into a manual round is an internal failure, not a throw', async () => {

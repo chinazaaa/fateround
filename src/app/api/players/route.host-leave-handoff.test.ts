@@ -19,6 +19,19 @@ vi.mock('@/lib/uno', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/uno')>()),
   removeUnoPlayer: async (_s: unknown, _g: string, playerId: string) => removed(removal.uno, playerId),
 }))
+// Rummy: the seat delete's outcome is scripted (the helper reports whether the DELETE was issued).
+const rummy = vi.hoisted(() => ({
+  result: { error: null } as { error: string | null; conflict?: boolean; seatDeleteIssued?: boolean },
+  /** Whether the scripted seat delete COMMITTED although it reported an error. */
+  commits: false,
+}))
+vi.mock('@/lib/rummy', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/rummy')>()),
+  removeRummyPlayer: async (_s: unknown, _g: string, playerId: string) => {
+    if (rummy.commits || !rummy.result.error) deletePlayers([playerId])
+    return rummy.result
+  },
+}))
 vi.mock('@/lib/scrabble', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/scrabble')>()),
   removeScrabblePlayer: async (_s: unknown, _g: string, playerId: string) => removed(removal.scrabble, playerId),
@@ -59,6 +72,8 @@ const recovery = vi.hoisted(() => ({
 }))
 const bookkeeping = vi.hoisted(() => ({
   calls: [] as string[],
+  /** The finish each claim was bound to (null: unbound). */
+  expected: [] as Array<string | null>,
   state: 'none' as string,
   throws: false,
   /** Runs while the bookkeeping is in progress (the world moves on: a replay that ends again). */
@@ -66,8 +81,9 @@ const bookkeeping = vi.hoisted(() => ({
 }))
 vi.mock('@/lib/game-finish', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/game-finish')>()),
-  recoverFinishBookkeeping: async (_s: unknown, gameId: string) => {
+  recoverFinishBookkeeping: async (_s: unknown, gameId: string, expectedFinishedAt?: string) => {
     bookkeeping.calls.push(gameId)
+    bookkeeping.expected.push(expectedFinishedAt ?? null)
     recovery.calls++
     bookkeeping.during?.()
     if (bookkeeping.throws) throw new Error('recovery threw')
@@ -94,6 +110,10 @@ function removed(r: { error: string | null; onCall: (() => void) | null }, playe
   return { error: r.error, ...(keepSeat && !r.error ? { retained: true } : {}) }
 }
 /** The pre-removal end_game_if_host_alone call fails (a transport error). */
+/** Number of upcoming settlements that commit and then lose their response. */
+let settleCommitThenLose = 0
+/** Number of upcoming end checks that commit the finish and then lose their response. */
+let endCommitThenLose = 0
 let failEndCheck = false
 /** A finished host's seat is retained by the removal helper, so host_player_id keeps naming them. */
 let keepSeat = false
@@ -461,10 +481,21 @@ async function rpc(name: string, args: Record<string, unknown>) {
     endArgs.push(args as Record<string, unknown>)
     const answer = endModel(args as Parameters<typeof endModel>[0])
     endCalls.push(answer)
+    if (endCommitThenLose > 0) {
+      // The finish COMMITTED; only the response is lost.
+      endCommitThenLose--
+      return { data: null, error: { message: 'response lost' } }
+    }
     return { data: answer, error: null }
   }
   if (name === 'settle_host_leave') {
     settleAttempts.push(args as SettleArgs)
+    if (settleCommitThenLose > 0) {
+      // The database COMMITS the settlement (the finish included) and the response is lost on the way back.
+      settleCommitThenLose--
+      settleResults.push(settleModel(args as SettleArgs))
+      return { data: null, error: { message: 'response lost' } }
+    }
     if (settleFailBudget > 0) {
       settleFailBudget--
       onSettleFail?.()
@@ -581,6 +612,8 @@ beforeAll(async () => {
 beforeEach(() => {
   failEndCheck = false
   endCalls = []
+  settleCommitThenLose = 0
+  endCommitThenLose = 0
   endArgs = []
   keepSeat = false
   failPlayerDelete = false
@@ -601,6 +634,7 @@ beforeEach(() => {
   wipeFailBudget = 0
   wipeCalls = []
   bookkeeping.calls = []
+  bookkeeping.expected = []
   bookkeeping.state = 'none'
   bookkeeping.throws = false
   bookkeeping.during = null
@@ -616,6 +650,8 @@ beforeEach(() => {
   playerDeleteLosesResponse = false
   failPlayersRead = false
   wordRush.outcome = { status: 'deleted' }
+  rummy.result = { error: null }
+  rummy.commits = false
   wordRush.calls = []
   wordRush.onLeave = null
   failGamesSessionRead = false
@@ -1310,11 +1346,12 @@ describe('DELETE /api/players: a host-left finish owes its bookkeeping, durably'
     }
   )
 
-  it('a repeat after a lost response (the game is already ended by this leave) resumes the same marker', async () => {
+  it('a repeat after a lost response (the game is already ended by this leave) resumes the same marker, bound to that finish', async () => {
     hostOnly('uno', { status: 'finished', result_reason: 'host_ended', finished_at: FINISHED_AT })
     const res = await leave()
     expect(res.status).toBe(200)
     expect(bookkeeping.calls).toEqual(['ABCD'])
+    expect(bookkeeping.expected).toEqual([FINISHED_AT])
   })
 
   it('the end check itself reports a repeat (already ended by this leave) as finished and resumes the marker', async () => {
@@ -1352,6 +1389,18 @@ describe('DELETE /api/players: a host-left finish owes its bookkeeping, durably'
     expect(bookkeeping.calls).toEqual([])
   })
 
+  it('an end check that COMMITTED the finish but lost its response: the retry observes it (finished_now false) and resumes the marker', async () => {
+    hostOnly('uno')
+    endCommitThenLose = 1
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(endCalls).toEqual([
+      { status: 'finished', finished_now: true, finished_at: FINISHED_AT },
+      { status: 'finished', finished_now: false, finished_at: FINISHED_AT },
+    ])
+    expect(bookkeeping.calls).toEqual(['ABCD'])
+  })
+
   it('a finish by someone else (another reason) is never resumed by this leave', async () => {
     hostOnly('uno', { status: 'finished', result_reason: 'admin_ended', finished_at: 'THEIRS' })
     await leave()
@@ -1366,6 +1415,25 @@ describe('DELETE /api/players: a host-left finish owes its bookkeeping, durably'
     await leave()
     expect(settleCalls).toHaveLength(1)
     expect(bookkeeping.calls).toEqual(['ABCD'])
+  })
+
+  it('a settlement that COMMITTED the finish but lost its response: the retry observes that same finish and still resumes bookkeeping and cleans up', async () => {
+    setup('uno')
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active' }]
+    removal.uno.onCall = () => {
+      tables.players = tables.players.filter((p) => p.id !== OTHER_PID)
+    }
+    settleCommitThenLose = 1
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(settleAttempts).toHaveLength(2)
+    expect(settleResults).toHaveLength(2)
+    expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: true })
+    expect(settleResults[1]).toMatchObject({ status: 'finished', finished_now: false, finished_at: FINISHED_AT })
+    expect(bookkeeping.calls).toEqual(['ABCD'])
+    // ...bound to the finish the settlement observed, not to whichever finish the game has later.
+    expect(bookkeeping.expected).toEqual([FINISHED_AT])
+    expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
   })
 
   it.each([
@@ -1401,7 +1469,8 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     const body = (await res.json()) as { error: string; handoff?: string }
     // The original status and the removal's own message are kept (as `removalError`); the retry advice is not.
     expect((body as { removalError?: string }).removalError).toBe('cleanup failed')
-    expect(body.error).toMatch(/unknown/i)
+    // The read-back CONFIRMS the seat is gone, so it is said to be gone (not "unknown").
+    expect(body.error).toMatch(/You left the game/)
     expect(body.error).not.toMatch(/try again|retry/i)
     expect(body.handoff).toBe('unresolved')
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
@@ -1431,6 +1500,26 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     // The seat is gone, so the old resume token cannot retry: the response must not advise it.
     expect(body.error).not.toMatch(/try again|retry/i)
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
+  })
+
+  it('...and a seat the read-back CONFIRMS gone is said to be gone, while an unreadable one keeps the "unknown" wording', async () => {
+    setup('codewords')
+    deleteCommitsButErrors = true
+    settleFailBudget = 99
+    const gone = (await (await leave()).json()) as { error: string; removalError?: string }
+    expect(gone.error).toMatch(/You left the game/)
+    expect(gone.removalError).toBeTruthy()
+
+    setup('codewords')
+    deleteCommitsButErrors = true
+    settleFailBudget = 99
+    // The delete commits, then the read-back itself fails.
+    afterPlayerDelete = () => {
+      failPlayersRead = true
+    }
+    const unknown = (await (await leave()).json()) as { error: string; handoff?: string }
+    expect(unknown.handoff).toBe('unresolved')
+    expect(unknown.error).toMatch(/may or may not have completed/)
   })
 
   it('a Codewords seat CONFIRMED retained (the game finished first) with an unreachable settle step is retryable', async () => {
@@ -1829,6 +1918,35 @@ describe('DELETE /api/players: a Word Rush leave is ONE durable database step, n
     expect(res.status).toBe(200)
     expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+})
+
+describe('DELETE /api/players: a Rummy seat delete that reported an error after it was issued', () => {
+  const issued = { error: 'delete failed', seatDeleteIssued: true }
+
+  it('the seat is GONE (the delete committed): the leave is reported complete, and the handoff was settled', async () => {
+    setup('rummy')
+    rummy.result = issued
+    rummy.commits = true
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(settleCalls).toHaveLength(1)
+  })
+
+  it('the seat is still THERE (rejected): the error stands and the leave can be repeated', async () => {
+    setup('rummy')
+    rummy.result = issued
+    rummy.commits = false
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+
+  it('an error raised BEFORE the delete is the plain failure it always was (no read-back)', async () => {
+    setup('rummy')
+    rummy.result = { error: 'busy', conflict: true }
+    const res = await leave()
+    expect(res.status).toBe(409)
   })
 })
 

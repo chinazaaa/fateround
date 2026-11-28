@@ -282,6 +282,22 @@ describe('completePendingFinishedLeave: Word Rush (a player who LEFT a finished 
     })
   })
 
+  it('a recorded leave blocked by an ambiguous participant name is a 409 with nothing attempted, not a retained success', async () => {
+    expect(
+      await completePendingFinishedLeave(
+        client({ data: { status: 'participant_ambiguous' } }),
+        'word_rush',
+        'G',
+        'a',
+        'Ann'
+      )
+    ).toMatchObject({
+      status: 409,
+      deleteAttempted: false,
+      error: expect.stringMatching(/host should rename or remove/),
+    })
+  })
+
   it.each(['game_finished', 'not_left', 'game_missing'])(
     'a refusal (%s: this seat is part of the result, or never left): null, the seat is retained and nothing is claimed deleted',
     async (status) => {

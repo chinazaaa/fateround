@@ -150,6 +150,28 @@ describe('adminEndGame — finish outcome propagation', () => {
     expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: true, trackBookkeeping: false })
   })
 
+  it('closes the rounds BEFORE the finish and again AFTER it (a forced advance in the gap must not leave a round active)', async () => {
+    const { supabase, recorded } = mockSupabase()
+    let beforeFinish = -1
+    markGameFinished.mockImplementation(async () => {
+      beforeFinish = recorded.roundUpdates
+      return { error: null, won: true }
+    })
+    expect(await adminEndGame(supabase, { id: 'AAAA', status: 'active', game_type: 'trivia' })).toEqual({
+      error: null,
+      won: true,
+    })
+    expect(beforeFinish).toBe(1)
+    expect(recorded.roundUpdates).toBe(2)
+  })
+
+  it('a lost finish does not close anything a second time', async () => {
+    const { supabase, recorded } = mockSupabase()
+    markGameFinished.mockResolvedValue({ error: null, won: false })
+    await adminEndGame(supabase, { id: 'AAAA', status: 'active', game_type: 'trivia' })
+    expect(recorded.roundUpdates).toBe(1)
+  })
+
   it('rejects an already-finished game as an error, never as a win', async () => {
     const { supabase } = mockSupabase()
     const result = await adminEndGame(supabase, { id: 'AAAA', status: 'finished', game_type: 'trivia' })
@@ -361,7 +383,12 @@ describe('completeHostLeftCleanup — recovery bound to the finished session', (
 
   it('runs the shared cleanup bound to the session finished_at', async () => {
     const { supabase, recorded } = mockSupabase({ gameRow: FINISHED })
-    expect(await completeHostLeftCleanup(supabase, 'G')).toEqual({ finished: true, hostEnded: true, error: null })
+    expect(await completeHostLeftCleanup(supabase, 'G')).toEqual({
+      finished: true,
+      hostEnded: true,
+      finishedAt: FINISHED_AT,
+      error: null,
+    })
     expect(recorded.roundBounds).toEqual([FINISHED_AT])
     expect(revealFinishedTtlRounds).toHaveBeenCalledTimes(1)
   })
@@ -451,6 +478,7 @@ describe('completeHostLeftCleanup — bound to the finish the caller observed', 
     expect(await completeHostLeftCleanup(supabase, 'G', { finishedAt: FINISHED_AT })).toEqual({
       finished: true,
       hostEnded: true,
+      finishedAt: FINISHED_AT,
       error: null,
       superseded: true,
     })
@@ -462,6 +490,7 @@ describe('completeHostLeftCleanup — bound to the finish the caller observed', 
     expect(await completeHostLeftCleanup(moved.supabase, 'G', { finishedAt: FINISHED_AT })).toEqual({
       finished: true,
       hostEnded: true,
+      finishedAt: FINISHED_AT,
       error: null,
       superseded: true,
     })

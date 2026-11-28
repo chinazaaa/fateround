@@ -117,6 +117,25 @@ export async function runFinishSideEffects(
     ok = false
     console.error(`resolveKnockoutGroupRoom failed for game ${gameId}`, err)
   }
+  // A host-left finish also owes the session-bound cleanup of ITS finish (rounds closed, a Two Truths reveal, chat / message
+  // wipes). It rides on the same durable, leased, retried marker, so it needs no seat, resume token or request: a failure keeps
+  // the marker (the cron sweep retries it) and it is cleared only when the cleanup succeeded or the finish was superseded.
+  // Tracked runners only; a no-op for every finish that is not a host-left one. (Imported lazily: admin-end-game imports this
+  // module.)
+  if (leaseOwner) {
+    if (proceed && !(await proceed())) return { ok: false, lostLease: true, stepFailed: !ok }
+    try {
+      const { completeHostLeftCleanup } = await import('@/lib/admin-end-game')
+      const cleanup = await completeHostLeftCleanup(supabase, gameId, { finishedAt })
+      if (cleanup.error) {
+        ok = false
+        console.error(`host-left cleanup failed for game ${gameId}`, cleanup.error)
+      }
+    } catch (err) {
+      ok = false
+      console.error(`host-left cleanup threw for game ${gameId}`, err)
+    }
+  }
   return { ok }
 }
 
@@ -161,13 +180,19 @@ export type FinishBookkeepingState = 'none' | 'done' | 'held' | 'retry' | 'error
  */
 export async function recoverFinishBookkeeping(
   supabase: SupabaseClient,
-  gameId: string
+  gameId: string,
+  /**
+   * The `finished_at` of the finish the caller OBSERVED: the claim then matches only the marker of exactly that finish
+   * (compared under the games row lock), so a stale caller can never claim the lease of a LATER finish of a replayed game.
+   */
+  expectedFinishedAt?: string | null
 ): Promise<{ state: FinishBookkeepingState; error?: string }> {
   const owner = crypto.randomUUID()
   const { data: claim, error: claimError } = await supabase.rpc('claim_finish_bookkeeping', {
     p_game_id: gameId,
     p_lease_seconds: FINISH_BOOKKEEPING_LEASE_SECONDS,
     p_owner: owner,
+    ...(expectedFinishedAt ? { p_expected_finished_at: expectedFinishedAt } : {}),
   })
   if (claimError) return { state: 'error', error: claimError.message }
   const status = (claim as { status?: string } | null)?.status

@@ -494,8 +494,8 @@ select pg_temp.assert_eq('16d an advance that evaluated another generation activ
 select pg_temp.assert_eq('16d a stale advance cannot move the pointer back to a skipped pending round', public.activate_ttl_round('ST/', 'eeeeeeee-0000-4000-8000-0000000000a2', 2)->>'status', 'stale_round');
 select pg_temp.assert_eq('16d ...the skipped round stays pending and the pointer stays', (select status from public.rounds where id = 'eeeeeeee-0000-4000-8000-0000000000a2') || ':' || (pg_temp.g('ST/')).current_round_number, 'pending:3');
 select pg_temp.assert_eq('16d activation takes a WRITE lock on the game row (two share locks would deadlock on the pointer write)',
-  pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer)'::regprocedure) ~* 'from public.games where id = upper\(p_game_id\) for no key update;', true);
-select pg_temp.assert_eq('16c service role only', has_function_privilege('anon', 'public.activate_ttl_round(text, uuid, integer, integer)', 'execute') or has_function_privilege('authenticated', 'public.activate_ttl_round(text, uuid, integer, integer)', 'execute'), false);
+  pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure) ~* 'from public.games where id = upper\(p_game_id\) for no key update;', true);
+select pg_temp.assert_eq('16c service role only', has_function_privilege('anon', 'public.activate_ttl_round(text, uuid, integer, integer, timestamptz)', 'execute') or has_function_privilege('authenticated', 'public.activate_ttl_round(text, uuid, integer, integer, timestamptz)', 'execute'), false);
 
 -- 9e. A Start in the SAME replay generation (session_started_at set, sessions_played equal) is the same session: the departed
 --     host's linkage is still this leave's to release; a REPLAY (sessions_played differs) keeps it.
@@ -592,7 +592,7 @@ select pg_temp.assert_eq('17d the Word Rush function takes the session row lock 
   and position('from public.games where id = upper(p_game_id) for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)'::regprocedure)) > 0, true);
 select pg_temp.assert_eq('19 service role only', has_function_privilege('anon', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)', 'execute') or has_function_privilege('authenticated', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)', 'execute'), false);
 select pg_temp.assert_eq('17d activation stamps started_at with clock_timestamp()',
-  pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer)'::regprocedure) ~* 'started_at = clock_timestamp\(\)', true);
+  pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure) ~* 'clock_timestamp\(\) - statement_timestamp\(\)', true);
 select pg_temp.assert_eq('17d no function of this change takes the transaction-start time for an event',
   (select count(*) from pg_proc where proname in ('settle_host_leave', 'end_game_if_host_alone', 'remove_player_if_game_open', 'activate_ttl_round')
      and pronamespace = 'public'::regnamespace and pg_get_functiondef(oid) ~* 'v_now := now\(\)|started_at = now\(\)'), 0::bigint);
@@ -805,13 +805,13 @@ select pg_temp.assert_eq('19 ...the handoff record is consumed', (select leaver_
 
 -- 17. The same-name participants a removal counts are LOCKED by that statement and are the rows deleted.
 select pg_temp.assert_eq('17 remove_player_if_game_open locks the counted participants',
-  pg_get_functiondef('public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean)'::regprocedure) ~* 'name = p_participant_name for update', true);
+  pg_get_functiondef('public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean)'::regprocedure) ~* 'pt\.name = p_participant_name[^;]*for update', true);
 select pg_temp.assert_eq('17 both delete exactly the locked rows, never by name again',
   (select count(*) from pg_proc where proname in ('remove_player_if_game_open', 'word_rush_remove_player') and pronamespace = 'public'::regnamespace
      and pg_get_functiondef(oid) ~* 'delete from public.participants where id = any \(coalesce\(v_name_ids'
      and pg_get_functiondef(oid) !~* 'delete from public.participants where game_id = [^;]* and name = '), 2::bigint);
 select pg_temp.assert_eq('17 word_rush_remove_player locks the counted participants',
-  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)'::regprocedure) ~* 'name = v_name for update', true);
+  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz)'::regprocedure) ~* 'pt\.name = v_name[^;]*for update', true);
 
 -- The finish transaction records the bookkeeping marker, bound to its own finished_at, for EVERY finish path (the route resumes
 -- it on the first answer and on a retry whose answer reports finished_now = false), and a repeat never rewrites it.
@@ -830,6 +830,55 @@ select pg_temp.assert_eq('M ...marker still names the same finish', ((pg_temp.g(
 select pg_temp.assert_eq('M ...and its progress', (pg_temp.g('STU')).finish_bookkeeping->>'attempts', '2');
 select pg_temp.assert_eq('M the settlement repeat reports finished_now = false with the reason and keeps the marker',
   pg_temp.settle('STU', false, (pg_temp.g('STU')).sessions_played, true)->>'finished_now' || ':' || (pg_temp.settle('STU', false, (pg_temp.g('STU')).sessions_played, true)->>'result_reason') || ':' || ((pg_temp.g('STU')).finish_bookkeeping->>'attempts'), 'false:host_ended:2');
+
+-- The bookkeeping claim of a caller that OBSERVED a finish matches only that finish's marker.
+select pg_temp.remk('STU', 'active');
+update public.games set status = 'finished', finished_at = '2030-01-01T00:00:00Z', result_reason = 'host_ended',
+  finish_bookkeeping = jsonb_build_object('finished_at', '2030-01-01T00:00:00Z'::timestamptz, 'attempts', 0) where id = 'STU';
+select pg_temp.assert_eq('C a stale finish (F1) claims nothing of a later one (F2)', public.claim_finish_bookkeeping('STU', 60, gen_random_uuid(), '2029-01-01T00:00:00Z')->>'status', 'none');
+select pg_temp.assert_eq('C ...and F2 marker is untouched (no lease, no owner)', (pg_temp.g('STU')).finish_bookkeeping ? 'owner', false);
+select pg_temp.assert_eq('C the matching finish is claimed', public.claim_finish_bookkeeping('STU', 60, gen_random_uuid(), '2030-01-01T00:00:00Z')->>'status', 'claimed');
+select pg_temp.assert_eq('C ...and now holds the lease', (pg_temp.g('STU')).finish_bookkeeping ? 'owner', true);
+
+-- 8. The name fallback never takes a participant that ANOTHER seat is linked to.
+select pg_temp.remk('STY', 'active');
+update public.games set participant_mode = 'joiners' where id = 'STY';
+create temp table nf_ids as select gen_random_uuid() as linked, gen_random_uuid() as free;
+insert into public.participants (id, game_id, name) select linked, 'STY', 'Dup' from nf_ids;
+insert into public.participants (id, game_id, name) select free, 'STY', 'Dup' from nf_ids;
+update public.players set participant_id = (select linked from nf_ids) where id = pg_temp.early('STY');
+select pg_temp.assert_eq('8 the unlinked seat is not "ambiguous" with another seat linked participant', public.remove_player_if_game_open('STY', pg_temp.late('STY'), p_participant_name => 'Dup')->>'status', 'deleted');
+select pg_temp.assert_eq('8 ...only the unreferenced participant went', (select count(*) from public.participants where id = (select free from nf_ids)), 0::bigint);
+select pg_temp.assert_eq('8 ...the participant linked to the other seat stays', (select count(*) from public.participants where id = (select linked from nf_ids)), 1::bigint);
+select pg_temp.assert_eq('8 ...and that seat keeps its link', (select participant_id from public.players where id = pg_temp.early('STY')), (select linked from nf_ids));
+
+select pg_temp.remk('STU', 'waiting');
+update public.games set participant_mode = 'joiners' where id = 'STU';
+create temp table nf2 as select gen_random_uuid() as linked, gen_random_uuid() as free;
+insert into public.participants (id, game_id, name) select linked, 'STU', 'Dup' from nf2;
+insert into public.participants (id, game_id, name) select free, 'STU', 'Dup' from nf2;
+update public.players set participant_id = (select linked from nf2) where id = pg_temp.early('STU');
+update public.players set name = 'Dup' where id = pg_temp.late('STU');
+select pg_temp.assert_eq('8 (Word Rush) the unlinked seat leaves a lobby: deleted, not ambiguous', public.word_rush_remove_player('STU', pg_temp.late('STU'))->>'status', 'deleted');
+select pg_temp.assert_eq('8 (Word Rush) ...only the unreferenced participant went, the linked one stays',
+  (select count(*) from public.participants where id = (select free from nf2))::text || ':' || (select count(*) from public.participants where id = (select linked from nf2))::text, '0:1');
+
+-- 9. A leave for a seat that is already GONE records nothing (and retires a record whose seat is gone).
+select pg_temp.remk('STU', 'active');
+insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, roster)
+  values ('19191919-0000-4000-8000-000000001914', 'STU', 'individual', 'automatic', 1, 3, 60, 'playing', array[pg_temp.late('STU')]);
+select pg_temp.assert_eq('9 a leave for an absent seat: deleted', public.word_rush_remove_player('STU', '00000000-0000-0000-0000-00000000dead')->>'status', 'deleted');
+select pg_temp.assert_eq('9 ...and nothing is recorded for it', (select cardinality(leavers) from public.word_rush_sessions where game_id = 'STU'), 0);
+update public.word_rush_sessions set leavers = array['00000000-0000-0000-0000-00000000dead'::uuid] where game_id = 'STU';
+select pg_temp.assert_eq('9 the delete stage of a recorded leaver whose seat is gone: deleted', public.word_rush_remove_player('STU', '00000000-0000-0000-0000-00000000dead', 'delete')->>'status', 'deleted');
+select pg_temp.assert_eq('9 ...and the record is retired', (select cardinality(leavers) from public.word_rush_sessions where game_id = 'STU'), 0);
+
+-- 11. A Two Truths round starts on the APPLICATION clock plus the time the call spent waiting on the database clock.
+select pg_temp.remk('STY', 'active');
+insert into public.rounds (id, game_id, round_number, status, participant_ids) values ('eeeeeeee-0000-4000-8000-0000000000b1', 'STY', 1, 'pending', '{}');
+select public.activate_ttl_round('STY', 'eeeeeeee-0000-4000-8000-0000000000b1', 1, null, now() - interval '1 hour');
+select pg_temp.assert_eq('11 started_at follows the application time given (not the database clock)',
+  (select started_at between now() - interval '1 hour' and now() - interval '1 hour' + interval '30 seconds' from public.rounds where id = 'eeeeeeee-0000-4000-8000-0000000000b1'), true);
 
 -- No session (a lobby): the seat goes right away.
 select pg_temp.mk('ST"', 'waiting');

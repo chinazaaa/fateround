@@ -277,6 +277,38 @@ alter table public.word_rush_sessions add column if not exists leavers uuid[] no
 alter table public.word_rush_sessions add column if not exists leaver_handoffs jsonb not null default '{}'::jsonb;
 
 
+-- The bookkeeping claim of a caller that OBSERVED a particular finish (a host leave): the same claim as
+-- claim_finish_bookkeeping(text, integer, uuid), but only for the marker whose finished_at is the expected one, compared under
+-- the same games row lock. A stale caller (the room replayed and finished again as F2) finds F2's marker "none" and leaves it
+-- untouched. A new overload: the existing function and its callers are unchanged.
+create or replace function public.claim_finish_bookkeeping(
+  p_game_id text,
+  p_lease_seconds integer,
+  p_owner uuid,
+  p_expected_finished_at timestamptz
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_marker jsonb;
+begin
+  select g.finish_bookkeeping into v_marker from public.games g where g.id = p_game_id for update;
+  if v_marker is null
+     or (p_expected_finished_at is not null
+         and (nullif(v_marker->>'finished_at', '') is null
+              or (v_marker->>'finished_at')::timestamptz is distinct from p_expected_finished_at)) then
+    return jsonb_build_object('status', 'none');
+  end if;
+  return public.claim_finish_bookkeeping(p_game_id, p_lease_seconds, p_owner);
+end;
+$$;
+
+revoke execute on function public.claim_finish_bookkeeping(text, integer, uuid, timestamptz) from public, anon, authenticated;
+grant execute on function public.claim_finish_bookkeeping(text, integer, uuid, timestamptz) to service_role;
+
 -- A seat is never inserted into a game that a HOST LEAVE has finished (result_reason 'host_ended'), decided under the games
 -- row lock: the join handler reads the status and inserts in separate calls, so a host-alone finish (settle_host_leave /
 -- end_game_if_host_alone / remove_player_if_game_open, all FOR UPDATE or FOR NO KEY UPDATE) could commit between them and
@@ -397,7 +429,10 @@ begin
     -- count and the delete nor be deleted with this seat.
     if v_participant_id is null and exists (select 1 from public.players where id = p_player_id and game_id = upper(p_game_id)) then
       select array_agg(id) into v_name_ids from (
-        select id from public.participants where game_id = upper(p_game_id) and name = p_participant_name for update
+        select id from public.participants pt where pt.game_id = upper(p_game_id) and pt.name = p_participant_name
+          -- only rows NO seat references: another seat's linked participant is never this seat's by name
+          and not exists (select 1 from public.players pl where pl.participant_id = pt.id)
+        for update
       ) locked;
       if cardinality(coalesce(v_name_ids, '{}'::uuid[])) > 1 then
         return jsonb_build_object('status', 'participant_ambiguous');
@@ -676,7 +711,10 @@ begin
   -- are the ones deleted (a rename to this name waits instead of slipping between the count and the delete).
   if v_game.participant_mode = 'joiners' and v_seat and v_participant_id is null then
     select array_agg(id) into v_name_ids from (
-      select id from public.participants where game_id = v_game.id and name = v_name for update
+      select id from public.participants pt where pt.game_id = v_game.id and pt.name = v_name
+        -- only rows NO seat references: another seat's linked participant is never this seat's by name
+        and not exists (select 1 from public.players pl where pl.participant_id = pt.id)
+      for update
     ) locked;
   end if;
 
@@ -726,7 +764,9 @@ begin
         where id = v_game.id;
       return jsonb_build_object('status', 'host_ended', 'finished_at', v_now);
     end if;
-    if v_has_session then
+    -- A seat that is already GONE (a second request that passed the caller's seat check) records nothing: it falls through to the
+    -- completion below, which deletes nothing, settles any handoff the record still carries and retires the record.
+    if v_has_session and v_seat then
       update public.word_rush_sessions
         set roster = array_remove(roster, p_player_id),
             prompt_setter_player_id = case
@@ -807,6 +847,11 @@ begin
     );
     update public.word_rush_sessions set leaver_handoffs = leaver_handoffs - p_player_id::text where id = v_session.id;
   end if;
+  -- A recorded leave whose seat was already gone (the delete trigger did not run) is retired here, so the session never lists
+  -- work for a seat that no longer exists.
+  if v_has_session and v_in_leavers then
+    update public.word_rush_sessions set leavers = array_remove(leavers, p_player_id) where id = v_session.id;
+  end if;
   return case when v_settled is null then jsonb_build_object('status', 'deleted')
               else jsonb_build_object('status', 'deleted', 'settled', v_settled) end;
 end;
@@ -821,14 +866,19 @@ grant execute on function public.word_rush_remove_player(text, uuid, text, boole
 -- Two Truths: activate a pending round (and move the game's round pointer) only while the game is ACTIVE, under the games
 -- row lock. The finish cleanup (finish_rounds_of_finished_session) takes the same lock and requires a finished game, so
 -- exactly one wins: if the activation wins, the cleanup closes that round; if the finish wins, the activation writes
--- nothing (an advance that read an active game earlier can no longer open a round of a finished game).
+-- nothing (an advance that read an active game earlier can no longer open a round of a finished game). The admin end closes
+-- the rounds both before and after its finish (adminEndGame), so an activation that lands between them is closed too.
 create or replace function public.activate_ttl_round(
   p_game_id text,
   p_round_id uuid,
   p_round_number integer,
   -- The generation (games.sessions_played) the advance evaluated its rounds in. A Play Again reuses the game id and its rounds
   -- are created under it: an advance that read the rounds of one generation must never activate (and so skip ahead in) another.
-  p_sessions_played integer default null
+  p_sessions_played integer default null,
+  -- The start time on the APPLICATION clock (the clock the round's timer is judged by: timerExpired). The time this call then
+  -- spends waiting for the lock is added on the database's own clock, so a skew between the two clocks never shortens the round
+  -- and a lock wait never eats into the guessing window. NULL: the database clock.
+  p_started_at timestamptz default null
 )
 returns jsonb
 language plpgsql
@@ -868,7 +918,9 @@ begin
   end if;
   update public.rounds
     -- clock_timestamp(): the round starts when it is activated, not when this transaction began waiting for the games lock.
-    set status = 'active', started_at = clock_timestamp(), ended_at = null
+    set status = 'active',
+        started_at = coalesce(p_started_at + (clock_timestamp() - statement_timestamp()), clock_timestamp()),
+        ended_at = null
     where id = p_round_id and game_id = upper(p_game_id) and status = 'pending';
   get diagnostics v_updated = row_count;
   if v_updated = 0 then
@@ -879,5 +931,5 @@ begin
 end;
 $$;
 
-revoke execute on function public.activate_ttl_round(text, uuid, integer, integer) from public, anon, authenticated;
-grant execute on function public.activate_ttl_round(text, uuid, integer, integer) to service_role;
+revoke execute on function public.activate_ttl_round(text, uuid, integer, integer, timestamptz) from public, anon, authenticated;
+grant execute on function public.activate_ttl_round(text, uuid, integer, integer, timestamptz) to service_role;

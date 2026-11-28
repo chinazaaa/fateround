@@ -1873,7 +1873,8 @@ export async function DELETE(req: NextRequest) {
     // means the old resume token cannot retry and the handoff is unresolved.
     // (Also when the seat MAY have been removed: a fresh read settles it either way, and a seat that is still there means the
     // removal was rejected and the leave can simply be repeated.)
-    if ((await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId)) === 'present') return res
+    const seatNow = await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId)
+    if (seatNow === 'present') return res
     const original = (await res
       .clone()
       .json()
@@ -1884,7 +1885,9 @@ export async function DELETE(req: NextRequest) {
       {
         ...original,
         error:
-          'Leaving the game may or may not have completed (the outcome of removing your seat is unknown) and the host handoff could not be completed. Repeating the leave may not work.',
+          seatNow === 'absent'
+            ? 'You left the game, but removing it ended with an error afterwards and the host handoff could not be completed. Repeating the leave may not work.'
+            : 'Leaving the game may or may not have completed (the outcome of removing your seat is unknown) and the host handoff could not be completed. Repeating the leave may not work.',
         removalError: original.error,
         handoff: 'unresolved',
       },
@@ -2022,7 +2025,9 @@ async function settleHostLeave(
     // chat, whatever timestamp it carries. A finish the settlement itself committed (after a same-generation Start), or one
     // of the SAME generation seen again after a lost response, is this leave's own.
     const foreign = !outcome.finished_now && (outcome.replayed ?? outcome.session_changed)
-    if (!foreign && outcome.result_reason === 'host_ended') await resumeHostLeftBookkeeping(admin, h.gameId)
+    if (!foreign && outcome.result_reason === 'host_ended') {
+      await resumeHostLeftBookkeeping(admin, h.gameId, outcome.finished_at)
+    }
     const cleanup = foreign
       ? { finished: true, hostEnded: false, error: null }
       : // Bound to the finish the settlement observed, never to whichever finish the game has by the time this runs.
@@ -2034,9 +2039,13 @@ async function settleHostLeave(
 }
 
 /** Resume the bookkeeping a host-left finish owes (see settleHostLeave); never throws. */
-async function resumeHostLeftBookkeeping(admin: ReturnType<typeof getSupabaseAdmin>, gameId: string) {
+async function resumeHostLeftBookkeeping(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  gameId: string,
+  finishedAt: string | null | undefined
+) {
   try {
-    const resumed = await recoverFinishBookkeeping(admin, gameId)
+    const resumed = await recoverFinishBookkeeping(admin, gameId, finishedAt)
     if (resumed.state === 'error') {
       console.error(`players: resuming post-finish bookkeeping failed for ${gameId}`, resumed.error)
     }
@@ -2084,7 +2093,7 @@ async function completeHostEndedByRemoval(
 ): Promise<string | null> {
   const admin = getSupabaseAdmin()
   // The finish wrote the durable bookkeeping marker itself (tracked): resuming is a lease claim on it.
-  if (h) await resumeHostLeftBookkeeping(admin, gameId)
+  if (h) await resumeHostLeftBookkeeping(admin, gameId, finishedAt)
   const cleanup = await completeHostLeftCleanup(admin, gameId, { finishedAt })
   if (cleanup.error) console.error(`players: cleanup after host-left finish failed for ${gameId}`, cleanup.error)
   // The seat was KEPT, so a failed cleanup can be retried by the host leaving again (the finished-game branch reruns
@@ -2293,7 +2302,9 @@ async function removePlayer(
       const cleanup = await completeHostLeftCleanup(getSupabaseAdmin(), id, { session: leavingHost.session })
       if (cleanup.error) return NextResponse.json({ error: cleanup.error }, { status: 500 })
       // A repeat of a leave whose end response was lost resumes the bookkeeping the finish's marker owes.
-      if (cleanup.hostEnded) await resumeHostLeftBookkeeping(getSupabaseAdmin(), id)
+      if (cleanup.hostEnded && !cleanup.superseded) {
+        await resumeHostLeftBookkeeping(getSupabaseAdmin(), id, cleanup.finishedAt)
+      }
     }
     const pending = await completePendingFinishedLeave(
       getSupabaseAdmin(),
@@ -2402,7 +2413,17 @@ async function removePlayer(
   }
 
   if (isRummyGame(gameType)) {
-    const { error, conflict } = await removeRummyPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, conflict, seatDeleteIssued } = await removeRummyPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    if (error && seatDeleteIssued) {
+      // The seat DELETE was issued and its answer was an error that does not prove a rollback: a delete whose response was
+      // lost can have committed (and the handoff is settled against what is really there). Only a read-back tells.
+      ctx.seatMayBeRemoved = true
+      const presence = await seatPresence(id, playerId)
+      // Gone: the leave IS complete, whatever the answer said. Present: rejected, the leave can be repeated. Unreadable: the
+      // original error stands.
+      if (presence === 'absent') return NextResponse.json({ success: true })
+      return NextResponse.json({ error }, { status: 500 })
+    }
     // A lost race / deadlock after retries is retryable: repeating the leave completes it.
     if (error) return NextResponse.json({ error }, { status: conflict ? 409 : 500 })
     return NextResponse.json({ success: true })

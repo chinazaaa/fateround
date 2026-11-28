@@ -602,7 +602,7 @@ describe('individual round finalization is resumable', () => {
     expect(state.events.filter((e) => e === 'bookkeeping')).toHaveLength(1)
     expect(state.events.filter((e) => e === 'complete')).toHaveLength(1)
     // The runner renews its lease before every bookkeeping step, so a slow-but-alive runner is never taken over.
-    expect(state.events.filter((e) => e === 'renew')).toHaveLength(5)
+    expect(state.events.filter((e) => e === 'renew')).toHaveLength(6)
     expect(state.events.indexOf('finish')).toBeLessThan(state.events.indexOf('claim'))
     expect(state.game.finish_bookkeeping).toBeNull()
     expect(state.session.round_finalize).toBeNull()

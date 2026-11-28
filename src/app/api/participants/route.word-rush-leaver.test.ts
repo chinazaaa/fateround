@@ -14,6 +14,7 @@ const writes: string[] = []
 const leaves: Array<{ gameId: string; playerId: string }> = []
 let outcome: { status: string; [k: string]: unknown } = { status: 'deleted' }
 let gameType = 'word_rush'
+let divergedName = false
 vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/word-rush-server')>()),
   leaveWordRushPlayer: async (_s: unknown, gameId: string, playerId: string) => {
@@ -22,12 +23,21 @@ vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
   },
 }))
 const resolvers = new Proxy({} as Record<string, never>, {
-  get: (_t, table: string) => (call: { op: string }) => {
+  get: (_t, table: string) => (call: { op: string; filters: Record<string, unknown> }) => {
     if (call.op !== 'select') writes.push(`${table}:${call.op}`)
     if (table === 'games')
       return { data: gameRow({ status: 'waiting', game_type: gameType, participant_mode: 'joiners' }), error: null }
     if (table === 'participants') return { data: { id: PARTICIPANT_ID, game_id: 'ABCD', name: 'Leaver' }, error: null }
-    if (table === 'players') return { data: { id: LEAVER, name: 'Leaver' }, error: null }
+    if (table === 'players') {
+      // The seat is linked to the participant but its NAME has diverged (a rename that only updated one of them): only the
+      // link finds it.
+      if (divergedName)
+        return {
+          data: call.filters.participant_id === PARTICIPANT_ID ? { id: LEAVER, name: 'Renamed' } : null,
+          error: null,
+        }
+      return { data: { id: LEAVER, name: 'Leaver' }, error: null }
+    }
     return { data: null, error: null }
   },
 }) as never
@@ -44,6 +54,7 @@ beforeEach(() => {
   leaves.length = 0
   outcome = { status: 'deleted' }
   gameType = 'word_rush'
+  divergedName = false
 })
 
 const call = () =>
@@ -57,6 +68,14 @@ const call = () =>
 
 describe('DELETE /api/participants on a Word Rush joiners game', () => {
   it('removes the linked seat through the leave function, with no direct row delete', async () => {
+    const res = await call()
+    expect(res.status).toBe(200)
+    expect(leaves).toEqual([{ gameId: 'ABCD', playerId: LEAVER }])
+    expect(writes).toEqual([])
+  })
+
+  it('finds the seat by its link, not by name: a seat whose name diverged is still removed through the leave', async () => {
+    divergedName = true
     const res = await call()
     expect(res.status).toBe(200)
     expect(leaves).toEqual([{ gameId: 'ABCD', playerId: LEAVER }])

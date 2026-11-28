@@ -155,7 +155,13 @@ export async function completeHostLeftCleanup(
   supabase: SupabaseClient,
   gameId: string,
   bind: HostLeftCleanupBinding = {}
-): Promise<{ finished: boolean; hostEnded: boolean; error: string | null; superseded?: boolean }> {
+): Promise<{
+  finished: boolean
+  hostEnded: boolean
+  finishedAt?: string
+  error: string | null
+  superseded?: boolean
+}> {
   const { data: game, error } = await supabase
     .from('games')
     .select('status, game_type, result_reason, finished_at, session_started_at, sessions_played')
@@ -190,6 +196,8 @@ export async function completeHostLeftCleanup(
   return {
     finished: true,
     hostEnded: true,
+    // The finish this answer is about: a caller that resumes its bookkeeping binds the claim to exactly this one.
+    finishedAt: game.finished_at,
     ...(outcome.superseded ? { error: null, superseded: true } : { error: outcome.error }),
   }
 }
@@ -245,6 +253,14 @@ export async function adminEndGame(
     .eq('id', gameId)
     .is('result_reason', null)
   if (reasonError) console.error(`admin-end-game: result_reason update failed for ${gameId}`, reasonError)
+  // The game stayed ACTIVE between the first round close and the finish: a forced advance in that gap could have activated the
+  // next pending round (activate_ttl_round accepts any active game with no active round). Nothing may stay active in a
+  // finished game, so the rounds are closed (and a Two Truths round revealed) once more now that the finish is committed.
+  // The first pass leaves the game endable on failure; here the game is already finished, so a failure is surfaced for an
+  // operator and the finish-bound cleanup (Play Again, a repeat) repairs it.
+  const after = await finishGameRounds(supabase, gameId, gameType, new Date().toISOString())
+  if (after.error)
+    console.error(`admin-end-game: closing the rounds after the finish failed for ${gameId}`, after.error)
   return { error: null, won: true }
 }
 

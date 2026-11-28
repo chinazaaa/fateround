@@ -195,12 +195,24 @@ export async function DELETE(req: NextRequest) {
   if (!participant) return NextResponse.json({ error: 'Participant not found' }, { status: 404 })
 
   if (auth.game!.participant_mode === 'joiners') {
-    const { data: linkedPlayer } = await supabase
+    // The seat is found by its LINK (participant_id): the names of a seat and its participant can diverge (a rename that
+    // updated one of them only), and a name lookup would then miss the seat and delete just the participant. Only a seat with
+    // no link at all is matched by name.
+    const { data: byLink } = await supabase
       .from('players')
       .select('id, name')
       .eq('game_id', auth.id)
-      .eq('name', participant.name)
+      .eq('participant_id', participant.id)
       .maybeSingle()
+    const { data: linkedPlayer } = byLink
+      ? { data: byLink }
+      : await supabase
+          .from('players')
+          .select('id, name')
+          .eq('game_id', auth.id)
+          .eq('name', participant.name)
+          .is('participant_id', null)
+          .maybeSingle()
 
     if (linkedPlayer) {
       // Word Rush: the seat of a player who is leaving (or has left) belongs to word_rush_remove_player, which decides under the

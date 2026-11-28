@@ -23,6 +23,22 @@ vi.mock('@/lib/tournament-scoring', () => ({ resolveKnockoutGroupRoom: resolveKn
 const recordFacts = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/trophies/round-facts', () => ({ recordRoundFacts: recordFacts }))
 
+// A host-left finish's session-bound cleanup rides on the tracked bookkeeping: stubbed here, asserted below.
+const hostLeftCleanup = vi.hoisted(() => ({
+  calls: [] as unknown[][],
+  result: { finished: true, hostEnded: true, error: null } as {
+    finished: boolean
+    hostEnded: boolean
+    error: string | null
+  },
+}))
+vi.mock('@/lib/admin-end-game', () => ({
+  completeHostLeftCleanup: async (...args: unknown[]) => {
+    hostLeftCleanup.calls.push(args.slice(1))
+    return hostLeftCleanup.result
+  },
+}))
+
 import {
   markGameFinished,
   recoverAllFinishBookkeeping,
@@ -144,6 +160,18 @@ describe('runPostFinishBookkeeping (the bookkeeping owed to a finish a database 
     expect(recordFacts).toHaveBeenCalledWith(supabase, 'GAME', '2026-01-01T00:00:00.000Z', undefined)
   })
 
+  it("a claim for an OBSERVED finish carries its finished_at (the database matches only that finish's marker); an unbound one does not", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: { status: 'none' }, error: null })
+    await recoverFinishBookkeeping({ rpc, from: vi.fn() } as never, 'GAME', '2026-01-01T00:00:00.000Z')
+    expect(rpc).toHaveBeenCalledWith(
+      'claim_finish_bookkeeping',
+      expect.objectContaining({ p_expected_finished_at: '2026-01-01T00:00:00.000Z' })
+    )
+    rpc.mockClear()
+    await recoverFinishBookkeeping({ rpc, from: vi.fn() } as never, 'GAME')
+    expect(rpc.mock.calls[0][1]).not.toHaveProperty('p_expected_finished_at')
+  })
+
   it('a tracked finish runs it under the durable lease (claims the marker), not directly', async () => {
     const rpc = vi.fn().mockResolvedValue({ data: null, error: null })
     await runPostFinishBookkeeping({ rpc, from: vi.fn() } as never, 'GAME', '2026-01-01T00:00:00.000Z', true)
@@ -179,6 +207,32 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     return { supabase: { from: () => b, rpc } as never, payloads, rpcCalls, inFilters }
   }
 
+  it('a tracked run also performs the host-left cleanup of ITS finish, and a failing cleanup keeps the marker for a retry', async () => {
+    hostLeftCleanup.calls.length = 0
+    hostLeftCleanup.result = { finished: true, hostEnded: true, error: null }
+    const ok = makeTracked({
+      claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 },
+      complete_finish_bookkeeping: 'completed',
+    })
+    expect((await recoverFinishBookkeeping(ok.supabase, 'GAME')).state).toBe('done')
+    expect(hostLeftCleanup.calls).toEqual([['GAME', { finishedAt: '2026-01-01T00:00:00.000Z' }]])
+
+    hostLeftCleanup.result = { finished: true, hostEnded: true, error: 'reveal failed' }
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const failing = makeTracked({
+        claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 },
+        fail_finish_bookkeeping: 'retry',
+      })
+      expect((await recoverFinishBookkeeping(failing.supabase, 'GAME')).state).toBe('retry')
+      expect(failing.rpcCalls.map(([fn]) => fn)).toContain('fail_finish_bookkeeping')
+      expect(failing.rpcCalls.map(([fn]) => fn)).not.toContain('complete_finish_bookkeeping')
+    } finally {
+      log.mockRestore()
+      hostLeftCleanup.result = { finished: true, hostEnded: true, error: null }
+    }
+  })
+
   it('records the marker in the SAME update that flips the game, then runs the bookkeeping under the lease', async () => {
     const { supabase, payloads, rpcCalls } = makeTracked({
       claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 },
@@ -197,7 +251,7 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
       'claim_finish_bookkeeping',
       'complete_finish_bookkeeping',
     ])
-    expect(rpcCalls.filter(([fn]) => fn === 'renew_finish_bookkeeping')).toHaveLength(5) // before every step
+    expect(rpcCalls.filter(([fn]) => fn === 'renew_finish_bookkeeping')).toHaveLength(6) // before every step
     expect(res).toMatchObject({ won: true, bookkeeping: 'done' })
     expect(award).toHaveBeenCalledTimes(1)
   })
