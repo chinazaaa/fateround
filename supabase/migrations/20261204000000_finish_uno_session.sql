@@ -594,6 +594,7 @@ as $$
 declare
   v_id text;
   v_status text;
+  v_pending jsonb;
   v_session public.uno_sessions%rowtype;
   v_exists boolean;
   v_listed boolean;
@@ -603,7 +604,7 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status into v_status from public.games where id = v_id for update;
+  select status, finish_bookkeeping into v_status, v_pending from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
@@ -621,6 +622,12 @@ begin
   if v_listed and v_status is distinct from 'waiting'
      and not (jsonb_typeof(v_session.left_player_ids) = 'array' and v_session.left_player_ids ? p_player_id::text) then
     return jsonb_build_object('status', 'retained');
+  end if;
+
+  -- The finished round's post-finish bookkeeping (placements, facts, stats) still has to read the hand rows: removing a seat of
+  -- a reopened lobby now would delete the row it reads. Nothing is removed; the caller runs the owed bookkeeping and retries.
+  if v_pending is not null and v_exists and v_session.phase = 'finished' then
+    return jsonb_build_object('status', 'bookkeeping_pending');
   end if;
 
   if v_listed and v_status = 'waiting' then
@@ -803,11 +810,12 @@ $$;
 revoke execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean) from public, anon, authenticated;
 grant execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean) to service_role;
 
--- A join that read the game while it was still `waiting` can insert its player row AFTER start_uno_game committed: that
--- seat would hold no hand and no turn in the started round. A SEAT can only be created while the game is `waiting`: the
--- insert takes the games row lock start_uno_game holds, RE-reads the status once the lock is granted and refuses. The
--- joiner retries and the ordinary join rules (viewer policy, a finished game) decide on a fresh read; spectators are never refused.
-create or replace function public.uno_players_join_after_start()
+-- A join that read the game while it was still `waiting` can insert its player row AFTER the start function committed (UNO and
+-- Scrabble): that seat would hold no hand / rack and no turn in the started round. A SEAT can only be created while the game is
+-- `waiting`: the insert takes the games row lock the start holds, RE-reads the status once the lock is granted and refuses with
+-- the distinct error code UF409 (the join route answers 409 "try again"). The joiner retries on a fresh read, where the
+-- ordinary join rules (viewer policy, a finished game) decide; spectators are never refused. Other game types are untouched.
+create or replace function public.players_seat_only_while_waiting()
 returns trigger
 language plpgsql
 security definer
@@ -817,19 +825,19 @@ declare
   v_status text;
 begin
   if coalesce(new.spectator, false) = false then
-    select status into v_status from public.games where id = new.game_id and game_type = 'uno' for share;
+    select status into v_status from public.games where id = new.game_id and game_type in ('uno', 'scrabble') for share;
     if found and v_status is distinct from 'waiting' then
-      raise exception 'uno: a seat can only be created while the game is waiting' using errcode = 'check_violation';
+      raise exception 'a seat can only be created while the game is waiting' using errcode = 'UF409';
     end if;
   end if;
   return new;
 end;
 $$;
 
-revoke execute on function public.uno_players_join_after_start() from public, anon, authenticated;
-grant execute on function public.uno_players_join_after_start() to service_role;
+revoke execute on function public.players_seat_only_while_waiting() from public, anon, authenticated;
+grant execute on function public.players_seat_only_while_waiting() to service_role;
 
-drop trigger if exists uno_players_join_after_start on public.players;
-create trigger uno_players_join_after_start
+drop trigger if exists players_seat_only_while_waiting on public.players;
+create trigger players_seat_only_while_waiting
   before insert on public.players
-  for each row execute function public.uno_players_join_after_start();
+  for each row execute function public.players_seat_only_while_waiting();

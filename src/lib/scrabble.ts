@@ -4,6 +4,7 @@ import {
   BOOKKEEPING_PENDING_ERROR,
   callFinishRpc,
   callStartRpc,
+  recoverOwedBookkeeping,
   roundPayload,
   type FinishResult,
   type FinishRound,
@@ -1288,6 +1289,11 @@ async function removeScrabbleLobbySeat(
   if (outcome.status === 'live') return 'retry'
   // A published result keeps its seat and rows (decided under the lock, whatever an earlier lookup saw).
   if (outcome.status === 'retained') return { error: null, retained: true }
+  // the finished round still owes its bookkeeping, which reads this seat's score row: run it, then decide again
+  if (outcome.status === 'bookkeeping_pending') {
+    await recoverOwedBookkeeping(supabase, gameId)
+    return 'retry'
+  }
   if (outcome.status !== 'removed') {
     return {
       error: internalErrorMessage(

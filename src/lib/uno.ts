@@ -5,6 +5,7 @@ import {
   BOOKKEEPING_PENDING_ERROR,
   callFinishRpc,
   callStartRpc,
+  recoverOwedBookkeeping,
   roundPayload,
   type FinishResult,
   type FinishRound,
@@ -3954,6 +3955,8 @@ async function removeUnoPlayerOnce(
         if (nextOld !== removedIndex && nextSeat) {
           currentTurnIndex = turnOrder.indexOf(nextSeat)
           update.current_turn_index = currentTurnIndex
+          // the draw the leaver made (a playable card held back) belongs to THEM: the next seat starts its turn clean
+          update.drawn_card_id = null
         }
       }
       const nextPlayerId = turnOrder[currentTurnIndex]
@@ -4001,6 +4004,11 @@ async function removeUnoLobbySeat(
   const outcome = (removed ?? {}) as { status?: string; reason?: string }
   if (outcome.status === 'live') return 'retry'
   if (outcome.status === 'retained') return { error: null, retained: true }
+  // the finished round still owes its bookkeeping, which reads this seat's rows: run it, then decide again
+  if (outcome.status === 'bookkeeping_pending') {
+    await recoverOwedBookkeeping(supabase, gameId)
+    return 'retry'
+  }
   if (outcome.status !== 'removed') {
     return {
       error: internalErrorMessage(

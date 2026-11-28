@@ -34,6 +34,8 @@ begin
   insert into public.uno_sessions (game_id, turn_order, phase, draw_pile, status_message, updated_at)
     values (gid, array[pg_temp.pid(n * 10 + 1), pg_temp.pid(n * 10 + 2), pg_temp.pid(n * 10 + 3)], 'playing',
             '[{"id":"w1"}]'::jsonb, 'playing', t0);
+  -- a RUNNING turn deadline, so a finish that stops clearing it is visible
+  update public.uno_sessions set turn_deadline_at = now() + interval '1 hour' where game_id = gid;
   insert into public.uno_player_hands (game_id, player_id, cards, player_order) values
     (gid, pg_temp.pid(n * 10 + 1), '[{"id":"a1"}]', 0), (gid, pg_temp.pid(n * 10 + 2), '[{"id":"b1"}]', 1),
     (gid, pg_temp.pid(n * 10 + 3), '[{"id":"c1"}]', 2);
@@ -188,9 +190,9 @@ declare
 begin
   -- a player whose uuid has HEX LETTERS (an all-digit uuid reads the same upper and lower case)
   -- fixture: a seat inserted into a round that is already active (the join guard is for real joins)
-  alter table public.players disable trigger uno_players_join_after_start;
+  alter table public.players disable trigger players_seat_only_while_waiting;
   insert into public.players (id, game_id, name) values ('abcdef00-0000-0000-0000-0000000000ab', 'GU5N', 'Hex');
-  alter table public.players enable trigger uno_players_join_after_start;
+  alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GU5N', 'abcdef00-0000-0000-0000-0000000000ab', '[]', 9);
   update public.games set uno_series_scores = jsonb_build_object('abcdef00-0000-0000-0000-0000000000ab', 10) where id = 'GU5N';
   perform pg_temp.assert_eq('5n uppercase winner spelling', public.finish_uno_session('GU5N', v_v, '{}'::jsonb, '[]'::jsonb,
@@ -258,9 +260,9 @@ begin
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(121), 'cards', '[]'::jsonb), jsonb_build_object('player_id', pg_temp.pid(121), 'stats', '{}'::jsonb)))->>'status', 'invalid');
   -- a player id with hex letters, so its lower- and upper-case spellings really differ as text
   -- fixture: a seat inserted into a round that is already active (the join guard is for real joins)
-  alter table public.players disable trigger uno_players_join_after_start;
+  alter table public.players disable trigger players_seat_only_while_waiting;
   insert into public.players (id, game_id, name) values ('abcdef00-0000-0000-0000-00000000abcd', 'GUB', 'Hex');
-  alter table public.players enable trigger uno_players_join_after_start;
+  alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUB', 'abcdef00-0000-0000-0000-00000000abcd', '[]', 9);
   perform pg_temp.assert_eq('6c duplicate player id, mixed case', public.finish_uno_session('GUB', v_v, '{}'::jsonb,
     '[{"player_id":"abcdef00-0000-0000-0000-00000000abcd","cards":[]},{"player_id":"ABCDEF00-0000-0000-0000-00000000ABCD","stats":{}}]'::jsonb)->>'status', 'invalid');
@@ -279,7 +281,13 @@ begin
   perform pg_temp.assert_eq('6c removal of another game player', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb, null, null, pg_temp.pid(111))->>'status', 'invalid');
   perform pg_temp.assert_eq('6c nothing written', (pg_temp.sess('GUB')).phase, 'playing');
   perform pg_temp.assert_eq('6c game still active', (pg_temp.g('GUB')).status, 'active');
-  perform pg_temp.assert_eq('6c nothing of the rejected payloads was written', (pg_temp.sess('GUB')).phase, 'playing');
+  -- every entity the rejected batches could have written: the other game's hand, seat and spectator flag, and this game's
+  -- own hand / stats / rows named by the duplicate-write payload
+  perform pg_temp.assert_eq('6c the other game''s player is untouched', ((pg_temp.hand('GUC', 11, 1))::text,
+    (select count(*) from public.players where id = pg_temp.pid(111)), (select spectator from public.players where id = pg_temp.pid(111)))::text, '("[{""id"": ""a1""}]",1,f)');
+  perform pg_temp.assert_eq('6c this game''s rows are untouched', ((pg_temp.hand('GUB', 12, 1))::text,
+    (select count(*) from public.players where game_id = 'GUB' and spectator = true),
+    (select count(*) from public.uno_player_hands where game_id = 'GUB' and stats <> '{}'::jsonb))::text, '("[{""id"": ""a1""}]",0,0)');
 end $$;
 
 -- 6d. Round identity: a finish decided about another round is lost; a replayed (waiting) game is never re-finished.
@@ -450,9 +458,9 @@ begin
   -- a rematch re-dealt the SAME (previously marked) player: the replacement session carries no marker, so a stale cleanup
   -- deletes nothing of the new round, even though the new session is finished
   -- fixture: a seat inserted into a round that is already active (the join guard is for real joins)
-  alter table public.players disable trigger uno_players_join_after_start;
+  alter table public.players disable trigger players_seat_only_while_waiting;
   insert into public.players (id, game_id, name) values (pg_temp.pid(171), 'GUH', 'A');
-  alter table public.players enable trigger uno_players_join_after_start;
+  alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUH', pg_temp.pid(171), '[{"id":"new"}]', 0);
   update public.uno_sessions set left_player_ids = '[]'::jsonb, phase = 'finished' where game_id = 'GUH';
   perform pg_temp.assert_eq('6h replaced round', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'none');
@@ -539,9 +547,9 @@ begin
   perform pg_temp.assert_eq('6k orphan: seat gone from the rotation', (pg_temp.sess('GUK')).turn_order = array[pg_temp.pid(223)], true);
   -- a fresh seat in the reopened lobby (finished session still listing it): it exists before, and is gone after
   -- fixture: a seat inserted into a round that is already active (the join guard is for real joins)
-  alter table public.players disable trigger uno_players_join_after_start;
+  alter table public.players disable trigger players_seat_only_while_waiting;
   insert into public.players (id, game_id, name) values (pg_temp.pid(224), 'GUK', 'D');
-  alter table public.players enable trigger uno_players_join_after_start;
+  alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUK', pg_temp.pid(224), '[{"id":"d1"}]', 3);
   update public.uno_sessions set phase = 'finished', turn_order = array[pg_temp.pid(223), pg_temp.pid(224)] where game_id = 'GUK';
   update public.games set status = 'waiting' where id = 'GUK';
@@ -675,7 +683,7 @@ begin
   begin
     insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(361), 'GUV', 'Late', false);
     raise exception 'FAIL 6m3: a seat was created in an active uno round';
-  exception when check_violation then null; end;
+  exception when sqlstate 'UF409' then null; end;
   perform pg_temp.assert_eq('6m3 refused: no row', (select count(*) from public.players where id = pg_temp.pid(361)), 0::bigint);
   insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(361), 'GUV', 'Watcher', true);
   perform pg_temp.assert_eq('6m3 a spectator may join an active round', (select spectator from public.players where id = pg_temp.pid(361)), true);
@@ -683,14 +691,27 @@ begin
   begin
     insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(362), 'GUV', 'TooLate', false);
     raise exception 'FAIL 6m3: a seat was created in a finished uno round';
-  exception when check_violation then null; end;
+  exception when sqlstate 'UF409' then null; end;
   update public.games set status = 'active' where id = 'GUV';
   insert into public.games (id, title, host_token, game_type, status) values ('GUX', 'lobby', 'tok-GUX', 'uno', 'waiting');
   insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(371), 'GUX', 'Early', false);
   perform pg_temp.assert_eq('6m3 waiting lobby: a seat', (select spectator from public.players where id = pg_temp.pid(371)), false);
-  insert into public.games (id, title, host_token, game_type, status) values ('GUY', 'other', 'tok-GUY', 'scrabble', 'active');
+  insert into public.games (id, title, host_token, game_type, status) values ('GUY', 'other', 'tok-GUY', 'trivia', 'active');
   insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(381), 'GUY', 'Other', false);
   perform pg_temp.assert_eq('6m3 other game types are untouched', (select spectator from public.players where id = pg_temp.pid(381)), false);
+end $$;
+
+-- 6n0. A reopened lobby's seat is NOT removed while the finished round's bookkeeping is still owed (it reads the hand rows).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUR', 47, false);
+begin
+  update public.uno_sessions set phase = 'finished' where game_id = 'GUR';
+  update public.games set status = 'waiting', finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0) where id = 'GUR';
+  perform pg_temp.assert_eq('6n0 owed bookkeeping', public.remove_uno_lobby_seat('GUR', pg_temp.pid(471))->>'status', 'bookkeeping_pending');
+  perform pg_temp.assert_eq('6n0 nothing removed', ((select count(*) from public.players where game_id = 'GUR'), (select count(*) from public.uno_player_hands where game_id = 'GUR'))::text, '(3,3)');
+  update public.games set finish_bookkeeping = null where id = 'GUR';
+  perform pg_temp.assert_eq('6n0 once settled the removal proceeds', public.remove_uno_lobby_seat('GUR', pg_temp.pid(471))->>'status', 'removed');
 end $$;
 
 -- 6n1. A live-leave patch is never applied to the orphan session of a `waiting` game: the caller removes the lobby seat.

@@ -1342,6 +1342,17 @@ describe('the turn passes in the DIRECTION of play, skipping seats that are out,
     expect(t.uno_sessions[0].current_turn_index).toBe(2) // D, because C is out
   })
 
+  it('the draw the leaver made does not follow the turn: the next seat starts clean; an unrelated leave keeps it', async () => {
+    const t = unoTables()
+    Object.assign(t.uno_sessions[0], { current_turn_index: 2, direction: -1, drawn_card_id: 'C-drawn' })
+    expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'C', 'C')).toEqual({ error: null })
+    expect(t.uno_sessions[0].drawn_card_id ?? null).toBeNull()
+    const keep = unoTables()
+    Object.assign(keep.uno_sessions[0], { current_turn_index: 2, drawn_card_id: 'C-drawn' })
+    expect(await removeUnoPlayer(makeDb(keep).supabase, 'G', 'A', 'A')).toEqual({ error: null })
+    expect(keep.uno_sessions[0].drawn_card_id).toBe('C-drawn')
+  })
+
   it('a leaver who is not on turn does not move the turn', async () => {
     const t = unoTables()
     t.uno_sessions[0].current_turn_index = 2
@@ -1402,6 +1413,45 @@ describe('a three-seat leave from a waiting game with an orphan live session is 
     expect(t.scrabble_sessions[0].turn_order).toEqual(['A', 'B'])
     expect(t.scrabble_sessions[0].phase).toBe('playing')
     expect(rec.rpcs.map((c) => c.name)).toEqual(['leave_scrabble_seat', 'remove_scrabble_lobby_seat'])
+  })
+})
+
+describe('a reopened-lobby leave while the finished round still owes its bookkeeping', () => {
+  const owedOnce = (db: ReturnType<typeof makeDb>, lobbyRpc: string) => {
+    const names: string[] = []
+    const real = db.supabase.rpc
+    let owed = true
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      names.push(name)
+      if (name === lobbyRpc && owed) {
+        owed = false
+        return Promise.resolve({ data: { status: 'bookkeeping_pending' }, error: null })
+      }
+      return real(name, args)
+    }
+    return names
+  }
+
+  it('uno: the owed bookkeeping is run, nothing is removed meanwhile, then the leave is decided again', async () => {
+    const t = unoTables()
+    Object.assign(t.uno_sessions[0], { phase: 'finished' })
+    t.games[0].status = 'waiting'
+    const db = makeDb(t)
+    const names = owedOnce(db, 'remove_uno_lobby_seat')
+    expect(await removeUnoPlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
+    expect(names).toEqual(['remove_uno_lobby_seat', 'claim_finish_bookkeeping', 'remove_uno_lobby_seat'])
+    expect(t.players.map((p) => p.id)).not.toContain('C')
+  })
+
+  it('scrabble: the owed bookkeeping is run, nothing is removed meanwhile, then the leave is decided again', async () => {
+    const t = scrabbleTables()
+    Object.assign(t.scrabble_sessions[0], { phase: 'finished' })
+    t.games[0].status = 'waiting'
+    const db = makeDb(t)
+    const names = owedOnce(db, 'remove_scrabble_lobby_seat')
+    expect(await removeScrabblePlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
+    expect(names).toEqual(['remove_scrabble_lobby_seat', 'claim_finish_bookkeeping', 'remove_scrabble_lobby_seat'])
+    expect(t.players.map((p) => p.id)).not.toContain('C')
   })
 })
 

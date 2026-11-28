@@ -10,9 +10,10 @@ import {
 } from '@/test-support/host-auth'
 
 /**
- * A DELAYED Play Again (a duplicate tap, a retry) read the finished round A. By the time it writes, an earlier one has
- * reopened the lobby and the rematch was started (round B, `sessions_played` advanced). Its reset must not put round B
- * back into `waiting`: the games update is claimed on the round identity it read.
+ * Play Again destroys round data game-wide (votes, rounds, UNO hands, ...). A DELAYED duplicate (a double tap, a retry) that
+ * read round N must not do ANY of it once round N+1 exists: the request first CLAIMS the round it read (one guarded update of
+ * `sessions_played`), before the first destructive write, and answers 409 having touched nothing when it loses. A request
+ * that fails after the claim puts the round identity back. A UNO / Scrabble round whose bookkeeping is still owed is not reset.
  */
 
 vi.mock('next/server', async (importOriginal) => ({
@@ -23,19 +24,44 @@ vi.mock('next/server', async (importOriginal) => ({
 }))
 vi.mock('server-only', () => ({}))
 
+const clearUnoSessionData = vi.fn()
+vi.mock('@/lib/uno', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/uno')>()),
+  clearUnoSessionData: (...args: unknown[]) => clearUnoSessionData(...args),
+}))
+const recoverOwedBookkeeping = vi.fn()
+vi.mock('@/lib/finish-session', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/finish-session')>()),
+  recoverOwedBookkeeping: (...args: unknown[]) => recoverOwedBookkeeping(...args),
+}))
+
 let game: Record<string, unknown>
-/** What the claimed UPDATE finds: the row when the identity still matches, nothing when a rematch moved it on. */
-let storedSessionsPlayed = 1
-const updates: { payload: unknown; filters: Record<string, unknown> }[] = []
+let stored: { sessions_played: number; finish_bookkeeping: unknown }
+/** every write, in order: `games:<json payload>@<sessions_played filter>` or `<table>:delete` */
+const log: string[] = []
+let failRoundsDelete = false
 
 const supabase = makeSupabaseStub({
   games: (ctx: ResolverContext) => {
     if (ctx.op === 'update') {
-      updates.push({ payload: ctx.payload, filters: { ...ctx.filters } })
       const wants = ctx.filters['sessions_played']
-      return { data: wants === storedSessionsPlayed ? { ...game, ...(ctx.payload as object) } : null, error: null }
+      const payload = ctx.payload as Record<string, unknown>
+      log.push(`games:update ${JSON.stringify(Object.keys(payload).sort())}@${String(wants)}`)
+      if (wants !== stored.sessions_played) return { data: null, error: null }
+      if (typeof payload.sessions_played === 'number') stored.sessions_played = payload.sessions_played
+      return { data: { ...game, ...payload }, error: null }
     }
+    if (ctx.selects.includes('finish_bookkeeping'))
+      return { data: { finish_bookkeeping: stored.finish_bookkeeping }, error: null }
     return { data: game, error: null }
+  },
+  votes: (ctx) => (log.push(`votes:${ctx.op}`), { data: null, error: null }),
+  rounds: (ctx) => {
+    if (ctx.op === 'delete') {
+      log.push('rounds:delete')
+      return { data: null, error: failRoundsDelete ? { message: 'boom' } : null }
+    }
+    return { data: [], error: null }
   },
 })
 vi.mock('@/lib/supabase-admin', () => ({ getSupabaseAdmin: () => supabase }))
@@ -49,26 +75,63 @@ beforeAll(async () => {
 }, 60_000)
 
 beforeEach(() => {
-  game = gameRow({ status: 'finished', game_type: 'scrabble', sessions_played: 1 })
-  storedSessionsPlayed = 1
-  updates.length = 0
+  game = gameRow({ status: 'finished', game_type: 'uno', sessions_played: 1 })
+  stored = { sessions_played: 1, finish_bookkeeping: null }
+  log.length = 0
+  failRoundsDelete = false
+  clearUnoSessionData.mockReset().mockResolvedValue({ error: null })
+  recoverOwedBookkeeping.mockReset().mockResolvedValue(undefined)
 })
 
 const post = () => POST(jsonRequest(`/api/games/${GAME_CODE}/play-again`, { hostToken: HOST_TOKEN }), codeParams())
 
-describe('POST /api/games/[code]/play-again — a delayed duplicate', () => {
-  it('the reset is claimed on the round it read (sessions_played) and succeeds for the current round', async () => {
+describe('POST /api/games/[code]/play-again — claiming the round before destroying anything', () => {
+  it('claims sessions_played FIRST, then clears, then resets on the claimed value', async () => {
     const res = await post()
     expect(res.status).toBe(200)
-    const reset = updates.find((u) => (u.payload as { status?: string }).status === 'waiting')
-    expect(reset?.filters['sessions_played']).toBe(1)
-    expect((reset?.payload as { sessions_played?: number }).sessions_played).toBe(2)
+    const claimAt = log.findIndex((l) => l.startsWith('games:update ["sessions_played"]@1'))
+    const deleteAt = log.findIndex((l) => l === 'votes:delete')
+    const resetAt = log.findIndex((l) => l.includes('"status"') && l.endsWith('@2'))
+    expect(claimAt).toBeGreaterThanOrEqual(0)
+    expect(deleteAt).toBeGreaterThan(claimAt)
+    expect(resetAt).toBeGreaterThan(deleteAt)
+    expect(clearUnoSessionData).toHaveBeenCalledTimes(1)
   })
 
-  it('a duplicate whose round has moved on (a rematch started) is a 409 and leaves the game alone', async () => {
-    storedSessionsPlayed = 2
+  it('a duplicate whose round has moved on is a 409 and runs NO destructive write, UNO clear included', async () => {
+    stored.sessions_played = 2
     const res = await post()
     expect(res.status).toBe(409)
     await expect(res.json()).resolves.toEqual({ error: 'The game changed — please try again.' })
+    expect(log.filter((l) => !l.startsWith('games:update'))).toEqual([])
+    expect(clearUnoSessionData).not.toHaveBeenCalled()
+  })
+
+  it('a request that fails after the claim puts the round identity back', async () => {
+    failRoundsDelete = true
+    const res = await post()
+    expect(res.status).toBe(500)
+    expect(stored.sessions_played).toBe(1)
+    expect(log).toContain('games:update ["sessions_played"]@2')
+  })
+
+  it('UNO bookkeeping that is still owed leaves the round intact and answers retryably', async () => {
+    stored.finish_bookkeeping = { finished_at: 'x', attempts: 0 }
+    const res = await post()
+    expect(res.status).toBe(409)
+    expect(recoverOwedBookkeeping).toHaveBeenCalledTimes(1)
+    expect(log).toEqual([])
+    expect(clearUnoSessionData).not.toHaveBeenCalled()
+    expect(stored.sessions_played).toBe(1)
+  })
+
+  it('owed bookkeeping that the recovery completes lets the same request proceed', async () => {
+    stored.finish_bookkeeping = { finished_at: 'x', attempts: 0 }
+    recoverOwedBookkeeping.mockImplementation(async () => {
+      stored.finish_bookkeeping = null
+    })
+    const res = await post()
+    expect(res.status).toBe(200)
+    expect(clearUnoSessionData).toHaveBeenCalledTimes(1)
   })
 })

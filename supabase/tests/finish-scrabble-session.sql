@@ -23,9 +23,11 @@ create function pg_temp.pid(n int) returns uuid language sql as $$ select ('0000
 -- A live Scrabble game GS<n>: players n*10+1..3, a session, three player-state rows (scores 10 / 20 / 30).
 create function pg_temp.mk(gid text, n int) returns timestamptz language plpgsql as $$
 begin
-  insert into public.games (id, title, host_token, game_type, status) values (gid, 'finish test', 'tok-' || gid, 'scrabble', 'active');
+  insert into public.games (id, title, host_token, game_type, status) values (gid, 'finish test', 'tok-' || gid, 'scrabble', 'waiting');
   insert into public.players (id, game_id, name) values
     (pg_temp.pid(n * 10 + 1), gid, 'A'), (pg_temp.pid(n * 10 + 2), gid, 'B'), (pg_temp.pid(n * 10 + 3), gid, 'C');
+  -- activated AFTER the seats exist (a seat inserted into a round that is not waiting is refused, see 6k3)
+  update public.games set status = 'active' where id = gid;
   insert into public.scrabble_sessions (game_id, turn_order, phase, status_message, turn_deadline_at, turn_started_at)
     values (gid, array[pg_temp.pid(n * 10 + 1), pg_temp.pid(n * 10 + 2), pg_temp.pid(n * 10 + 3)], 'playing', 'playing', now(), now());
   insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values
@@ -173,7 +175,9 @@ begin
   perform pg_temp.assert_eq('6c duplicate player id', public.finish_scrabble_session('GSB', v_v, '{}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(121), 'score', 1), jsonb_build_object('player_id', pg_temp.pid(121), 'score', 2)))->>'status', 'invalid');
   -- a player id with hex letters, so its lower- and upper-case spellings really differ as text
+  alter table public.players disable trigger players_seat_only_while_waiting;
   insert into public.players (id, game_id, name) values ('abcdef00-0000-0000-0000-00000000abcd', 'GSB', 'Hex');
+  alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('GSB', 'abcdef00-0000-0000-0000-00000000abcd', '[]', 0, 9);
   perform pg_temp.assert_eq('6c duplicate player id, mixed case', public.finish_scrabble_session('GSB', v_v, '{}'::jsonb,
     '[{"player_id":"abcdef00-0000-0000-0000-00000000abcd","score":1},{"player_id":"ABCDEF00-0000-0000-0000-00000000ABCD","score":2}]'::jsonb)->>'status', 'invalid');
@@ -483,7 +487,9 @@ begin
     (select count(*) from public.scrabble_player_state where player_id = pg_temp.pid(222)), (select turn_order = array[pg_temp.pid(221)] from public.scrabble_sessions where game_id = 'GSO'))::text, '(0,0,t)');
   -- a PUBLISHED result (finished round, game not waiting) keeps its seat and rows
   insert into public.games (id, title, host_token, game_type, status) values ('GSK', 'published', 'tok-GSK', 'scrabble', 'finished');
+  alter table public.players disable trigger players_seat_only_while_waiting;
   insert into public.players (id, game_id, name) values (pg_temp.pid(211), 'GSK', 'A'), (pg_temp.pid(212), 'GSK', 'B');
+  alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.scrabble_sessions (game_id, turn_order, phase) values ('GSK', array[pg_temp.pid(211), pg_temp.pid(212)], 'finished');
   insert into public.scrabble_player_state (game_id, player_id) values ('GSK', pg_temp.pid(211)), ('GSK', pg_temp.pid(212));
   perform pg_temp.assert_eq('6i published result', public.remove_scrabble_lobby_seat('GSK', pg_temp.pid(211))->>'status', 'retained');
@@ -612,6 +618,46 @@ begin
   perform pg_temp.assert_eq('6k1 unknown state target: session, game and every state row unchanged',
     ((pg_temp.sess('GSR')).phase, (pg_temp.sess('GSR')).updated_at, (pg_temp.g('GSR')).status,
      (select string_agg(score::text, ',' order by player_id) from public.scrabble_player_state where game_id = 'GSR'))::text, v_before);
+end $$;
+
+-- 6k3. A SEAT cannot be created in a scrabble round that is not waiting (a join that read the lobby before the start): refused
+--      with the distinct code UF409 under the games lock; spectators and other game types are untouched.
+do $$
+begin
+  perform pg_temp.mk('GST', 44);
+  begin
+    insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(445), 'GST', 'Late', false);
+    raise exception 'FAIL 6k3: a seat was created in an active scrabble round';
+  exception when sqlstate 'UF409' then null; end;
+  insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(445), 'GST', 'Watcher', true);
+  perform pg_temp.assert_eq('6k3 a spectator may join', (select spectator from public.players where id = pg_temp.pid(445)), true);
+end $$;
+
+-- 6k4. An unsupported clock mode is `invalid` (never a raised constraint violation) in every function that writes a patch.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GSU', 45);
+  v_w jsonb := jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(451), 'score', 1));
+begin
+  perform pg_temp.assert_eq('6k4 finish', public.finish_scrabble_session('GSU', v_v, '{"clock_mode":"bogus"}'::jsonb, v_w)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6k4 move', public.apply_scrabble_move('GSU', v_v, '{"clock_mode":"bogus"}'::jsonb, v_w)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6k4 leave', public.leave_scrabble_seat('GSU', pg_temp.pid(451), v_v, '{"clock_mode":"bogus"}'::jsonb)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6k4 nothing written', ((pg_temp.sess('GSU')).updated_at = v_v, (select count(*) from public.players where game_id = 'GSU'))::text, '(t,3)');
+  perform pg_temp.assert_eq('6k4 both valid modes stay accepted', public.apply_scrabble_move('GSU', v_v, '{"clock_mode":"chess"}'::jsonb, v_w)->>'status', 'applied');
+end $$;
+
+-- 6k5. A reopened lobby's seat is NOT removed while the finished round's bookkeeping is still owed (it reads the score rows).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GSV', 46);
+begin
+  update public.scrabble_sessions set phase = 'finished' where game_id = 'GSV';
+  update public.games set status = 'waiting', finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0) where id = 'GSV';
+  perform pg_temp.assert_eq('6k5 owed bookkeeping', public.remove_scrabble_lobby_seat('GSV', pg_temp.pid(461))->>'status', 'bookkeeping_pending');
+  perform pg_temp.assert_eq('6k5 nothing removed', ((select count(*) from public.players where game_id = 'GSV'), (select count(*) from public.scrabble_player_state where game_id = 'GSV'),
+    array_length((pg_temp.sess('GSV')).turn_order, 1))::text, '(3,3,3)');
+  update public.games set finish_bookkeeping = null where id = 'GSV';
+  perform pg_temp.assert_eq('6k5 once settled the removal proceeds', public.remove_scrabble_lobby_seat('GSV', pg_temp.pid(461))->>'status', 'removed');
 end $$;
 
 -- 6k2. A JSON null aimed at a NOT NULL column is `invalid` (never a raised error) in every function that writes a patch.

@@ -161,6 +161,10 @@ begin
   if public.session_payload_nulls_required_column('scrabble_sessions', p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column', 'games_flipped', false);
   end if;
+  -- a clock mode the session constraint would reject is `invalid`, never a raised error
+  if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end if;
   -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
   begin
     perform jsonb_populate_record(null::public.scrabble_sessions, p_session_patch);
@@ -300,6 +304,10 @@ begin
   end if;
   if public.session_payload_nulls_required_column('scrabble_sessions', p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  -- a clock mode the session constraint would reject is `invalid`, never a raised error
+  if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
   end if;
   -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
   begin
@@ -581,6 +589,7 @@ as $$
 declare
   v_id text;
   v_status text;
+  v_pending jsonb;
   v_session public.scrabble_sessions%rowtype;
   v_exists boolean;
 begin
@@ -589,7 +598,7 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status into v_status from public.games where id = v_id for update;
+  select status, finish_bookkeeping into v_status, v_pending from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
@@ -605,6 +614,11 @@ begin
   if v_exists and v_session.phase = 'finished' and p_player_id = any (v_session.turn_order)
      and v_status is distinct from 'waiting' then
     return jsonb_build_object('status', 'retained');
+  end if;
+  -- The finished round's post-finish bookkeeping (placements, facts) still has to read its score rows: removing a seat of a
+  -- reopened lobby now would delete the row it reads. Nothing is removed; the caller runs the owed bookkeeping and retries.
+  if v_pending is not null and v_exists and v_session.phase = 'finished' then
+    return jsonb_build_object('status', 'bookkeeping_pending');
   end if;
 
   -- the seat first (a finished session of a reopened lobby still lists it), then the rows
@@ -682,6 +696,10 @@ begin
   end if;
   if public.session_payload_nulls_required_column('scrabble_sessions', p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  -- a clock mode the session constraint would reject is `invalid`, never a raised error
+  if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
   end if;
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
