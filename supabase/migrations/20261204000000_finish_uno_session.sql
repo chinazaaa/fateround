@@ -540,7 +540,9 @@ begin
   if coalesce(v_team, false) and p_player_id = any (v_session.turn_order) then
     -- Team-Up: a seat of the live rotation STAYS in it (seat parity) and is marked departed; removing it would shift the
     -- remaining seats' parity mid-round
+    -- (the rotation itself must be unchanged too: a reordered rotation would flip the teams)
     if not coalesce(p_player_id = any (v_next.turn_order)
+                    and v_next.turn_order is not distinct from v_session.turn_order
                     and jsonb_typeof(v_next.left_player_ids) = 'array'
                     and v_next.left_player_ids ? p_player_id::text, false) then
       return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed');
@@ -647,6 +649,8 @@ as $$
 declare
   v_id text;
   v_status text;
+  v_timer integer;
+  v_now timestamptz;
   v_bad text;
   v_cols text;
   v_elem jsonb;
@@ -658,7 +662,7 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status into v_status from public.games where id = v_id for update;
+  select status, timer_seconds into v_status, v_timer from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
@@ -699,7 +703,9 @@ begin
        or jsonb_typeof(v_elem->'player_order') is distinct from 'number'
        or (v_elem->>'player_order') !~ '^[0-9]{1,9}$'
        or not exists (
-         select 1 from public.players p where p.id = (v_elem->>'player_id')::uuid and p.game_id = v_id
+         -- a hand is dealt to a SEATED player only: a spectator has no turn
+         select 1 from public.players p
+         where p.id = (v_elem->>'player_id')::uuid and p.game_id = v_id and coalesce(p.spectator, false) = false
        ) then
       return jsonb_build_object('status', 'invalid', 'reason', 'hand_row');
     end if;
@@ -747,10 +753,12 @@ begin
     select v_id, (e->>'player_id')::uuid, e->'cards', (e->>'player_order')::integer
     from jsonb_array_elements(p_hand_rows) e;
 
+  -- ONE timestamp for the activation: taken NOW (not the transaction start), so time spent waiting for the games lock
+  -- counts against neither the round (session_started_at) nor the first turn's deadline.
+  v_now := clock_timestamp();
   update public.games
     set status = 'active',
-        -- taken NOW (not the transaction start): time spent waiting for the games lock must not count against the round
-        session_started_at = clock_timestamp(),
+        session_started_at = v_now,
         current_round_number = 1,
         rounds_count = 1,
         replay_pending = false
@@ -758,6 +766,9 @@ begin
   if not found then
     raise exception 'start_uno_game: game % could not be activated', v_id;
   end if;
+  update public.uno_sessions
+    set turn_deadline_at = case when coalesce(v_timer, 0) > 0 then v_now + make_interval(secs => v_timer) end
+    where game_id = v_id;
 
   return jsonb_build_object('status', 'started');
 end;
@@ -765,3 +776,33 @@ $$;
 
 revoke execute on function public.start_uno_game(text, jsonb, jsonb) from public, anon, authenticated;
 grant execute on function public.start_uno_game(text, jsonb, jsonb) to service_role;
+
+-- A join that read the game while it was still `waiting` can insert its player row AFTER start_uno_game committed: that
+-- seat would hold no hand and no turn in the started round. The insert serializes with the start on the games row (the lock
+-- start_uno_game holds), RE-reads the status once the lock is granted, and a player joining an ACTIVE UNO round is a spectator.
+create or replace function public.uno_players_join_after_start()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_status text;
+begin
+  if coalesce(new.spectator, false) = false then
+    select status into v_status from public.games where id = new.game_id and game_type = 'uno' for share;
+    if found and v_status = 'active' then
+      new.spectator := true;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+revoke execute on function public.uno_players_join_after_start() from public, anon, authenticated;
+grant execute on function public.uno_players_join_after_start() to service_role;
+
+drop trigger if exists uno_players_join_after_start on public.players;
+create trigger uno_players_join_after_start
+  before insert on public.players
+  for each row execute function public.uno_players_join_after_start();

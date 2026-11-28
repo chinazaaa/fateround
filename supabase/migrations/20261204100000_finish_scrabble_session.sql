@@ -375,7 +375,9 @@ grant execute on function public.apply_scrabble_move(text, timestamptz, jsonb, j
 create or replace function public.start_scrabble_game(
   p_game_id text,
   p_session_row jsonb,
-  p_state_rows jsonb
+  p_state_rows jsonb,
+  -- the dictionary the deal's tiles were built for (the app always sends it): compared with the stored one under the lock
+  p_dictionary_id text default null
 )
 returns jsonb
 language plpgsql
@@ -387,6 +389,9 @@ declare
   v_status text;
   v_clock_mode text;
   v_clock_seconds integer;
+  v_dictionary text;
+  v_timer integer;
+  v_now timestamptz;
   v_session public.scrabble_sessions%rowtype;
   v_exists boolean;
   v_bad text;
@@ -400,7 +405,8 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status, scrabble_clock_mode, scrabble_clock_seconds into v_status, v_clock_mode, v_clock_seconds
+  select status, scrabble_clock_mode, scrabble_clock_seconds, scrabble_dictionary_id, timer_seconds
+    into v_status, v_clock_mode, v_clock_seconds, v_dictionary, v_timer
     from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
@@ -482,6 +488,7 @@ begin
   -- ones, or a round whose clock differs from games.scrabble_clock_mode (a standard deadline in a chess lobby, no whole-
   -- game cap) would be activated. A mismatch is refused and nothing is written.
   if coalesce(p_session_row->>'clock_mode', 'standard') is distinct from coalesce(v_clock_mode, 'standard')
+     or (p_dictionary_id is not null and p_dictionary_id is distinct from v_dictionary)
      or exists (
        select 1 from jsonb_array_elements(p_state_rows) e
        where case when v_clock_mode = 'chess'
@@ -512,10 +519,12 @@ begin
   end if;
 
   -- The activation is part of the same transaction (and bound to this very deal, which holds the games lock).
+  -- ONE timestamp for the activation (taken NOW, not at the transaction start): time spent waiting for the games lock
+  -- counts against neither the round nor the first turn.
+  v_now := clock_timestamp();
   update public.games
     set status = 'active',
-        -- taken NOW (not the transaction start): time spent waiting for the games lock must not count against the round
-        session_started_at = clock_timestamp(),
+        session_started_at = v_now,
         current_round_number = 1,
         rounds_count = 1,
         replay_pending = false
@@ -523,13 +532,18 @@ begin
   if not found then
     raise exception 'start_scrabble_game: game % could not be activated', v_id;
   end if;
+  update public.scrabble_sessions
+    set turn_deadline_at = case when clock_mode is distinct from 'chess' and coalesce(v_timer, 0) > 0
+                                then v_now + make_interval(secs => v_timer) end,
+        turn_started_at = case when clock_mode = 'chess' then v_now end
+    where game_id = v_id;
 
   return jsonb_build_object('status', 'started');
 end;
 $$;
 
-revoke execute on function public.start_scrabble_game(text, jsonb, jsonb) from public, anon, authenticated;
-grant execute on function public.start_scrabble_game(text, jsonb, jsonb) to service_role;
+revoke execute on function public.start_scrabble_game(text, jsonb, jsonb, text) from public, anon, authenticated;
+grant execute on function public.start_scrabble_game(text, jsonb, jsonb, text) to service_role;
 
 -- A leave in a lobby (no session yet, a reopened lobby whose finished session row is still around, a spectator): the
 -- seat's rows and its turn_order entry go in ONE transaction under the games lock (the same lock a deal takes), so a

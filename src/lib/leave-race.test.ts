@@ -97,7 +97,9 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
   if (name === 'complete_uno_departure') {
     const pid = args.p_player_id as string
     const sess = tables.uno_sessions.find((r) => r.game_id === String(args.p_game_id).toUpperCase())
-    if (!sess || !((sess.left_player_ids as string[] | undefined) ?? []).includes(pid)) return { status: 'none' }
+    // like the SQL: only a marked leaver of a FINISHED round is cleaned up
+    if (!sess || sess.phase !== 'finished' || !((sess.left_player_ids as string[] | undefined) ?? []).includes(pid))
+      return { status: 'none' }
     tables.uno_player_hands = tables.uno_player_hands.filter((x) => x.player_id !== pid)
     tables.players = tables.players.filter((x) => x.id !== pid)
     return { status: 'completed' }
@@ -717,11 +719,35 @@ describe('expiry and call outcomes are not mislabelled', () => {
     const lost = mk()
     expect(await processUnoCall(bumpAfterFirstRead(lost).supabase, 'G', 'A')).toEqual({ skipped: true })
     expect(lost.uno_sessions[0].uno_called).toBeUndefined()
-    const failed = await processUnoCall(makeDb(mk(), { failUpdates: (tb) => tb === 'uno_sessions' }).supabase, 'G', 'A')
+    // a call that lost to a move credits nothing: the move's counters are not replaced by an older object
+    expect(lost.uno_player_hands[0].stats ?? {}).toEqual({})
+    const failed = await processUnoCall(makeDb(mk(), { failRpc: (n) => n === 'apply_uno_move' }).supabase, 'G', 'A')
     expect(failed.error).toBe(INTERNAL_ERROR_MESSAGE)
     const ok = mk()
     expect(await processUnoCall(makeDb(ok).supabase, 'G', 'A')).toEqual({})
     expect(ok.uno_sessions[0].uno_called).toBe(true)
+    // the credit rides in the same version-checked write as the call itself
+    expect((ok.uno_player_hands[0].stats as Record<string, number>).uno_uno_calls).toBe(1)
+  })
+})
+
+describe('processUnoCall — counters committed by a move in between are never restored', () => {
+  it('a Jump-In that commits new counters after the call read them makes the call lose; the counters stay those of the move', async () => {
+    const t = unoTables()
+    t.uno_sessions[0].uno_pending_player = 'A'
+    t.uno_player_hands[0].stats = { uno_uno_calls: 0 }
+    let raced = false
+    const db = makeDb(t, {
+      afterSessionRead: (tb) => {
+        if (tb !== 'uno_sessions' || raced) return
+        raced = true
+        // the other move committed its counters and a new session version
+        t.uno_player_hands[0].stats = { uno_uno_calls: 0, uno_jump_ins: 1 }
+        t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+      },
+    })
+    expect(await processUnoCall(db.supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(t.uno_player_hands[0].stats).toEqual({ uno_uno_calls: 0, uno_jump_ins: 1 })
   })
 })
 
@@ -1046,8 +1072,10 @@ describe('Team-Up leave hardening', () => {
     expect(t.uno_sessions[0].phase).toBe('playing')
     expect(t.uno_sessions[0].team_decider_id ?? null).toBeNull()
     expect(t.uno_sessions[0].updated_at).toBe(before)
-    expect(t.players.map((p) => p.id)).not.toContain('A')
-    expect(t.uno_player_hands.map((h) => h.player_id)).not.toContain('A')
+    // the round is still running: the function (like the SQL) deletes a marked leaver's rows only once the round has
+    // finished, so they stay; the marker keeps the seat out of every rotation meanwhile
+    expect(t.players.map((p) => p.id)).toContain('A')
+    expect(t.uno_sessions[0].left_player_ids).toEqual(['A'])
   })
 
   it('a marked leaver holding a playable card does not keep an empty-deck round alive', async () => {
@@ -1279,6 +1307,40 @@ describe('removeUnoPlayer — retention applies to a published game only', () =>
   })
 })
 
+describe('the turn passes in the DIRECTION of play, skipping seats that are out, when the seat on turn leaves', () => {
+  it('forward play: the next seat after the leaver takes the turn', async () => {
+    const t = unoTables()
+    t.uno_sessions[0].current_turn_index = 1
+    expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(t.uno_sessions[0].turn_order).toEqual(['A', 'C', 'D'])
+    expect(t.uno_sessions[0].current_turn_index).toBe(1) // C
+  })
+
+  it('reverse play: the seat BEFORE the leaver takes the turn', async () => {
+    const t = unoTables()
+    Object.assign(t.uno_sessions[0], { current_turn_index: 2, direction: -1 })
+    expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'C', 'C')).toEqual({ error: null })
+    expect(t.uno_sessions[0].turn_order).toEqual(['A', 'B', 'D'])
+    expect(t.uno_sessions[0].current_turn_index).toBe(1) // B, not D
+  })
+
+  it('a seat that already went out (no cards) is skipped', async () => {
+    const t = unoTables()
+    t.uno_sessions[0].current_turn_index = 1
+    t.uno_player_hands.find((h) => h.player_id === 'C')!.cards = []
+    expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(t.uno_sessions[0].turn_order).toEqual(['A', 'C', 'D'])
+    expect(t.uno_sessions[0].current_turn_index).toBe(2) // D, because C is out
+  })
+
+  it('a leaver who is not on turn does not move the turn', async () => {
+    const t = unoTables()
+    t.uno_sessions[0].current_turn_index = 2
+    expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'A', 'A')).toEqual({ error: null })
+    expect(t.uno_sessions[0].current_turn_index).toBe(1) // still C
+  })
+})
+
 describe('an old deal under a game that never activated (waiting) is a lobby, not a live round', () => {
   it('a two-seat Uno leave removes the seat and publishes no winner', async () => {
     const t = unoTables()
@@ -1335,8 +1397,31 @@ describe('a Team-Up departure cleanup that deleted nothing is not reported as a 
   it('a marker that is still on the same live round is a pending cleanup, reported as success', async () => {
     const t = team()
     t.uno_sessions[0].left_player_ids = ['A']
+    t.uno_sessions[0].phase = 'team_leave_decision'
+    t.uno_sessions[0].team_decider_id = 'C'
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await removeUnoPlayer(db.supabase, 'G', 'A', 'A')).toEqual({ error: null })
+    // the cleanup answered `none` (the round is still running): the marker was reread, nothing was deleted or rewritten,
+    // and the pending teammate decision was NOT reopened
+    expect(rec.rpcs.map((c) => c.name)).toEqual(['complete_uno_departure'])
+    expect(rec.mutations).toEqual([])
+    expect(t.players.map((p) => p.id)).toContain('A')
+    expect(t.uno_player_hands.map((h) => h.player_id)).toContain('A')
+    expect(t.uno_sessions[0]).toMatchObject({
+      phase: 'team_leave_decision',
+      team_decider_id: 'C',
+      left_player_ids: ['A'],
+    })
+  })
+
+  it('a marked leaver of a FINISHED round is cleaned up (completed)', async () => {
+    const t = team()
+    Object.assign(t.uno_sessions[0], { phase: 'finished', left_player_ids: ['A'] })
+    t.games[0].status = 'finished'
     expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'A', 'A')).toEqual({ error: null })
-    expect(t.uno_sessions[0].left_player_ids).toEqual(['A'])
+    expect(t.players.map((p) => p.id)).not.toContain('A')
+    expect(t.uno_player_hands.map((h) => h.player_id)).not.toContain('A')
   })
 })
 
@@ -3495,7 +3580,8 @@ describe('a move commits with its hand / state writes (the root of the remaining
     const db = makeDb(t)
     expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({})
     // B (next) goes out on the new version: A's hand was committed WITH that version (only the blue 9 is left).
-    Object.assign(t.uno_sessions[0], { top_card: num('top', 'red', 3), current_turn_index: 1 })
+    // A's play handed the turn to B (nothing is overridden here) and left A's red 6 on top, which B's red 4 matches
+    expect(t.uno_sessions[0].current_turn_index).toBe(1)
     expect(await processUnoPlay(db.supabase, 'G', 'B', 'B1')).toEqual({})
     // A's committed hand (blue 9) plus the 1 + 2 missed-UNO penalty cards B's finish hands A: 12 points.
     expect(t.games[0].uno_series_scores).toEqual({ B: 12 })

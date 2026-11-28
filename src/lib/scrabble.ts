@@ -601,6 +601,8 @@ export async function initializeScrabbleGame(
     p_game_id: gameId,
     p_session_row: sessionRow,
     p_state_rows: stateRows,
+    // the dictionary the tiles were dealt from, compared with the stored one under the games lock
+    p_dictionary_id: settings.dictionaryId,
   })
   if (error) return { error: internalErrorMessage('scrabble', error) }
   const outcome = (data ?? {}) as { status?: string; reason?: string }

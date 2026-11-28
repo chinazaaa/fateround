@@ -90,6 +90,12 @@ describe('initializeScrabbleGame — one transactional deal', () => {
     expect(tableOps).toEqual([])
   })
 
+  it('sends the dictionary the tiles were dealt from, so the database can compare it under the games lock', async () => {
+    const { supabase, rpcCalls } = makeMockSupabase({ status: 'started' })
+    await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])
+    expect(rpcCalls[0].args.p_dictionary_id).toBe(SCRABBLE_DEFAULT_DICTIONARY)
+  })
+
   it('the remaining bag is part of the deal: bag + racks are exactly the tile distribution (no missing, no duplicated tile)', async () => {
     const { supabase, rpcCalls } = makeMockSupabase({ status: 'started' })
     await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])

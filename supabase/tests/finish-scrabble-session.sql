@@ -354,6 +354,7 @@ begin
   perform pg_temp.assert_eq('6g stale settings: standard deal in a chess lobby', public.start_scrabble_game('GSG', v_row || '{"clock_mode":"standard"}'::jsonb, v_states)->>'status', 'settings_changed');
   perform pg_temp.assert_eq('6g stale settings: other bank', public.start_scrabble_game('GSG', v_row, jsonb_build_array(
     jsonb_build_object('player_id', pg_temp.pid(171), 'clock_ms_remaining', 5000), jsonb_build_object('player_id', pg_temp.pid(172), 'clock_ms_remaining', 5000)))->>'status', 'settings_changed');
+  perform pg_temp.assert_eq('6g stale settings: another dictionary', public.start_scrabble_game('GSG', v_row, v_states, 'german')->>'status', 'settings_changed');
   update public.games set scrabble_clock_mode = 'standard' where id = 'GSG';
   perform pg_temp.assert_eq('6g stale settings: chess deal in a standard lobby', public.start_scrabble_game('GSG', v_row, v_states)->>'status', 'settings_changed');
   update public.games set scrabble_clock_mode = 'chess' where id = 'GSG';
@@ -391,7 +392,7 @@ begin
   perform pg_temp.assert_eq('6g failed deals: all previous seats intact', (select count(*) from public.scrabble_player_state where game_id = 'GSG'), 3::bigint);
   update public.games set replay_pending = true where id = 'GSG';
   -- a valid deal replaces the racks and the session together
-  v_out := public.start_scrabble_game('GSG', v_row, v_states);
+  v_out := public.start_scrabble_game('GSG', v_row, v_states, 'enable');
   perform pg_temp.assert_eq('6g started', v_out->>'status', 'started');
   -- the activation is part of the SAME transaction: the game is `active` the moment the deal exists
   perform pg_temp.assert_eq('6g activated with the deal', (select (status, session_started_at is not null, current_round_number, rounds_count, replay_pending)::text
@@ -425,10 +426,10 @@ begin
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
 end $$;
 
-select pg_temp.assert_eq('priv deal anon', has_function_privilege('anon', 'public.start_scrabble_game(text, jsonb, jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv deal authenticated', has_function_privilege('authenticated', 'public.start_scrabble_game(text, jsonb, jsonb)', 'execute'), false);
+select pg_temp.assert_eq('priv deal anon', has_function_privilege('anon', 'public.start_scrabble_game(text, jsonb, jsonb, text)', 'execute'), false);
+select pg_temp.assert_eq('priv deal authenticated', has_function_privilege('authenticated', 'public.start_scrabble_game(text, jsonb, jsonb, text)', 'execute'), false);
 select pg_temp.assert_eq('priv is_int4 anon', has_function_privilege('anon', 'public.scrabble_is_int4(text)', 'execute'), false);
-select pg_temp.assert_eq('priv deal service_role', has_function_privilege('service_role', 'public.start_scrabble_game(text, jsonb, jsonb)', 'execute'), true);
+select pg_temp.assert_eq('priv deal service_role', has_function_privilege('service_role', 'public.start_scrabble_game(text, jsonb, jsonb, text)', 'execute'), true);
 
 -- 6i. remove_scrabble_lobby_seat: rows and turn_order entry in one transaction; a live round is never touched.
 do $$

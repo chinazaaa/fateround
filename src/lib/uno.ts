@@ -1396,17 +1396,6 @@ function foldUnoEvent(prev: UnoRoundStats, key: string): UnoRoundStats {
   return stats
 }
 
-/** Write one player's folded accumulator. Separate from the hand write so the 0-rule rotation and
- *  cross-player challenge credits both reach the right row without disturbing card writes. */
-async function writeUnoStats(
-  supabase: SupabaseClient,
-  gameId: string,
-  playerId: string,
-  stats: UnoRoundStats
-): Promise<void> {
-  await supabase.from('uno_player_hands').update({ stats }).eq('game_id', gameId).eq('player_id', playerId)
-}
-
 /** One hand row's changes in a move: the cards, the folded stats, or both. */
 type UnoHandWrite = { player_id: string; cards?: UnoCard[]; stats?: Record<string, number> }
 
@@ -3439,27 +3428,31 @@ export async function processUnoCall(
   const { data: playerRow } = await supabase.from('players').select('name').eq('id', playerId).maybeSingle()
   const nm = playerRow?.name ?? 'A player'
 
-  const { data: landed, error: callError } = await supabase
-    .from('uno_sessions')
-    .update({ uno_called: true, status_message: `${nm} called last card! 🎉`, updated_at: new Date().toISOString() })
+  // The call and its stats credit are ONE version-checked move (apply_uno_move): the counters are read here and written
+  // WITH the claim, so a move that lands in between (a Jump-In that committed new counters) changes the version, this call
+  // loses (skipped) instead of restoring an older counter object over the move's.
+  const { data: handRow, error: statsReadError } = await supabase
+    .from('uno_player_hands')
+    .select('stats')
     .eq('game_id', gameId)
-    .eq('updated_at', session.updated_at)
-    .select('game_id')
-  if (callError) return { error: internalErrorMessage('uno', callError) }
-  // A lost CAS (the game moved on) means the call did not land.
-  if (!landed || landed.length === 0) return { skipped: true }
-  // Correctly called UNO on the second-to-last card via the standalone button — "UNO!". Only when
-  // the call actually landed (CAS won), and read/written here since this path skips loadGameState.
-  if ((landed?.length ?? 0) > 0) {
-    const { data: handRow } = await supabase
-      .from('uno_player_hands')
-      .select('stats')
-      .eq('game_id', gameId)
-      .eq('player_id', playerId)
-      .maybeSingle()
-    const prev = ((handRow?.stats as UnoRoundStats | null) ?? {}) as UnoRoundStats
-    await writeUnoStats(supabase, gameId, playerId, foldUnoEvent(prev, 'uno_uno_calls'))
-  }
+    .eq('player_id', playerId)
+    .maybeSingle()
+  if (statsReadError) return { error: internalErrorMessage('uno', statsReadError) }
+  const prev = ((handRow?.stats as UnoRoundStats | null) ?? {}) as UnoRoundStats
+  const persisted = await persistSession(
+    supabase,
+    gameId,
+    { uno_called: true, status_message: `${nm} called last card! 🎉` },
+    0,
+    session.updated_at,
+    {
+      hands: handRow ? [{ player_id: playerId, stats: foldUnoEvent(prev, 'uno_uno_calls') }] : [],
+      // the call does not restart the turn timer
+      keepDeadline: true,
+    }
+  )
+  // A lost claim (the game moved on) means the call did not land.
+  if (!persisted.won) return persisted.error ? { error: persisted.error } : { skipped: true }
   return {}
 }
 
@@ -3924,6 +3917,24 @@ async function removeUnoPlayerOnce(
         session.phase === 'team_leave_decision' ? session.team_decider_id : order[session.current_turn_index]
       const cancelsDecision = session.phase !== 'playing' && decisionOwnerId === playerId
       if (cancelsDecision) update.phase = 'playing'
+      // The seat on turn left (or owned the decision): play passes on in the DIRECTION of play, from the leaver's
+      // pre-removal position, skipping seats that are out: the same rule a normal turn advance uses. Keeping the index
+      // would name the seat that FOLLOWED the leaver in forward order, which is the wrong seat in reverse play and may be
+      // a seat that already went out (an untimed round would then never advance).
+      if ((session.phase === 'playing' || cancelsDecision) && removedIndex === session.current_turn_index) {
+        const { data: handRows, error: handsReadError } = await supabase
+          .from('uno_player_hands')
+          .select('player_id, cards')
+          .eq('game_id', gameId)
+        if (handsReadError) return { error: internalErrorMessage('uno', handsReadError) }
+        const remainingHands = ((handRows ?? []) as UnoPlayerHand[]).filter((h) => h.player_id !== playerId)
+        const nextOld = unoNextTurnIndex(session, remainingHands, removedIndex, 1, session.direction < 0 ? -1 : 1)
+        const nextSeat = order[nextOld]
+        if (nextOld !== removedIndex && nextSeat) {
+          currentTurnIndex = turnOrder.indexOf(nextSeat)
+          update.current_turn_index = currentTurnIndex
+        }
+      }
       const nextPlayerId = turnOrder[currentTurnIndex]
       // The timer restarts only when play actually moves on; a pending decision owned by someone
       // else keeps its original deadline (the update simply omits turn_deadline_at).
