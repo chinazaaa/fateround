@@ -193,6 +193,45 @@ describe('adminEndGame — finish outcome propagation', () => {
     expect(recorded.roundUpdates).toBe(1)
   })
 
+  it('stamps admin_ended only on the finish THIS call won (a reopened or re-finished room is never stamped late)', async () => {
+    markGameFinished.mockResolvedValue({ error: null, won: true })
+    const filters: Array<[string, unknown]> = []
+    const { supabase } = mockSupabase()
+    const original = (supabase as unknown as { from: (t: string) => Record<string, unknown> }).from
+    ;(supabase as unknown as { from: unknown }).from = (table: string) => {
+      const api = original(table) as Record<string, (...a: unknown[]) => unknown>
+      if (table !== 'games') return api
+      const update = api.update
+      api.update = (patch: unknown) => {
+        const chain = update(patch) as Record<string, (...a: unknown[]) => unknown>
+        const eq = chain.eq
+        chain.eq = (k: unknown, v: unknown) => (filters.push([k as string, v]), eq(k, v))
+        return chain
+      }
+      return api
+    }
+    await adminEndGame(supabase, { id: 'AAAA', status: 'active', game_type: 'trivia' })
+    expect(filters).toContainEqual(['status', 'finished'])
+    expect(filters).toContainEqual(['finished_at', markGameFinished.mock.calls[0][2]])
+  })
+
+  it('a bound round cleanup that finds the game MISSING is superseded (never success)', async () => {
+    const { supabase } = mockSupabase({
+      gameRow: {
+        status: 'finished',
+        game_type: 'codewords',
+        result_reason: 'host_ended',
+        finished_at: FINISHED_AT,
+        session_started_at: 'S1',
+        sessions_played: 1,
+      },
+      roundStatus: 'game_missing',
+    })
+    expect(await completeHostLeftCleanup(supabase, 'G', { finishedAt: FINISHED_AT })).toMatchObject({
+      superseded: true,
+    })
+  })
+
   it('a lost finish does not close anything a second time', async () => {
     const { supabase, recorded } = mockSupabase()
     markGameFinished.mockResolvedValue({ error: null, won: false })

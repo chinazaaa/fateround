@@ -58,6 +58,9 @@ vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
   leaveWordRushPlayer: async (_s: unknown, _g: string, playerId: string, opts: unknown) => {
     wordRush.calls.push({ playerId, opts })
     wordRush.onLeave?.()
+    // A host leave of ANOTHER generation changes nothing (the database rejects it before touching anything).
+    const hostLeave = (opts as { hostLeave?: { sessionsPlayed: number | null } } | undefined)?.hostLeave
+    if (hostLeave && tables.games[0].sessions_played !== hostLeave.sessionsPlayed) return { status: 'session_changed' }
     // A `deleted` outcome means the database deleted the seat.
     if (wordRush.outcome.status === 'deleted') deletePlayers([playerId])
     return wordRush.outcome
@@ -1072,6 +1075,26 @@ describe('DELETE /api/players: the handoff commits WITH the guarded seat deletio
     expect(inTxnSettles).toHaveLength(1)
   })
 
+  it('a Codewords host leave of another generation is a 409: the seat stays and no team reconcile runs as if they had left', async () => {
+    hostOnly('codewords')
+    beforeEndCheck = () => Object.assign(tables.games[0], { sessions_played: 2 })
+    const res = await leave()
+    expect(res.status).toBe(409)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(removal.reconcileTeams).toEqual([])
+  })
+
+  it('the Word Rush completion is bound to the finish observed by the SECOND (fresh) read, not the first', async () => {
+    setup('word_rush')
+    tables.word_rush_sessions = [{ id: 'WR-S1', game_id: 'ABCD', leavers: [HOST_PID] }]
+    // The first read sees an active game; the fresh read (the one that authorises the finished-game branch) sees the finish.
+    afterFirstGamesRead = () =>
+      Object.assign(tables.games[0], { status: 'finished', result_reason: null, finished_at: 'WR-FINISH-2' })
+    wordRushDeleteAnswer = { status: 'deleted' }
+    await leave()
+    expect(removeWordRushArgs[0]).toMatchObject({ p_finished_at: 'WR-FINISH-2' })
+  })
+
   it('a Word Rush host leave of another generation is rejected: 409, nothing settled', async () => {
     setup('word_rush')
     wordRush.outcome = { status: 'session_changed' }
@@ -1507,6 +1530,26 @@ describe('DELETE /api/players: a host-left finish owes its bookkeeping, durably'
     expect(bookkeeping.expected).toEqual([FINISHED_AT])
   })
 
+  it('a Start in the same generation AND a settlement that commits the finish but loses its response: the retry observes that finish and cleans up', async () => {
+    setup('codewords')
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active' }]
+    // A Start moved session_started_at before the pre-removal check, so the check does not finish the game; the successor then
+    // leaves right after the guarded removal, so the SETTLEMENT finds nobody and writes the finish itself.
+    beforeEndCheck = () => Object.assign(tables.games[0], { session_started_at: 'S2' })
+    afterPlayerDelete = () => {
+      tables.players = tables.players.filter((p) => p.id === HOST_PID)
+      deletePlayers([HOST_PID])
+    }
+    settleCommitThenLose = 1
+    expect((await leave()).status).toBe(200)
+    expect(settleAttempts).toHaveLength(2)
+    expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: true })
+    expect(settleResults[1]).toMatchObject({ status: 'finished', finished_now: false, finished_at: FINISHED_AT })
+    expect(wipeCalls).toEqual([{ p_game_id: 'ABCD', p_finished_at: FINISHED_AT, p_kind: 'codewords' }])
+    expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
+    expect(bookkeeping.expected).toEqual([FINISHED_AT])
+  })
+
   it("...but a finish of a LATER generation is never this leave's to clean up or resume", async () => {
     hostOnly('codewords')
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active' }]
@@ -1913,11 +1956,14 @@ describe('DELETE /api/players: a Word Rush leave is ONE durable database step, n
     // The game moves on (a replay) after the capture and before the Word Rush removal runs (the end check sits between).
     beforeEndCheck = () => Object.assign(tables.games[0], { sessions_played: 2, session_started_at: 'S2' })
     const res = await leave()
-    expect(res.status).toBe(200)
+    // The leave sent the generation it CAPTURED (1), the game is in generation 2: rejected, the seat stays.
+    expect(res.status).toBe(409)
     expect(wordRush.calls[0]).toMatchObject({
       opts: { hostLeave: { sessionsPlayed: captured.sessionsPlayed, sessionStartedAt: captured.sessionStartedAt } },
     })
     expect(tables.games[0].sessions_played).toBe(2)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(settleCalls).toHaveLength(0)
   })
 
   it('a durable handoff (recorded with the leave, settled by the database in the deleting transaction) is NOT settled by this request', async () => {

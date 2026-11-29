@@ -2247,13 +2247,17 @@ async function removePlayer(
     const { data: gameRow } = await getSupabaseAdmin()
       .from('games')
       .select(
-        'status, game_type, host_player_id, host_user_id, pending_host_player_id, session_started_at, sessions_played'
+        'status, game_type, host_player_id, host_user_id, pending_host_player_id, session_started_at, sessions_played, finished_at'
       )
       .eq('id', id)
       .maybeSingle()
     // This read is newer than the one that authorised the leave: a finish that landed in between must be seen.
     // (Whatever it says: a Codewords room reopened by Play Again in between must take the removal path, not the retained one.)
-    if (gameRow?.status) (game as { status?: string }).status = gameRow.status
+    if (gameRow?.status) {
+      ;(game as { status?: string }).status = gameRow.status
+      // The finish this read observed binds the Word Rush completion below (the first read may have seen an active game).
+      ;(game as { finished_at?: string | null }).finished_at = gameRow.finished_at ?? null
+    }
     if (gameRow && gameRow.host_player_id === playerId) {
       leavingHost = {
         gameId: id,
@@ -2374,12 +2378,18 @@ async function removePlayer(
     // "not deleted" answer clears this. A later failure (the team reconcile, or the delete's own error) must not hide an
     // unresolved handoff, and nothing may imply a retry works unless the seat is known to remain.
     ctx.seatMayBeRemoved = true
-    const { error, gameFinished, hostEnded } = await removeCodewordsPlayer(
+    const { error, gameFinished, hostEnded, sessionChanged } = await removeCodewordsPlayer(
       getSupabaseAdmin(),
       id,
       playerId,
       ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: true } : undefined
     )
+    // The game moved to another generation (or the host changed) after this leave captured it: nothing was removed.
+    if (sessionChanged) {
+      ctx.seatMayBeRemoved = false
+      ctx.handoff = null
+      return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
+    }
     const hostEndedError = hostEnded ? await completeHostEndedByRemoval(ctx.handoff, id, hostEnded.finishedAt) : null
     // The game finished after this request read it: the seat belongs to a result and was NOT deleted (a definite answer).
     if (!error && gameFinished) {

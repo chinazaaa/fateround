@@ -750,7 +750,13 @@ export async function removeCodewordsPlayer(
   gameId: string,
   playerId: string,
   hostLeave?: { session: { startedAt: string | null; sessionsPlayed: number | null }; trackBookkeeping: boolean }
-): Promise<{ error: string | null; gameFinished: boolean; hostEnded?: { finishedAt: string } }> {
+): Promise<{
+  error: string | null
+  gameFinished: boolean
+  hostEnded?: { finishedAt: string }
+  /** The leave was refused as stale (another generation / the host changed): nothing was removed. */
+  sessionChanged?: true
+}> {
   return removePlayerIfGameOpen(supabase, gameId, playerId, undefined, hostLeave)
 }
 

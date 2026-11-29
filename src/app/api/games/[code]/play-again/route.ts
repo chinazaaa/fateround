@@ -86,7 +86,7 @@ import { parseJsonBody } from '@/lib/parse-body'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { GameType } from '@/types'
 import { assertHostAny } from '@/lib/game-admin'
-import { completeHostLeftCleanup } from '@/lib/admin-end-game'
+import { completeFinishedRoundsCleanup, completeHostLeftCleanup } from '@/lib/admin-end-game'
 
 const supabase = getSupabaseAnon()
 
@@ -264,6 +264,24 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
       return NextResponse.json({ error: 'The game changed while you were resetting it — try again' }, { status: 409 })
     }
     if (cleanup.error) {
+      return NextResponse.json(
+        { error: 'The previous game is still being finalized — try again in a moment' },
+        { status: 409 }
+      )
+    }
+  }
+
+  // A Two Truths finish of any OTHER reason (an admin end) owes the same round close / reveal, normally as a step of its tracked
+  // bookkeeping. That bookkeeping gives up after its attempt cap (the cap counts every step), so this gate completes the close
+  // itself before the rounds are deleted; a failure refuses the reset so it can be retried.
+  if (
+    game.status === 'finished' &&
+    isTwoTruthsGame(gameType) &&
+    game.result_reason !== 'host_ended' &&
+    typeof game.finished_at === 'string'
+  ) {
+    const rounds = await completeFinishedRoundsCleanup(getSupabaseAdmin(), gameId, game.finished_at)
+    if (rounds.error) {
       return NextResponse.json(
         { error: 'The previous game is still being finalized — try again in a moment' },
         { status: 409 }

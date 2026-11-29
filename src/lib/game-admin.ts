@@ -311,12 +311,17 @@ export async function deleteJoinerPair(
   // The pair goes in ONE database transaction (delete_joiner_pair): a failed seat delete rolls the participant delete back, so a
   // retry by participant id still finds it. Surface the failure instead of reporting success while a row lingers.
   if (participantId) {
-    const { error } = await supabase.rpc('delete_joiner_pair', {
+    const { data, error } = await supabase.rpc('delete_joiner_pair', {
       p_game_id: gameId,
       p_player_id: player.id,
       p_participant_id: participantId,
     })
-    return { error: error ? error.message : null }
+    if (error) return { error: error.message }
+    // Refused under the lock (the game started or is gone since the caller's check): never reported as a removal.
+    const status = (data as { status?: string } | null)?.status
+    if (status !== 'deleted')
+      return { error: status === 'game_started' ? 'Game has already started' : 'Game not found' }
+    return { error: null }
   }
   // Without a participant id the seat's name picks it (the legacy shape; no caller of the endpoint uses it).
   const { error: participantError } = await supabase

@@ -28,9 +28,15 @@ const cleanup = vi.hoisted(() => ({
   error: null as string | null,
   superseded: false,
   args: [] as unknown[],
+  roundsCalls: [] as string[],
+  roundsError: null as string | null,
 }))
 vi.mock('@/lib/admin-end-game', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/admin-end-game')>()),
+  completeFinishedRoundsCleanup: async (_admin: unknown, _gameId: string, finishedAt: string) => {
+    cleanup.roundsCalls.push(finishedAt)
+    return { error: cleanup.roundsError }
+  },
   completeHostLeftCleanup: async (_admin: unknown, _gameId: string, bind: unknown) => {
     cleanup.calls++
     cleanup.args.push(bind)
@@ -65,6 +71,8 @@ beforeEach(() => {
   marker.state = 'none'
   marker.calls = 0
   cleanup.calls = 0
+  cleanup.roundsCalls = []
+  cleanup.roundsError = null
   cleanup.error = null
   cleanup.superseded = false
   cleanup.args = []
@@ -99,6 +107,20 @@ describe('POST /api/games/[code]/play-again — a host-left Two Truths finish', 
     const res = await post()
     expect(res.status).toBe(200)
     expect(cleanup.calls).toBe(1)
+    expect(writes).toContain('rounds:delete')
+  })
+
+  it('a Two Truths finish of ANOTHER reason (admin end) completes its round close before the reset, and a failure refuses it', async () => {
+    current = hostEnded({ result_reason: 'admin_ended', finished_at: '2026-02-02T00:00:00.000Z' })
+    cleanup.roundsError = 'close failed'
+    const refused = await post()
+    expect(refused.status).toBe(409)
+    expect(writes).toEqual([])
+    expect(cleanup.roundsCalls).toEqual([current.finished_at])
+    cleanup.roundsError = null
+    current = hostEnded({ result_reason: 'admin_ended', finished_at: '2026-02-02T00:00:00.000Z' })
+    const ok = await post()
+    expect(ok.status).toBe(200)
     expect(writes).toContain('rounds:delete')
   })
 

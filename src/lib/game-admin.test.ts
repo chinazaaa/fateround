@@ -609,3 +609,34 @@ describe('assertPlayer query shape', () => {
     expect(seen[0].selects).toEqual(['*'])
   })
 })
+
+describe('deleteJoinerPair: one database step, refused under the lock', () => {
+  const rpc = (answer: { data?: unknown; error?: { message: string } | null }) => {
+    const calls: Array<{ fn: string; args: Record<string, unknown> }> = []
+    const client = {
+      rpc: async (fn: string, args: Record<string, unknown>) => {
+        calls.push({ fn, args })
+        return { data: answer.data ?? null, error: answer.error ?? null }
+      },
+    } as unknown as SupabaseClient
+    return { client, calls }
+  }
+
+  it('deletes the pair through delete_joiner_pair, by the participant id', async () => {
+    const { client, calls } = rpc({ data: { status: 'deleted' } })
+    const { deleteJoinerPair } = await import('./game-admin')
+    expect(await deleteJoinerPair(client, 'ABCD', { id: 'p1', name: 'Seat' }, 'part1')).toEqual({ error: null })
+    expect(calls).toEqual([
+      { fn: 'delete_joiner_pair', args: { p_game_id: 'ABCD', p_player_id: 'p1', p_participant_id: 'part1' } },
+    ])
+  })
+
+  it.each([
+    ['game_started', 'Game has already started'],
+    ['game_missing', 'Game not found'],
+  ])('a refusal under the lock (%s) is an error, never a removal', async (status, message) => {
+    const { client } = rpc({ data: { status } })
+    const { deleteJoinerPair } = await import('./game-admin')
+    expect(await deleteJoinerPair(client, 'ABCD', { id: 'p1', name: 'Seat' }, 'part1')).toEqual({ error: message })
+  })
+})

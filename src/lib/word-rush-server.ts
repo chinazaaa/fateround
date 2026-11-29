@@ -61,7 +61,9 @@ function deadline(secondsFromNow: number): string {
 
 async function loadSession(
   supabase: SupabaseClient,
-  gameId: string
+  gameId: string,
+  /** The session the caller observed: a DIFFERENT session is returned as read, and its owed round effects are NOT resumed here. */
+  expectedSessionId?: string
 ): Promise<{ session: WordRushSession | null; error?: string; internal?: boolean }> {
   const { data, error } = await supabase.from('word_rush_sessions').select('*').eq('game_id', gameId).maybeSingle()
   if (error) return { session: null, error: 'Could not load session', internal: true }
@@ -69,7 +71,7 @@ async function loadSession(
   // A previous request closed an individual round but did not finish its effects (see
   // endIndividualRound). Every request that loads the session picks the work back up, so a
   // transient failure after the claim can never leave points or the game finish lost.
-  if (session?.round_finalize) {
+  if (session?.round_finalize && (!expectedSessionId || session.id === expectedSessionId)) {
     const resumed = await runRoundFinalization(supabase, gameId, session.round_finalize)
     if (!resumed.error) {
       const { data: fresh } = await supabase.from('word_rush_sessions').select('*').eq('game_id', gameId).maybeSingle()
@@ -1125,6 +1127,22 @@ export async function processWordRushAdvance(
     }
   }
 
+  // A prepared TEAM turn opens only if that team can still field it: players who left during the intermission (leave
+  // reconciliation skips a session that is between turns) may have emptied it. Then the team is skipped, or the game finished,
+  // by the same rules as any other turn end.
+  if (session.mode === 'team') {
+    try {
+      const rows = await loadTeamRows(supabase, gameId, session.leavers ?? [])
+      const playable = new Set(wordRushPlayableTeams(teamRoster(rows), session.num_teams, session.prompt_mode))
+      if (!playable.has(session.active_team)) {
+        const skipped = await endTeamTurn(supabase, gameId, session)
+        return skipped.error ? { error: skipped.error, internal: skipped.internal } : {}
+      }
+    } catch (err) {
+      return internalFailure('word-rush:advance:team-eligibility', err)
+    }
+  }
+
   const { error: updateError } = await supabase
     .from('word_rush_sessions')
     .update({
@@ -1159,7 +1177,7 @@ export async function reconcileWordRushRound(
   expectedSessionId?: string
 ): Promise<{ error?: string; internal?: boolean; finished?: boolean }> {
   try {
-    const { session, error, internal } = await loadSession(supabase, gameId)
+    const { session, error, internal } = await loadSession(supabase, gameId, expectedSessionId)
     if (error) return { error, internal }
     if (!session || session.status === 'finished') return {}
     if (expectedSessionId && session.id !== expectedSessionId) return {}

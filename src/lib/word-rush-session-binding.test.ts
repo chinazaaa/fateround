@@ -32,12 +32,37 @@ function memberOf(e: ts.Node): { name: string; receiver: ts.Expression } | null 
   return null
 }
 
+/** The initializer of the (first) variable declaration named like this identifier in its source file, if any. */
+function localInitializer(id: ts.Identifier): ts.Expression | undefined {
+  let found: ts.Expression | undefined
+  const visit = (n: ts.Node) => {
+    if (found) return
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === id.text && n.initializer) {
+      found = n.initializer
+      return
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(id.getSourceFile())
+  return found
+}
+
 /** The calls of one method chain, outermost first, down to the receiver that is not itself a call (parentheses are seen through). */
 function chainOf(top: ts.CallExpression): Chain['calls'] {
   const calls: Chain['calls'] = []
   let node: ts.Expression = top
+  let hops = 0
   for (;;) {
     node = unwrap(node)
+    // A LOCAL query builder (`const rows = supabase.from('word_rush_sessions')` ... `rows.update(p)`) is followed to its initializer.
+    if (ts.isIdentifier(node) && hops < 4) {
+      const init = localInitializer(node)
+      if (init) {
+        hops += 1
+        node = init
+        continue
+      }
+    }
     if (!ts.isCallExpression(node)) break
     // The called METHOD may be parenthesized too: `(x.update)(patch)`.
     const method = memberOf(unwrap(node.expression))
@@ -165,6 +190,23 @@ describe('the scanner itself (self-checks on synthetic sources, through the same
     const bound = scan("void supabase.from('word_rush_sessions')['update'](p)['eq']('id', session.id)\n")
     expect(bound).toHaveLength(1)
     expect(bindsSessionId(bound[0])).toBe(true)
+  })
+
+  it('an update through a LOCAL query builder is followed to its table: found, unbound unless it names the session id', () => {
+    const unbound = scan(
+      "async function f() { const rows = supabase.from('word_rush_sessions'); await rows.update(patch).eq('game_id', gameId) }"
+    )
+    expect(unbound).toHaveLength(1)
+    expect(bindsSessionId(unbound[0])).toBe(false)
+    const bound = scan(
+      "async function f() { const rows = supabase.from('word_rush_sessions'); await rows.update(patch).eq('id', session.id) }"
+    )
+    expect(bound).toHaveLength(1)
+    expect(bindsSessionId(bound[0])).toBe(true)
+    // ...and a local builder of ANOTHER table is not a session write.
+    expect(
+      scan("async function f() { const rows = supabase.from('games'); await rows.update(p).eq('id', x) }")
+    ).toHaveLength(0)
   })
 
   it('a PARENTHESIZED table argument is the same table: found and rejected as unbound', () => {

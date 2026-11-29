@@ -78,7 +78,9 @@ async function finishGameRounds(
     // that is no longer THIS finished session is reported as such (never as success): a caller that is about to delete
     // the session's rows must stop.
     const confirmed = data as { status?: string; round_ids?: string[] } | null
-    if (confirmed?.status === 'not_current_session') return { error: null, superseded: true }
+    if (confirmed?.status === 'not_current_session' || confirmed?.status === 'game_missing') {
+      return { error: null, superseded: true }
+    }
     if (confirmed?.status !== 'finished_session') return { error: null }
     confirmedRoundIds = confirmed.round_ids ?? []
   } else {
@@ -278,6 +280,9 @@ export async function adminEndGame(
     .update({ result_reason: 'admin_ended' })
     .eq('id', gameId)
     .is('result_reason', null)
+    // ...only on the finish THIS call won: a delayed update must never stamp a room that Play Again has reopened (or finished again).
+    .eq('status', 'finished')
+    .eq('finished_at', now)
   if (reasonError) console.error(`admin-end-game: result_reason update failed for ${gameId}`, reasonError)
   // The game stayed ACTIVE between the first round close and the finish: a forced advance in that gap could have activated the
   // next pending round (activate_ttl_round accepts any active game with no active round). Nothing may stay active in a

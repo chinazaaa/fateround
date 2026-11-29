@@ -1066,4 +1066,65 @@ describe('review 6098178725', () => {
     expect(advances[0].filters).toContainEqual(['leavers', '{}'])
     expect(advances[1].filters).toContainEqual(['leavers', '{c}'])
   })
+
+  it('a prepared TEAM turn is not opened when its team emptied during the intermission: the game ends by the team rules', async () => {
+    const rows = [
+      { player_id: 'a', team: 1, score: 0, players: { spectator: false } },
+      { player_id: 'b', team: 1, score: 0, players: { spectator: false } },
+      { player_id: 'c', team: 2, score: 0, players: { spectator: false } },
+      { player_id: 'd', team: 2, score: 0, players: { spectator: false } },
+    ]
+    const f = fake(
+      baseSession({
+        mode: 'team',
+        phase: 'intermission',
+        prompt_mode: 'automatic',
+        start_letter: 'a',
+        end_letter: 'z',
+        active_team: 2,
+        num_teams: 2,
+        leavers: ['c', 'd'],
+        intermission_deadline_at: '2000-01-01T00:00:00.000Z',
+      }),
+      { teamRows: rows }
+    )
+    expect(await processWordRushAdvance(f.client, 'GAME')).toEqual({})
+    expect(f.updates.some((u) => u.patch.phase === 'playing' || u.patch.phase === 'awaiting_prompt')).toBe(false)
+    expect(f.updates.some((u) => u.patch.status === 'finished')).toBe(true)
+    // ...while a team that can still play keeps its prepared prompt.
+    const ok = fake(
+      baseSession({
+        mode: 'team',
+        phase: 'intermission',
+        prompt_mode: 'automatic',
+        start_letter: 'a',
+        end_letter: 'z',
+        active_team: 2,
+        num_teams: 2,
+        leavers: ['a'],
+        intermission_deadline_at: '2000-01-01T00:00:00.000Z',
+      }),
+      { teamRows: rows }
+    )
+    await processWordRushAdvance(ok.client, 'GAME')
+    expect(ok.updates.some((u) => u.patch.phase === 'playing')).toBe(true)
+  })
+
+  it('a runner bound to another session resumes none of the owed round effects of the session it did not capture', async () => {
+    const owedMarker = {
+      session_id: 'S-new',
+      turn_index: 2,
+      round: 3,
+      setter_id: 'a',
+      is_last: false,
+      turn_deadline_at: null,
+      turn_seconds: 60,
+      awarded: false,
+    }
+    const f = fake(baseSession({ id: 'S-new', round_finalize: owedMarker }))
+    expect(await reconcileWordRushRound(f.client, 'GAME', 'S-old')).toEqual({})
+    expect(f.updates).toEqual([])
+    expect(f.rpcCalls).toEqual([])
+    expect(f.events.some((e) => e.startsWith('select:word_rush_answers'))).toBe(false)
+  })
 })
