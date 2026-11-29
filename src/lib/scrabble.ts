@@ -111,6 +111,10 @@ async function finalizeScrabbleSession(
   const { session, error: loadError } = await loadSession(supabase, gameId)
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  // The round this call decided about (read WITH the session it claims): a competing finish is only acknowledged below when
+  // the reread still names this same round.
+  const claimedRound = await loadRoundIdentity(supabase, gameId)
+  if (claimedRound.error) return { error: claimedRound.error }
 
   let finished: FinishResult
   if (session.phase === 'finished') {
@@ -148,11 +152,33 @@ async function finalizeScrabbleSession(
   // The finish was decided about another round (a rematch happened): never read the retained finished session of
   // the earlier round as "someone finished it".
   if (finished.roundMismatch) return { error: null, skipped: true }
-  // Lost the claim. If the round is finished now, someone else ended it (success). If it is still
-  // running, a play/pass moved the session first and THIS request did not end the round.
+  // Lost the claim. If the SAME round is finished now, someone else ended it (success). If it is still running, a play /
+  // pass moved the session first; if the round differs (a rematch was started, even finished, meanwhile) or cannot be
+  // confirmed, this request did not end its round: skipped.
   const { session: after, error: rereadError } = await loadSession(supabase, gameId)
   if (rereadError) return { error: rereadError }
-  return after?.phase === 'finished' ? { error: null } : { error: null, skipped: true }
+  if (after?.phase !== 'finished') return { error: null, skipped: true }
+  const nowRound = await loadRoundIdentity(supabase, gameId)
+  if (nowRound.error) return { error: nowRound.error }
+  const same = nowRound.sessionsPlayed === claimedRound.sessionsPlayed && nowRound.startedAt === claimedRound.startedAt
+  return same ? { error: null } : { error: null, skipped: true }
+}
+
+/** The identity of the round currently in the games row (`sessions_played` + `session_started_at`). */
+async function loadRoundIdentity(
+  supabase: SupabaseClient,
+  gameId: string
+): Promise<{ error?: string; sessionsPlayed: number | null; startedAt: string | null }> {
+  const { data, error } = await supabase
+    .from('games')
+    .select('sessions_played, session_started_at')
+    .eq('id', gameId)
+    .maybeSingle()
+  return {
+    error: error ? internalErrorMessage('scrabble', error) : undefined,
+    sessionsPlayed: (data?.sessions_played as number | null | undefined) ?? null,
+    startedAt: (data?.session_started_at as string | null | undefined) ?? null,
+  }
 }
 
 /** End the game now because the session clock ran out. */

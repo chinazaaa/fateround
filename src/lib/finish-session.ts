@@ -97,7 +97,10 @@ export async function callStartRpc(
 
 export const BOOKKEEPING_PENDING_ERROR = 'The previous round is still being finalised — please try again in a moment.'
 
-/** Run the post-finish bookkeeping a round still owes (under its lease); best effort, the caller retries its own step. */
-export async function recoverOwedBookkeeping(supabase: SupabaseClient, gameId: string): Promise<void> {
-  await recoverFinishBookkeeping(supabase, gameId)
+/** Run the post-finish bookkeeping a round still owes (under its lease) and report its outcome (`error` = a database failure). */
+export async function recoverOwedBookkeeping(
+  supabase: SupabaseClient,
+  gameId: string
+): Promise<{ state: string; error?: string }> {
+  return recoverFinishBookkeeping(supabase, gameId)
 }

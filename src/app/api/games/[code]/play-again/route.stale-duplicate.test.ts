@@ -40,6 +40,9 @@ let stored: { sessions_played: number; finish_bookkeeping: unknown }
 /** every write, in order: `games:<json payload>@<sessions_played filter>` or `<table>:delete` */
 const log: string[] = []
 let failRoundsDelete = false
+/** which read of the bookkeeping marker fails (1 = the first, 2 = the second) */
+let failBookkeepingRead: number | null = null
+let bookkeepingReads = 0
 
 const supabase = makeSupabaseStub({
   games: (ctx: ResolverContext) => {
@@ -51,8 +54,11 @@ const supabase = makeSupabaseStub({
       if (typeof payload.sessions_played === 'number') stored.sessions_played = payload.sessions_played
       return { data: { ...game, ...payload }, error: null }
     }
-    if (ctx.selects.includes('finish_bookkeeping'))
+    if (ctx.selects.includes('finish_bookkeeping')) {
+      bookkeepingReads += 1
+      if (failBookkeepingRead === bookkeepingReads) return { data: null, error: { message: 'boom' } }
       return { data: { finish_bookkeeping: stored.finish_bookkeeping }, error: null }
+    }
     return { data: game, error: null }
   },
   votes: (ctx) => (log.push(`votes:${ctx.op}`), { data: null, error: null }),
@@ -79,8 +85,10 @@ beforeEach(() => {
   stored = { sessions_played: 1, finish_bookkeeping: null }
   log.length = 0
   failRoundsDelete = false
+  bookkeepingReads = 0
   clearUnoSessionData.mockReset().mockResolvedValue({ error: null })
-  recoverOwedBookkeeping.mockReset().mockResolvedValue(undefined)
+  recoverOwedBookkeeping.mockReset().mockResolvedValue({ state: 'held' })
+  failBookkeepingRead = null
 })
 
 const post = () => POST(jsonRequest(`/api/games/${GAME_CODE}/play-again`, { hostToken: HOST_TOKEN }), codeParams())
@@ -129,9 +137,29 @@ describe('POST /api/games/[code]/play-again — claiming the round before destro
     stored.finish_bookkeeping = { finished_at: 'x', attempts: 0 }
     recoverOwedBookkeeping.mockImplementation(async () => {
       stored.finish_bookkeeping = null
+      return { state: 'done' }
     })
     const res = await post()
     expect(res.status).toBe(200)
     expect(clearUnoSessionData).toHaveBeenCalledTimes(1)
+  })
+
+  it('a database failure while recovering the owed bookkeeping is a 500, not a retry prompt; nothing is touched', async () => {
+    stored.finish_bookkeeping = { finished_at: 'x', attempts: 0 }
+    recoverOwedBookkeeping.mockResolvedValue({ state: 'error', error: 'boom' })
+    const res = await post()
+    expect(res.status).toBe(500)
+    expect(log).toEqual([])
+    expect(clearUnoSessionData).not.toHaveBeenCalled()
+  })
+
+  it('a failed re-read of the marker after the recovery is a 500; a successful read of a marker that is still owed stays a 409', async () => {
+    stored.finish_bookkeeping = { finished_at: 'x', attempts: 0 }
+    failBookkeepingRead = 2
+    expect((await post()).status).toBe(500)
+    expect(log).toEqual([])
+    bookkeepingReads = 0
+    failBookkeepingRead = null
+    expect((await post()).status).toBe(409)
   })
 })

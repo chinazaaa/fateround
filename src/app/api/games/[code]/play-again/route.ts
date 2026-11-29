@@ -412,9 +412,22 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
       if (first.error)
         return NextResponse.json({ error: internalErrorMessage('games/code/play-again', first.error) }, { status: 500 })
       if (first.data?.finish_bookkeeping) {
-        await recoverOwedBookkeeping(getSupabaseAdmin(), gameId)
+        const recovered = await recoverOwedBookkeeping(getSupabaseAdmin(), gameId)
+        // a database failure is an error (500); a lease held by another runner, or work still owed, is retryable (409)
+        if (recovered.state === 'error') {
+          return NextResponse.json(
+            { error: internalErrorMessage('games/code/play-again', recovered.error ?? 'bookkeeping recovery failed') },
+            { status: 500 }
+          )
+        }
         const second = await read()
-        if (second.error || second.data?.finish_bookkeeping) {
+        if (second.error) {
+          return NextResponse.json(
+            { error: internalErrorMessage('games/code/play-again', second.error) },
+            { status: 500 }
+          )
+        }
+        if (second.data?.finish_bookkeeping) {
           return NextResponse.json(
             { error: 'The previous round is still being finalised — please try again in a moment.' },
             { status: 409 }

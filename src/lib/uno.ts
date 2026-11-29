@@ -3962,10 +3962,12 @@ async function removeUnoPlayerOnce(
       const nextPlayerId = turnOrder[currentTurnIndex]
       // The timer restarts only when play actually moves on; a pending decision owned by someone
       // else keeps its original deadline (the update simply omits turn_deadline_at).
+      // (the turn moves only when the leaver held it: another seat leaving leaves the current player's deadline alone)
+      const turnHandedOff = session.phase === 'playing' && removedIndex === session.current_turn_index
       if (session.phase === 'playing' || cancelsDecision) {
         update.status_message = `${removedName} left. ${names.get(nextPlayerId) ?? 'Next player'}'s turn`
-        update.turn_deadline_at = unoTurnDeadline(timerSeconds)
       }
+      if (turnHandedOff || cancelsDecision) update.turn_deadline_at = unoTurnDeadline(timerSeconds)
     }
 
     if (finishing) {
