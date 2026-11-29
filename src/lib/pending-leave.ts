@@ -175,6 +175,9 @@ async function completePendingUnoLeave(
     }
   }
   const status = (data as { status?: string } | null)?.status
+  // the game itself is gone: there is no seat to report as retained (and nothing to unsubscribe)
+  if (status === 'none' && (data as { reason?: string } | null)?.reason === 'game_missing')
+    return { error: 'Game not found', status: 404 }
   // `already_removed`: a concurrent repeat leave completed this marked departure first: the seat is gone, which is what the caller wanted
   if (status === 'completed' || status === 'already_removed') return { error: null }
   // The round this request saw as published was replaced or reopened (a rematch started): its result is not what the caller's

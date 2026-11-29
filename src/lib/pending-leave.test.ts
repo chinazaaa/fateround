@@ -246,6 +246,13 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
     expect(db.calls).toEqual([{ name: 'complete_uno_departure', args: { p_game_id: 'G', p_player_id: 'a' } }])
   })
 
+  it('a vanished game is an error (404), never a retained seat', async () => {
+    const gone = {
+      rpc: async () => ({ data: { status: 'none', reason: 'game_missing' }, error: null }),
+    } as unknown as SupabaseClient
+    expect(await completePendingFinishedLeave(gone, 'uno', 'G', 'a', 'Ann')).toMatchObject({ status: 404 })
+  })
+
   it('a marked seat that a concurrent repeat leave already removed is a COMPLETED leave, not a retained seat', async () => {
     const db = build({ phase: 'finished', left_player_ids: ['a'] })
     const raced = {

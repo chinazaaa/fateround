@@ -468,10 +468,17 @@ begin
   update public.games set status = 'active' where id = 'GUH';
   perform pg_temp.assert_eq('6h unmarked rows untouched', (select count(*) from public.players where id = pg_temp.pid(172)), 1::bigint);
   perform pg_temp.assert_eq('6h unknown game', public.complete_uno_departure('NOPE', pg_temp.pid(171))->>'status', 'none');
-  -- marked (a retry of a committed departure): the rows go, on a LIVE round too (the marker is the identity)
+  perform pg_temp.assert_eq('6h unknown game reason', public.complete_uno_departure('NOPE', pg_temp.pid(171))->>'reason', 'game_missing');
+  -- a marker identifies its round only while that round is the PUBLISHED one: on a live round (or a reopened lobby) nothing is deleted
   update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(172)::text) where game_id = 'GUH';
-  perform pg_temp.assert_eq('6h marked on a live round', public.complete_uno_departure('GUH', pg_temp.pid(172))->>'status', 'completed');
-  perform pg_temp.assert_eq('6h live round: the seat is gone', (select count(*) from public.players where id = pg_temp.pid(172)), 0::bigint);
+  update public.games set status = 'active' where id = 'GUH';
+  perform pg_temp.assert_eq('6h marked on a live round', public.complete_uno_departure('GUH', pg_temp.pid(172))->>'status', 'not_published');
+  update public.games set status = 'waiting' where id = 'GUH';
+  perform pg_temp.assert_eq('6h marked in a reopened lobby', public.complete_uno_departure('GUH', pg_temp.pid(172))->>'status', 'not_published');
+  perform pg_temp.assert_eq('6h live / reopened: the seat is kept', (select count(*) from public.players where id = pg_temp.pid(172)), 1::bigint);
+  update public.games set status = 'finished' where id = 'GUH';
+  delete from public.uno_player_hands where player_id = pg_temp.pid(172);
+  delete from public.players where id = pg_temp.pid(172);
   update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(171)::text), phase = 'finished' where game_id = 'GUH';
   v_out := public.complete_uno_departure('GUH', pg_temp.pid(171));
   perform pg_temp.assert_eq('6h completed', v_out->>'status', 'completed');
@@ -487,9 +494,11 @@ begin
   alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUH', pg_temp.pid(171), '[{"id":"new"}]', 0);
   update public.uno_sessions set left_player_ids = '[]'::jsonb, phase = 'finished' where game_id = 'GUH';
+  update public.games set status = 'active' where id = 'GUH';
   perform pg_temp.assert_eq('6h replaced round', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'not_published');
   perform pg_temp.assert_eq('6h replaced round: the new seat and hand remain', ((select count(*) from public.players where id = pg_temp.pid(171)),
     (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(171)))::text, '(1,1)');
+  update public.games set status = 'finished' where id = 'GUH';
   -- a marked departure is not deleted while the finished round's bookkeeping is still owed
   update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(171)::text) where game_id = 'GUH';
   update public.games set finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0) where id = 'GUH';
@@ -541,6 +550,11 @@ begin
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(212)::text)))->>'status', 'left');
   perform pg_temp.assert_eq('6j team-up: seat kept, rows gone', (array_length((pg_temp.sess('GUJ')).turn_order, 1),
     (select count(*) from public.players where id = pg_temp.pid(212)))::text, '(2,0)');
+  -- a later Team-Up leave must KEEP the earlier departure's marker: a patch that drops it is refused, one carrying both is accepted
+  perform pg_temp.assert_eq('6j team-up: the earlier marker may not be dropped', public.leave_uno_seat('GUJ', pg_temp.pid(213), (pg_temp.sess('GUJ')).updated_at,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(213)::text)))->>'reason', 'seat_not_removed');
+  perform pg_temp.assert_eq('6j team-up: both markers', public.leave_uno_seat('GUJ', pg_temp.pid(213), (pg_temp.sess('GUJ')).updated_at,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(212)::text, pg_temp.pid(213)::text)))->>'status', 'left');
   perform pg_temp.assert_eq('6j other game intact', (select count(*) from public.players where id = pg_temp.pid(111)), 1::bigint);
   begin perform public.leave_uno_seat(null, pg_temp.pid(212), v_v, '{}'::jsonb); raise exception 'FAIL 6j: null game id accepted';
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;

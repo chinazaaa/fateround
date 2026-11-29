@@ -487,6 +487,11 @@ begin
     -- (a rematch replaced or reopened the round) the caller's view of a published result is stale
     return jsonb_build_object('status', case when v_status = 'finished' then 'none' else 'not_published' end);
   end if;
+  -- a marker identifies its round only while that round is still the PUBLISHED one: after Play Again (game `waiting`, the marked
+  -- session kept until the next deal) the player may already be a lobby seat, which must never be deleted here
+  if v_status is distinct from 'finished' then
+    return jsonb_build_object('status', 'not_published');
+  end if;
   if not exists (select 1 from public.players p where p.id = p_player_id and p.game_id = v_id) then
     -- a marked departure whose seat is already gone: a concurrent repeat leave completed it
     return jsonb_build_object('status', 'already_removed');
@@ -598,7 +603,10 @@ begin
     if not coalesce(p_player_id = any (v_next.turn_order)
                     and v_next.turn_order is not distinct from v_session.turn_order
                     and jsonb_typeof(v_next.left_player_ids) = 'array'
-                    and v_next.left_player_ids ? p_player_id::text, false) then
+                    and v_next.left_player_ids ? p_player_id::text
+                    -- every departure already marked stays marked
+                    and (jsonb_typeof(v_session.left_player_ids) is distinct from 'array'
+                         or v_next.left_player_ids @> v_session.left_player_ids), false) then
       return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed');
     end if;
   elsif p_player_id = any (v_next.turn_order) then

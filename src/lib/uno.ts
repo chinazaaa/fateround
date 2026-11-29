@@ -2538,6 +2538,14 @@ export async function processUnoDraw(
         statsWrites = plan.hands.filter((w) => w.stats && w.player_id !== playerId) as typeof statsWrites
         spectatorIds = [playerId]
       }
+      // The drawer took the penalty (as many cards as the deck held): the same draw stats as a fully funded draw, folded from the
+      // hand size BEFORE any knockout cleared it. One entry per player: it merges with the drawer's hand write.
+      const drawerStats = foldUnoDraw(currentUnoStats(hands, playerId), drawn.length, newHand.length, true)
+      if ((session.draw_stack_chain ?? 0) >= 3) drawerStats.uno_hs_stack3plus = 1
+      statsWrites = [
+        ...statsWrites.filter((w) => w.player_id !== playerId),
+        { player_id: playerId, stats: drawerStats },
+      ]
       const ended = await finishByLowestHand(
         supabase,
         gameId,

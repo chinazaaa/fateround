@@ -129,7 +129,21 @@ async function finalizeScrabbleSession(
     // with no winner, and a retry sees a finished session and never recalculates.
     if (statesError) return { error: internalErrorMessage('scrabble', statesError) }
     const states = seatedStates(session, (statesRaw ?? []) as ScrabblePlayerState[])
-    if (states.length === 0) return { error: internalErrorMessage('scrabble', 'no seated players to finalize') }
+    if (states.length === 0) {
+      // No seated player: an error ONLY for this same live round. If the round changed meanwhile (another request finished it and
+      // the lobby reopened, its seats left), the decision no longer applies: skipped, not a server error.
+      const nowRound = await loadRoundIdentity(supabase, gameId)
+      if (nowRound.error) return { error: nowRound.error }
+      const { session: after, error: afterError } = await loadSession(supabase, gameId)
+      if (afterError) return { error: afterError }
+      const sameRound =
+        nowRound.sessionsPlayed === claimedRound.sessionsPlayed &&
+        nowRound.startedAt === claimedRound.startedAt &&
+        after?.phase === 'playing' &&
+        after.updated_at === session.updated_at
+      if (!sameRound) return { error: null, skipped: true }
+      return { error: internalErrorMessage('scrabble', 'no seated players to finalize') }
+    }
     const { data: playersRaw } = await supabase.from('players').select('id,name').eq('game_id', gameId)
     const names = new Map((playersRaw ?? []).map((p) => [p.id as string, p.name as string]))
 

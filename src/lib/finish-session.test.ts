@@ -120,6 +120,14 @@ describe('callStartRpc', () => {
     expect(recover).toHaveBeenCalledTimes(1)
   })
 
+  it('a recovery that fails with a database error is returned, and the start is NOT retried', async () => {
+    const { supabase, calls } = mk([{ status: 'bookkeeping_pending' }, { status: 'started' }])
+    recover.mockResolvedValue({ state: 'error', error: 'x' })
+    const res = await callStartRpc(supabase, 'start_uno_game', {}, 'G')
+    expect(res.error).toEqual({ message: 'x' })
+    expect(calls).toEqual(['start_uno_game'])
+  })
+
   it('bookkeeping that is still owed after the one retry is reported as pending (no third call)', async () => {
     const { supabase, calls } = mk([{ status: 'bookkeeping_pending' }, { status: 'bookkeeping_pending' }])
     expect((await callStartRpc(supabase, 'start_uno_game', {}, 'G')).data).toEqual({ status: 'bookkeeping_pending' })

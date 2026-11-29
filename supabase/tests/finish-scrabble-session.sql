@@ -425,6 +425,9 @@ begin
   update public.players set spectator = false where id = pg_temp.pid(173);
   perform pg_temp.assert_eq('6g seated player missing from the deal', public.start_scrabble_game('GSG', v_row, v_states)->>'reason', 'roster_changed');
   perform pg_temp.assert_eq('6g roster refusal: still waiting', (pg_temp.g('GSG')).status, 'waiting');
+  -- an explicit NULL flag is the default (full roster required), never an opt-out
+  perform pg_temp.assert_eq('6g null flag still requires the full roster', public.start_scrabble_game('GSG', v_row, v_states, null, null)->>'reason', 'roster_changed');
+  perform pg_temp.assert_eq('6g null flag: still waiting', (pg_temp.g('GSG')).status, 'waiting');
   update public.players set spectator = true where id = pg_temp.pid(173);
   -- a previous round's post-finish bookkeeping is still owed: the deal must not replace the rows it reads
   update public.games set finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0) where id = 'GSG';
@@ -441,11 +444,11 @@ begin
   v_out := public.start_scrabble_game('GSG',
     v_row || jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(171), pg_temp.pid(172), pg_temp.pid(111))),
     v_states || jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'rack', '[]'::jsonb)));
-  perform pg_temp.assert_eq('6g unknown seat', (v_out->>'status', v_out->>'reason')::text, '(invalid,state_row)');
+  perform pg_temp.assert_eq('6g unknown seat is a retryable roster change', (v_out->>'status', v_out->>'reason')::text, '(invalid,roster_changed)');
   v_out := public.start_scrabble_game('GSG',
     v_row || jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(111))),
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111))));
-  perform pg_temp.assert_eq('6g seat of another game', (v_out->>'status', v_out->>'reason')::text, '(invalid,state_row)');
+  perform pg_temp.assert_eq('6g seat of another game', (v_out->>'status', v_out->>'reason')::text, '(invalid,roster_changed)');
   perform pg_temp.assert_eq('6g duplicate state rows fail the duplicate check', public.start_scrabble_game('GSG', v_row,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(171)), jsonb_build_object('player_id', pg_temp.pid(171))))->>'reason', 'state_row_duplicate');
   perform pg_temp.assert_eq('6g no seats', public.start_scrabble_game('GSG', v_row, '[]'::jsonb)->>'status', 'invalid');
@@ -766,7 +769,7 @@ begin
   perform pg_temp.assert_eq('6k6 a spectator in the deal', public.start_scrabble_game('GSX2',
     v_row || jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(481), pg_temp.pid(482), pg_temp.pid(483))), jsonb_build_array(
     jsonb_build_object('player_id', pg_temp.pid(481), 'clock_ms_remaining', 600000), jsonb_build_object('player_id', pg_temp.pid(482), 'clock_ms_remaining', 600000),
-    jsonb_build_object('player_id', pg_temp.pid(483), 'clock_ms_remaining', 600000)))->>'reason', 'state_row');
+    jsonb_build_object('player_id', pg_temp.pid(483), 'clock_ms_remaining', 600000)))->>'reason', 'roster_changed');
   -- the turn index must name a seat of the new rotation
   perform pg_temp.assert_eq('6k6 turn index outside the rotation', public.start_scrabble_game('GSX2', v_row || '{"current_turn_index":2}'::jsonb, jsonb_build_array(
     jsonb_build_object('player_id', pg_temp.pid(481), 'clock_ms_remaining', 600000), jsonb_build_object('player_id', pg_temp.pid(482), 'clock_ms_remaining', 600000)))->>'reason', 'turn_index');

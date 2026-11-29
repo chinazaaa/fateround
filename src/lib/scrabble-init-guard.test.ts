@@ -137,7 +137,21 @@ describe('initializeScrabbleGame — one transactional deal', () => {
 
   it('bookkeeping that is still owed is a retryable error', async () => {
     const { supabase } = makeMockSupabase({ status: 'bookkeeping_pending' })
-    expect((await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).error).toMatch(/still being finalised/)
+    // the retryable conflict flag (the start route answers 409 with it, 500 without)
+    expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).toEqual({
+      error: expect.stringMatching(/still being finalised/),
+      conflict: true,
+    })
+  })
+
+  it('a selected player who left before the start locked the room is the same retryable roster conflict', async () => {
+    // start_scrabble_game: a state row for a player who is no longer seated answers roster_changed (state_row stays malformed data)
+    const { supabase } = makeMockSupabase({ status: 'invalid', reason: 'roster_changed' })
+    expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B', 'C'])).toMatchObject({ conflict: true })
+    const malformed = makeMockSupabase({ status: 'invalid', reason: 'state_row' })
+    const res = await initializeScrabbleGame(malformed.supabase, 'GAME1', ['A', 'B'])
+    expect(res.error).toBeTruthy()
+    expect(res.conflict).toBeFalsy()
   })
 
   it('settings that changed after they were read are reported, not an internal error', async () => {

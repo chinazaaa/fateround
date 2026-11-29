@@ -2526,7 +2526,17 @@ describe('Mercy knockout — committed in the same transaction as the move that 
       draw_penalty_kind: 'draw6',
     })
     t.uno_player_hands[0].cards = [{ id: 'A0', color: 'blue', kind: 'number', value: 0 }]
-    expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
+    // the drawer's forced-draw stats ride in the same finish call (the cards actually drawn, the hand size after)
+    const handWrite = (
+      rec.rpcs.find((c) => c.name === 'finish_uno_session')!.args.p_hand_writes as {
+        player_id: string
+        stats?: Record<string, number>
+      }[]
+    ).find((w) => w.player_id === 'A')
+    expect(handWrite?.stats).toMatchObject({ uno_cards_drawn: 1, uno_forced_hits: 1, uno_peak_hand_size: 2 })
     expect(t.uno_sessions[0].phase).toBe('finished')
     expect(t.uno_sessions[0].eliminated_player_ids).toEqual([])
     expect(t.uno_sessions[0].winner_player_id).toBe('A')
@@ -2911,6 +2921,27 @@ describe('scrabble host end-game and finished-session repair', () => {
     expect(t.scrabble_sessions[0].phase).toBe('playing')
   })
 
+  it('an expiry whose round was finished and reopened (the seats left) is skipped; the same live round with no seats stays an error', async () => {
+    const changed = scrabbleTables()
+    let reads = 0
+    const db = makeDb(changed, {
+      afterSessionRead: (tb) => {
+        if (tb !== 'scrabble_sessions' || ++reads !== 1) return
+        // another request finished the round, Play Again reopened the lobby and the former seats left
+        changed.scrabble_sessions[0].phase = 'finished'
+        changed.scrabble_sessions[0].updated_at = '2026-01-01T00:00:07.000Z'
+        changed.games[0].status = 'waiting'
+        changed.games[0].sessions_played = 2
+        changed.scrabble_player_state = []
+      },
+    })
+    expect(await finishScrabbleGameEarly(db.supabase, 'G')).toEqual({ error: null, skipped: true })
+    // control: the SAME live round whose seats are all gone is a real problem
+    const same = scrabbleTables()
+    same.scrabble_player_state = []
+    expect((await finishScrabbleGameEarly(makeDb(same).supabase, 'G')).error).toBe(INTERNAL_ERROR_MESSAGE)
+  })
+
   it('a competing finish that committed (session and games row together) is a plain success', async () => {
     const t = scrabbleTables()
     t.scrabble_player_state.forEach((x) => (x.rack = []))
@@ -3062,7 +3093,17 @@ describe('every Uno finish site is one finish_uno_session call', () => {
 
   it('a play that empties the last card finishes the round atomically', async () => {
     const t = going()
-    expect(await processUnoPlay(makeDb(t).supabase, 'G', 'A', 'A1')).toEqual({})
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({})
+    // ONE finish call carries A's emptied hand; nothing is written before or after it
+    const finishCalls = rec.rpcs.filter((c) => c.name === 'finish_uno_session')
+    expect(finishCalls).toHaveLength(1)
+    expect(
+      (finishCalls[0].args.p_hand_writes as { player_id: string; cards?: unknown[] }[]).find((w) => w.player_id === 'A')
+        ?.cards
+    ).toEqual([])
+    expect(rec.mutations).toEqual([])
     expect(t.uno_sessions[0].phase).toBe('finished')
     expect(t.uno_player_hands[0].cards).toEqual([])
     expect(t.players.find((p) => p.id === 'A')!.spectator).toBe(true)
@@ -3152,7 +3193,17 @@ describe('every Uno finish site is one finish_uno_session call', () => {
   it('a multi-play that empties the hand finishes the round atomically', async () => {
     const t = going({ uno_multi_play_mode: 'same_color' })
     t.uno_player_hands[0].cards = [num('A1', 'red', 5), num('A2', 'red', 7)]
-    expect(await processUnoPlayMulti(makeDb(t).supabase, 'G', 'A', ['A1', 'A2'])).toEqual({})
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoPlayMulti(db.supabase, 'G', 'A', ['A1', 'A2'])).toEqual({})
+    // ONE finish call carries A's emptied hand; nothing is written before or after it
+    const finishCalls = rec.rpcs.filter((c) => c.name === 'finish_uno_session')
+    expect(finishCalls).toHaveLength(1)
+    expect(
+      (finishCalls[0].args.p_hand_writes as { player_id: string; cards?: unknown[] }[]).find((w) => w.player_id === 'A')
+        ?.cards
+    ).toEqual([])
+    expect(rec.mutations).toEqual([])
     expect(t.uno_sessions[0].phase).toBe('finished')
     expect(t.uno_player_hands[0].cards).toEqual([])
     expect(t.games[0].status).toBe('finished')

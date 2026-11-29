@@ -258,7 +258,7 @@ function chessSession(overrides: Row): Row {
 
 describe('processScrabbleExpireTurn — chess-clock flag-out', () => {
   it('flags the timed-out player and passes the turn to the next player still on the clock', async () => {
-    const { supabase, session, states } = makeChessSupabase({
+    const { supabase, session, states, rpcCalls, direct } = makeChessSupabase({
       clockSeconds: 300,
       players: [
         { id: 'A', name: 'Alice' },
@@ -291,6 +291,15 @@ describe('processScrabbleExpireTurn — chess-clock flag-out', () => {
 
     await processScrabbleExpireTurn(supabase, 'G')
 
+    // ONE locked move carries the next turn AND the flagged player's zero clock; no direct state update
+    const moves = rpcCalls.filter((c) => c.name === 'apply_scrabble_move')
+    expect(moves).toHaveLength(1)
+    expect(moves[0].args.p_session_patch).toMatchObject({ current_turn_index: 1 })
+    expect((moves[0].args.p_state_writes as Row[]).find((w) => w.player_id === 'A')).toMatchObject({
+      timed_out: true,
+      clock_ms_remaining: 0,
+    })
+    expect(direct.stateUpdates).toBe(0)
     const a = states.find((s) => s.id === 'sa') as Row
     expect(a.timed_out).toBe(true)
     expect(a.clock_ms_remaining).toBe(0)

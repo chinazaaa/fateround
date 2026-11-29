@@ -508,12 +508,16 @@ begin
             jsonb_typeof(v_elem->'clock_ms_remaining') not in ('number', 'null')
             or (jsonb_typeof(v_elem->'clock_ms_remaining') = 'number' and not public.scrabble_is_int4(v_elem->>'clock_ms_remaining'))))
        or (v_elem ? 'timed_out' and jsonb_typeof(v_elem->'timed_out') <> 'boolean')
-       or not exists (
-         -- a rack is dealt to a SEATED player only: a spectator has no turn
+       then
+      return jsonb_build_object('status', 'invalid', 'reason', 'state_row');
+    end if;
+    -- a rack is dealt to a SEATED player only: one that left (or turned spectator) after the caller read the roster is a
+    -- RETRYABLE roster change, not a malformed payload
+    if not exists (
          select 1 from public.players p
          where p.id = (v_elem->>'player_id')::uuid and p.game_id = v_id and coalesce(p.spectator, false) = false
        ) then
-      return jsonb_build_object('status', 'invalid', 'reason', 'state_row');
+      return jsonb_build_object('status', 'invalid', 'reason', 'roster_changed');
     end if;
   end loop;
   if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_state_rows) e) <> jsonb_array_length(p_state_rows) then
@@ -563,7 +567,8 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
 
-  if p_require_full_roster and exists (
+  -- an absent flag is the default (the full roster is required): only an explicit false opts out
+  if coalesce(p_require_full_roster, true) and exists (
     select 1 from public.players p
     where p.game_id = v_id and coalesce(p.spectator, false) = false
       and not exists (select 1 from jsonb_array_elements(p_state_rows) e where (e->>'player_id')::uuid = p.id)
