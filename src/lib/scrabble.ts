@@ -1327,6 +1327,14 @@ async function removeScrabblePlayerOnce(
     // can never deal a seat whose delayed row deletes are still pending, and the deletes can never hit a later deal.
     const { updated_at: _updatedAt, ...rawPatch } = update
     void _updatedAt
+    // Another seat leaving while the SAME player stays on turn does not start a new turn: their running clock (chess bank deduction
+    // base / standard deadline) is left exactly as it is. Only a hand-off to a different player gets a database-stamped start.
+    const playerOnTurnBefore = session.turn_order[session.current_turn_index]
+    const playerOnTurnAfter = turnOrder[(rawPatch.current_turn_index as number | undefined) ?? currentTurnIndex]
+    if (playerOnTurnBefore !== undefined && playerOnTurnBefore === playerOnTurnAfter) {
+      delete rawPatch.turn_started_at
+      delete rawPatch.turn_deadline_at
+    }
     const leaveSplit = splitTurnClock(rawPatch)
     const { data: left, error: leaveError } = await supabase.rpc('leave_scrabble_seat', {
       p_game_id: gameId,

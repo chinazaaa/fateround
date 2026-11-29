@@ -888,8 +888,11 @@ begin
   perform pg_temp.assert_eq('6p first seat', (pg_temp.sess('GXI1')).current_turn_index, 0);
   -- a rematch with a bad index must NOT replace the previous deal
   update public.uno_sessions set phase = 'finished', status_message = 'old' where game_id = 'GXI1';
+  update public.uno_player_hands set cards = jsonb_build_array(jsonb_build_object('id', 'old-' || player_order)) where game_id = 'GXI1';
   update public.games set status = 'waiting' where id = 'GXI1';
   perform pg_temp.assert_eq('6p rematch bad index', public.start_uno_game('GXI1', v_row || '{"current_turn_index":9}'::jsonb, v_hands)->>'reason', 'turn_index');
+  perform pg_temp.assert_eq('6p previous hands kept', (select string_agg(cards::text, ',' order by player_order) from public.uno_player_hands where game_id = 'GXI1'),
+    '[{"id": "old-0"}],[{"id": "old-1"}]');
   perform pg_temp.assert_eq('6p previous deal kept', ((pg_temp.sess('GXI1')).status_message, (select status from public.games where id = 'GXI1'))::text, '(old,waiting)');
   perform pg_temp.assert_eq('6p explicit valid index', public.start_uno_game('GXI1', v_row || '{"current_turn_index":1}'::jsonb, v_hands)->>'status', 'started');
   perform pg_temp.assert_eq('6p second seat starts', (pg_temp.sess('GXI1')).current_turn_index, 1);
@@ -970,6 +973,8 @@ begin
   update public.games set uno_team_mode = true where id = 'GXT2';
   perform pg_temp.assert_eq('6t foreign marker added', public.leave_uno_seat('GXT2', pg_temp.pid(712), v_v,
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(712)::text, pg_temp.pid(713)::text)))->>'reason', 'seat_not_removed');
+  perform pg_temp.assert_eq('6t null marker element', public.leave_uno_seat('GXT2', pg_temp.pid(712), v_v,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(712)::text, null)))->>'reason', 'seat_not_removed');
   perform pg_temp.assert_eq('6t own marker', public.leave_uno_seat('GXT2', pg_temp.pid(712), v_v,
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(712)::text)))->>'status', 'left');
 end $$;
@@ -982,6 +987,7 @@ declare
   v_w timestamptz := pg_temp.mk('GXU2', 73, false);
 begin
   perform public.finish_uno_session('GXU1', v_v, '{"status_message":"C left"}'::jsonb, '[]'::jsonb, null, null, pg_temp.pid(723));
+  perform pg_temp.assert_eq('6u leaver hand deleted too', (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(723)), 0::bigint);
   perform pg_temp.assert_eq('6u ordinary: rotation compacts', (pg_temp.sess('GXU1')).turn_order, array[pg_temp.pid(721), pg_temp.pid(722)]);
   update public.games set uno_team_mode = true where id = 'GXU2';
   perform public.finish_uno_session('GXU2', v_w, jsonb_build_object('status_message', 'C left', 'left_player_ids', jsonb_build_array(pg_temp.pid(733)::text)),
@@ -1019,27 +1025,36 @@ begin
   perform pg_temp.assert_eq('6v stored publication time', (v_out->>'finished_at')::timestamptz, timestamptz '2026-03-01T00:00:00Z');
 end $$;
 
--- 6w. The next turn's deadline starts under the locks at the moment the move publishes (not from a caller-computed time).
+-- 6w. The next turn's deadline starts under the locks at the moment the move publishes (not from a caller-computed time),
+--     bounded by the wall clock around the call (now() is the transaction start and would accept an earlier stamp).
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXW1', 77, false);
   v_w timestamptz := pg_temp.mk('GXW2', 78, false);
+  t0 timestamptz;
+  t1 timestamptz;
+  v_kept timestamptz;
 begin
   update public.games set timer_seconds = 30 where id = 'GXW1';
   update public.games set timer_seconds = 30 where id = 'GXW2';
-  -- a deadline the caller computed long ago is never what is published when the restart is requested
+  perform pg_sleep(0.05);
+  t0 := clock_timestamp();
   perform pg_temp.assert_eq('6w move restarts the timer', public.apply_uno_move('GXW1', v_v,
     jsonb_build_object('status_message', 'x', 'turn_deadline_at', now() - interval '1 hour'), '[]'::jsonb, null, true)->>'status', 'applied');
-  perform pg_temp.assert_eq('6w deadline starts at publication', (pg_temp.sess('GXW1')).turn_deadline_at > now() + interval '29 seconds', true);
-  perform pg_temp.assert_eq('6w untimed room: no deadline', public.apply_uno_move('GXW1', (pg_temp.sess('GXW1')).updated_at, '{}'::jsonb, '[]'::jsonb, null, false)->>'status', 'applied');
-  perform pg_temp.assert_eq('6w without the flag the deadline is left alone', (pg_temp.sess('GXW1')).turn_deadline_at > now() + interval '29 seconds', true);
+  t1 := clock_timestamp();
+  perform pg_temp.assert_eq('6w deadline = publication time + 30 s', (pg_temp.sess('GXW1')).turn_deadline_at between t0 + interval '30 seconds' and t1 + interval '30 seconds', true);
+  v_kept := (pg_temp.sess('GXW1')).turn_deadline_at;
+  perform pg_temp.assert_eq('6w unflagged move applies', public.apply_uno_move('GXW1', (pg_temp.sess('GXW1')).updated_at, '{}'::jsonb, '[]'::jsonb, null, false)->>'status', 'applied');
+  perform pg_temp.assert_eq('6w without the flag the deadline is left exactly alone', (pg_temp.sess('GXW1')).turn_deadline_at, v_kept);
   update public.games set timer_seconds = 0 where id = 'GXW1';
   perform public.apply_uno_move('GXW1', (pg_temp.sess('GXW1')).updated_at, '{}'::jsonb, '[]'::jsonb, null, true);
   perform pg_temp.assert_eq('6w timer 0: no deadline', (pg_temp.sess('GXW1')).turn_deadline_at is null, true);
   -- a leave hands the turn on with a fresh deadline too
+  t0 := clock_timestamp();
   perform pg_temp.assert_eq('6w leave restarts the timer', public.leave_uno_seat('GXW2', pg_temp.pid(782), v_w,
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(781), pg_temp.pid(783))), true)->>'status', 'left');
-  perform pg_temp.assert_eq('6w leave: deadline starts at publication', (pg_temp.sess('GXW2')).turn_deadline_at > now() + interval '29 seconds', true);
+  t1 := clock_timestamp();
+  perform pg_temp.assert_eq('6w leave: deadline = publication time + 30 s', (pg_temp.sess('GXW2')).turn_deadline_at between t0 + interval '30 seconds' and t1 + interval '30 seconds', true);
 end $$;
 
 -- 6x. A jsonb column keeps its shape in the finish, the move, the leave and the start.

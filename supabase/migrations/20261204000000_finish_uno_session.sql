@@ -136,8 +136,6 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'session_missing', 'games_flipped', false);
   end if;
 
-  -- the instant the result is PUBLISHED (after the locks): a finish that waited for a lock must not publish an earlier time
-  v_now := clock_timestamp();
 
   -- The finish must apply only to the round the caller decided about (an expiry decided from a snapshot must never
   -- finish a LATER round after a rematch): compare the round identity under the same lock.
@@ -181,6 +179,8 @@ begin
   -- Only complete the flip of a game that is still ACTIVE (a replayed game is back to `waiting` and keeps this
   -- finished session row until it is re-dealt: a stale request must not finish it again).
   if v_session.phase = 'finished' then
+    -- the instant the result is PUBLISHED (taken right before the games write, after every earlier lock wait)
+    v_now := clock_timestamp();
     update public.games
       set status = 'finished',
           finished_at = v_now,
@@ -350,9 +350,12 @@ begin
     if not (coalesce(v_game.uno_team_mode, false) and coalesce(v_game.uno_mode, 'classic') <> 'no_mercy') then
       update public.uno_sessions set turn_order = array_remove(turn_order, p_remove_player_id) where game_id = v_id;
     end if;
+    delete from public.uno_player_hands where game_id = v_id and player_id = p_remove_player_id;
     delete from public.players where id = p_remove_player_id and game_id = v_id;
   end if;
 
+  -- the instant the result is PUBLISHED: taken after the final row writes (scores, hands, the leaver's rows), right before the games write
+  v_now := clock_timestamp();
   update public.games
     set status = 'finished',
         finished_at = v_now,
@@ -488,14 +491,6 @@ begin
     update public.uno_sessions set updated_at = updated_at where game_id = v_id;
   end if;
 
-  -- The NEXT turn's deadline starts HERE, under the locks, at the moment the move publishes: a deadline the caller computed before
-  -- waiting for the games lock could already be (partly) spent when the move becomes visible.
-  if coalesce(p_restart_turn_timer, false) then
-    update public.uno_sessions
-      set turn_deadline_at = case when coalesce(v_timer, 0) > 0 then clock_timestamp() + make_interval(secs => v_timer) end
-      where game_id = v_id;
-  end if;
-
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     if v_elem ? 'cards' then
       update public.uno_player_hands
@@ -518,6 +513,15 @@ begin
   if p_spectator_ids is not null then
     update public.players set spectator = true where game_id = v_id and id = any (p_spectator_ids);
   end if;
+
+  -- The NEXT turn's deadline starts HERE, under the locks, at the moment the move publishes: a deadline the caller computed before
+  -- waiting for the games lock could already be (partly) spent when the move becomes visible.
+  if coalesce(p_restart_turn_timer, false) then
+    update public.uno_sessions
+      set turn_deadline_at = case when coalesce(v_timer, 0) > 0 then clock_timestamp() + make_interval(secs => v_timer) end
+      where game_id = v_id;
+  end if;
+  -- (stamped LAST, after every row write that can block on a lock, so a lock wait never spends the next turn's time)
 
   return jsonb_build_object('status', 'applied');
 end;
@@ -689,6 +693,8 @@ begin
                     and (jsonb_typeof(v_session.left_player_ids) is distinct from 'array'
                          or v_next.left_player_ids @> v_session.left_player_ids)
                     -- ...and the ONLY marker it may add is the departing seat's own
+                    -- a JSON null (or any non-string) is not a marker: the membership scan below would skip it
+                    and not exists (select 1 from jsonb_array_elements(v_next.left_player_ids) e where jsonb_typeof(e) is distinct from 'string')
                     and not exists (
                       select 1 from jsonb_array_elements_text(v_next.left_player_ids) m
                       where m <> p_player_id::text
@@ -711,6 +717,8 @@ begin
     update public.uno_sessions set updated_at = updated_at where game_id = v_id;
   end if;
 
+  delete from public.uno_player_hands where game_id = v_id and player_id = p_player_id;
+  delete from public.players where id = p_player_id and game_id = v_id;
   -- The NEXT turn's deadline starts HERE, under the locks, at the moment the move publishes: a deadline the caller computed before
   -- waiting for the games lock could already be (partly) spent when the move becomes visible.
   if coalesce(p_restart_turn_timer, false) then
@@ -718,9 +726,8 @@ begin
       set turn_deadline_at = case when coalesce(v_timer, 0) > 0 then clock_timestamp() + make_interval(secs => v_timer) end
       where game_id = v_id;
   end if;
+  -- (stamped LAST, after every row write that can block on a lock, so a lock wait never spends the next turn's time)
 
-  delete from public.uno_player_hands where game_id = v_id and player_id = p_player_id;
-  delete from public.players where id = p_player_id and game_id = v_id;
   return jsonb_build_object('status', 'left');
 end;
 $$;

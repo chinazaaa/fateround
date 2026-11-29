@@ -21,7 +21,7 @@ DB="${DB:-postgresql://postgres:postgres@127.0.0.1:54322/postgres}"
 # Every run gets its OWN application names, advisory-lock gate, fixture game ids and player ids, and its cleanup only
 # touches those: a second run against the same database never terminates the first run's sessions or deletes its rows.
 RUN="$(printf '%04x' $((RANDOM % 65536)))"
-S="$(printf '%03d' $((RANDOM % 1000)))"
+S="${RUN^^}" # game ids are upper-cased by the functions: the per-run suffix must already be upper case
 TMPD=""
 GATE=$((100000 + RANDOM))
 # Every database call is bounded: finite connect, statement and lock timeouts, so a conflicting lock held by some other
@@ -406,5 +406,8 @@ reap "$W_I" "case I"
 reap "$W1" "case I first backend"
 [ "$(cat "$OUT_I")" = "conflict" ] || fail "case I: expected the reset to answer 'conflict', got '$(cat "$OUT_I")'"
 [ "$(psqlq -c "select count(*) from public.players where game_id = 'FINLI$S' and spectator = true")" = "0" ] || fail "case I: the conflicting reset flagged seated players as spectators"
+# both seats still exist and are seated, and the first start left the game active with its dealt rotation
+[ "$(psqlq -c "select count(*) from public.players where game_id = 'FINLI$S' and spectator = false and id in ('$P18', '$P19')")" = "2" ] || fail "case I: the conflicting reset deleted or flagged a seat"
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLI$S') || '/' || (select array_to_string(turn_order, ',') from public.uno_sessions where game_id = 'FINLI$S')")" = "active/$P18,$P19" ] || fail "case I: the first start did not leave the game active with its dealt rotation"
 
 echo "finish-session-locks: ok"

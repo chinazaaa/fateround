@@ -3763,15 +3763,76 @@ describe('round identity and mover writes around a finish', () => {
     expect(move.args.p_session_patch).not.toHaveProperty('turn_started_at')
     // a chess clock is the same: the turn start is the database's
     const chess = scrabbleTables()
-    Object.assign(chess.scrabble_sessions[0], { clock_mode: 'chess', bag: ['E', 'E', 'E'] })
+    Object.assign(chess.scrabble_sessions[0], {
+      clock_mode: 'chess',
+      bag: ['E', 'E', 'E'],
+      turn_started_at: new Date(Date.now() - 5_000).toISOString(),
+    })
+    chess.scrabble_player_state.forEach((x) => (x.clock_ms_remaining = 600_000))
     const chessDb = makeDb(chess)
     const chessRec = recordWrites(chessDb)
-    await processScrabblePass(chessDb.supabase, 'G', 'A')
-    const chessMove = chessRec.rpcs.find((c) => c.name === 'apply_scrabble_move')
-    if (chessMove) {
-      expect(chessMove.args.p_start_turn_clock).toBe(true)
-      expect(chessMove.args.p_session_patch).not.toHaveProperty('turn_started_at')
+    expect(await processScrabblePass(chessDb.supabase, 'G', 'A')).toEqual({})
+    const chessMoves = chessRec.rpcs.filter((c) => c.name === 'apply_scrabble_move')
+    expect(chessMoves).toHaveLength(1)
+    expect(chessMoves[0].args.p_start_turn_clock).toBe(true)
+    expect(chessMoves[0].args.p_session_patch).not.toHaveProperty('turn_started_at')
+  })
+
+  it("another seat leaving while the same player stays on turn does not restart that player's clock (Scrabble); a hand-off does", async () => {
+    const mk = (turnIndex: number, mode: 'standard' | 'chess') => {
+      const t = scrabbleTables()
+      t.games[0].timer_seconds = 30
+      Object.assign(t.scrabble_sessions[0], { current_turn_index: turnIndex, clock_mode: mode, bag: ['E', 'E', 'E'] })
+      return t
     }
+    for (const mode of ['standard', 'chess'] as const) {
+      const same = mk(0, mode) // A is on turn, C leaves
+      const db = makeDb(same)
+      const rec = recordWrites(db)
+      expect(await removeScrabblePlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
+      const leave = rec.rpcs.find((c) => c.name === 'leave_scrabble_seat')!
+      expect(leave.args.p_start_turn_clock).toBe(false)
+      expect(leave.args.p_session_patch).not.toHaveProperty('turn_started_at')
+      expect(leave.args.p_session_patch).not.toHaveProperty('turn_deadline_at')
+      const handoff = mk(2, mode) // C is on turn and leaves: the next seat gets a database-stamped start
+      const hdb = makeDb(handoff)
+      const hrec = recordWrites(hdb)
+      expect(await removeScrabblePlayer(hdb.supabase, 'G', 'C', 'C')).toEqual({ error: null })
+      expect(hrec.rpcs.find((c) => c.name === 'leave_scrabble_seat')!.args.p_start_turn_clock).toBe(true)
+    }
+  })
+
+  it('an expiry of an already-finished UNO round repairs the publication even when the hands cannot be read', async () => {
+    const t = unoTables()
+    t.games[0].game_duration_seconds = 60
+    Object.assign(t.uno_sessions[0], { phase: 'finished' })
+    const db = makeDb(t, { failSelect: (tb) => tb === 'uno_player_hands' })
+    const rec = recordWrites(db)
+    expect(
+      await finishExpiredUnoGame(db.supabase, {
+        id: 'G',
+        status: 'active',
+        session_started_at: '2020-01-01T00:00:00.000Z',
+        game_duration_seconds: 60,
+        uno_team_mode: false,
+      } as unknown as Parameters<typeof finishExpiredUnoGame>[1])
+    ).toEqual({ won: true })
+    expect(t.games[0].status).toBe('finished')
+    expect(rec.rpcs.find((c) => c.name === 'finish_uno_session')?.args.p_session_patch).toEqual({})
+    // a LIVE round still needs the hands: a failed read is an error
+    const live = unoTables()
+    live.games[0].game_duration_seconds = 60
+    const liveRes = await finishExpiredUnoGame(
+      makeDb(live, { failSelect: (tb) => tb === 'uno_player_hands' }).supabase,
+      {
+        id: 'G',
+        status: 'active',
+        session_started_at: '2020-01-01T00:00:00.000Z',
+        game_duration_seconds: 60,
+        uno_team_mode: false,
+      } as unknown as Parameters<typeof finishExpiredUnoGame>[1]
+    )
+    expect(liveRes.error).toBe(INTERNAL_ERROR_MESSAGE)
   })
 
   it('an UNO move asks the database to restart the turn timer; an explicit null deadline or a kept deadline is left alone', async () => {

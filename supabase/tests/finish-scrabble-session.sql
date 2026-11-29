@@ -187,6 +187,9 @@ begin
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'score', 1)))->>'status', 'invalid');
   perform pg_temp.assert_eq('6c removal of another game player', public.finish_scrabble_session('GSB', v_v, '{}'::jsonb, '[]'::jsonb, pg_temp.pid(111))->>'status', 'invalid');
   perform pg_temp.assert_eq('6c nothing written', (pg_temp.sess('GSB')).phase, 'playing');
+  -- ...and neither local target of the rejected duplicate payloads was written
+  perform pg_temp.assert_eq('6c local scores untouched', ((pg_temp.st('GSB', 12, 1)).score,
+    (select score from public.scrabble_player_state where player_id = 'abcdef00-0000-0000-0000-00000000abcd'))::text, '(10,0)');
   perform pg_temp.assert_eq('6c game active', (pg_temp.g('GSB')).status, 'active');
   perform pg_temp.assert_eq('6c other game untouched', (pg_temp.sess('GSC')).phase, 'playing');
   -- the foreign rows the rejected batches named are untouched too: score, state row and seat
@@ -368,24 +371,39 @@ begin
   perform pg_temp.assert_eq('6e5 stored publication time', (v_out->>'finished_at')::timestamptz, timestamptz '2026-03-01T00:00:00Z');
 end $$;
 
--- 6e6. The next turn's clock starts under the locks at the moment the move publishes (standard deadline / chess turn start).
+-- 6e6. The next turn's clock starts under the locks at the moment the move publishes (standard deadline / chess turn start),
+--      bounded by the wall clock around the call (now() is the transaction start and would accept an earlier stamp).
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GZW1', 69);
   v_w timestamptz := pg_temp.mk('GZW2', 70);
+  t0 timestamptz;
+  t1 timestamptz;
 begin
   update public.games set timer_seconds = 30 where id in ('GZW1', 'GZW2');
+  perform pg_sleep(0.05);
+  t0 := clock_timestamp();
   perform pg_temp.assert_eq('6e6 standard move', public.apply_scrabble_move('GZW1', v_v,
     jsonb_build_object('status_message', 'x', 'turn_deadline_at', now() - interval '1 hour'), '[]'::jsonb, true)->>'status', 'applied');
-  perform pg_temp.assert_eq('6e6 standard: deadline starts at publication', ((pg_temp.sess('GZW1')).turn_deadline_at > now() + interval '29 seconds',
-    (pg_temp.sess('GZW1')).turn_started_at is null)::text, '(t,t)');
+  t1 := clock_timestamp();
+  perform pg_temp.assert_eq('6e6 standard: deadline = publication time + 30 s', (pg_temp.sess('GZW1')).turn_deadline_at between t0 + interval '30 seconds' and t1 + interval '30 seconds', true);
+  perform pg_temp.assert_eq('6e6 standard: no chess start', (pg_temp.sess('GZW1')).turn_started_at is null, true);
   update public.scrabble_sessions set clock_mode = 'chess' where game_id = 'GZW1';
+  perform pg_sleep(0.05);
+  t0 := clock_timestamp();
   perform public.apply_scrabble_move('GZW1', (pg_temp.sess('GZW1')).updated_at, '{}'::jsonb, '[]'::jsonb, true);
-  perform pg_temp.assert_eq('6e6 chess: the turn starts at publication, no deadline', ((pg_temp.sess('GZW1')).turn_started_at >= now(),
-    (pg_temp.sess('GZW1')).turn_deadline_at is null)::text, '(t,t)');
+  t1 := clock_timestamp();
+  perform pg_temp.assert_eq('6e6 chess: the turn starts at publication', (pg_temp.sess('GZW1')).turn_started_at between t0 and t1, true);
+  perform pg_temp.assert_eq('6e6 chess: no deadline', (pg_temp.sess('GZW1')).turn_deadline_at is null, true);
+  -- an unflagged move leaves the running clock exactly as it is
+  v_v := (pg_temp.sess('GZW1')).turn_started_at;
+  perform public.apply_scrabble_move('GZW1', (pg_temp.sess('GZW1')).updated_at, '{}'::jsonb, '[]'::jsonb, false);
+  perform pg_temp.assert_eq('6e6 unflagged move keeps the clock', (pg_temp.sess('GZW1')).turn_started_at, v_v);
+  t0 := clock_timestamp();
   perform pg_temp.assert_eq('6e6 leave restarts the clock', public.leave_scrabble_seat('GZW2', pg_temp.pid(702), v_w,
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(701), pg_temp.pid(703))), true)->>'status', 'left');
-  perform pg_temp.assert_eq('6e6 leave: deadline starts at publication', (pg_temp.sess('GZW2')).turn_deadline_at > now() + interval '29 seconds', true);
+  t1 := clock_timestamp();
+  perform pg_temp.assert_eq('6e6 leave: deadline = publication time + 30 s', (pg_temp.sess('GZW2')).turn_deadline_at between t0 + interval '30 seconds' and t1 + interval '30 seconds', true);
 end $$;
 
 -- 6e7. A jsonb column keeps its shape: a mistyped bag / board / last_move is `invalid` in the finish, the move and the leave, and the

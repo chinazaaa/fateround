@@ -3699,15 +3699,25 @@ export async function finishExpiredUnoGame(
   // Session first, hands after (see loadGameState): the finish claims with this session's version, so hands that are
   // newer than it make the claim lose instead of being ranked under an older token.
   const sessionRes = await supabase.from('uno_sessions').select('*').eq('game_id', gameId).maybeSingle()
+  if (sessionRes.error) return { won: false, error: internalErrorMessage('uno', sessionRes.error) }
+  const session = sessionRes.data as UnoSession | null
+  if (!session) return { won: false }
+  const expiryRound = {
+    sessionStartedAt: game.session_started_at ?? null,
+    sessionsPlayed: game.sessions_played ?? undefined,
+    gameDurationSeconds: game.game_duration_seconds ?? null,
+  }
+  // An already finished round only needs its games-row flip completed (no ranking, no award): the repair needs no hands, so a
+  // failed hand read must not stand in its way.
+  if (session.phase === 'finished') {
+    const repaired = await finishUnoRound(supabase, gameId, session, { patch: {}, round: expiryRound })
+    return repaired.already ? { won: true } : repaired
+  }
   const [handsRes, playersRes] = await Promise.all([
     supabase.from('uno_player_hands').select('player_id, cards, player_order').eq('game_id', gameId),
     supabase.from('players').select('id, name').eq('game_id', gameId),
   ])
-
-  if (sessionRes.error ?? handsRes.error)
-    return { won: false, error: internalErrorMessage('uno', sessionRes.error ?? handsRes.error) }
-  const session = sessionRes.data as UnoSession | null
-  if (!session) return { won: false }
+  if (handsRes.error) return { won: false, error: internalErrorMessage('uno', handsRes.error) }
   const playerNames = new Map<string, string>()
   for (const p of playersRes.data ?? []) playerNames.set(p.id, p.name)
 
@@ -3724,13 +3734,7 @@ export async function finishExpiredUnoGame(
     // INDIVIDUALLY and the same winner scores the series
     game.uno_team_mode === true && parseUnoMode(game.uno_mode) !== 'no_mercy',
     // The expiry was decided from THIS snapshot: the finish applies only to that round (not a later rematch).
-    {
-      round: {
-        sessionStartedAt: game.session_started_at ?? null,
-        sessionsPlayed: game.sessions_played ?? undefined,
-        gameDurationSeconds: game.game_duration_seconds ?? null,
-      },
-    }
+    { round: expiryRound }
   )
   return finished.already ? { won: true } : finished
 }

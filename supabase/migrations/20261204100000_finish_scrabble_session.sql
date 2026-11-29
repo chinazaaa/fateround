@@ -83,8 +83,6 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'session_missing', 'games_flipped', false);
   end if;
 
-  -- the instant the result is PUBLISHED (after the locks): a finish that waited for a lock must not publish an earlier time
-  v_now := clock_timestamp();
 
   -- The finish must apply only to the round the caller decided about (an expiry decided from a snapshot must never
   -- finish a LATER round after a rematch): compare the round identity under the same lock.
@@ -128,6 +126,8 @@ begin
   -- flip of a game that is still ACTIVE (a replayed game is back to `waiting` and keeps this finished session row
   -- until it is re-dealt: a stale request must not finish it again).
   if v_session.phase = 'finished' then
+    -- the instant the result is PUBLISHED (taken right before the games write, after every earlier lock wait)
+    v_now := clock_timestamp();
     update public.games
       set status = 'finished',
           finished_at = v_now,
@@ -261,6 +261,8 @@ begin
     delete from public.players where id = p_remove_player_id and game_id = v_id;
   end if;
 
+  -- the instant the result is PUBLISHED: taken after the final row writes (scores, hands, the leaver's rows), right before the games write
+  v_now := clock_timestamp();
   update public.games
     set status = 'finished',
         finished_at = v_now,
@@ -412,6 +414,16 @@ begin
     update public.scrabble_sessions set updated_at = updated_at where game_id = v_id;
   end if;
 
+  for v_elem in select * from jsonb_array_elements(p_state_writes) loop
+    update public.scrabble_player_state
+      set score = coalesce((v_elem->>'score')::integer, score),
+          rack = coalesce(v_elem->'rack', rack),
+          clock_ms_remaining = case when v_elem ? 'clock_ms_remaining' then (v_elem->>'clock_ms_remaining')::integer else clock_ms_remaining end,
+          timed_out = coalesce((v_elem->>'timed_out')::boolean, timed_out),
+          stats = coalesce(v_elem->'stats', stats)
+      where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+  end loop;
+
   -- The NEXT turn's clock starts HERE, under the locks, at the moment the move publishes (as start_scrabble_game does): a deadline or
   -- chess turn start the caller computed before waiting for the games lock could already be (partly) spent when the move becomes
   -- visible. The mover's own elapsed time is the caller's separate calculation.
@@ -422,16 +434,7 @@ begin
           turn_started_at = case when clock_mode = 'chess' then clock_timestamp() end
       where game_id = v_id;
   end if;
-
-  for v_elem in select * from jsonb_array_elements(p_state_writes) loop
-    update public.scrabble_player_state
-      set score = coalesce((v_elem->>'score')::integer, score),
-          rack = coalesce(v_elem->'rack', rack),
-          clock_ms_remaining = case when v_elem ? 'clock_ms_remaining' then (v_elem->>'clock_ms_remaining')::integer else clock_ms_remaining end,
-          timed_out = coalesce((v_elem->>'timed_out')::boolean, timed_out),
-          stats = coalesce(v_elem->'stats', stats)
-      where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
-  end loop;
+  -- (stamped LAST, after every row write that can block on a lock, so a lock wait never spends the next turn's time)
 
   return jsonb_build_object('status', 'applied');
 end;
@@ -839,6 +842,8 @@ begin
     update public.scrabble_sessions set updated_at = updated_at where game_id = v_id;
   end if;
 
+  delete from public.scrabble_player_state where game_id = v_id and player_id = p_player_id;
+  delete from public.players where id = p_player_id and game_id = v_id;
   -- The NEXT turn's clock starts HERE, under the locks, at the moment the move publishes (as start_scrabble_game does): a deadline or
   -- chess turn start the caller computed before waiting for the games lock could already be (partly) spent when the move becomes
   -- visible. The mover's own elapsed time is the caller's separate calculation.
@@ -849,9 +854,8 @@ begin
           turn_started_at = case when clock_mode = 'chess' then clock_timestamp() end
       where game_id = v_id;
   end if;
+  -- (stamped LAST, after every row write that can block on a lock, so a lock wait never spends the next turn's time)
 
-  delete from public.scrabble_player_state where game_id = v_id and player_id = p_player_id;
-  delete from public.players where id = p_player_id and game_id = v_id;
   return jsonb_build_object('status', 'left');
 end;
 $$;
