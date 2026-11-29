@@ -675,6 +675,40 @@ describe('expiry and call outcomes are not mislabelled', () => {
     expect(t.uno_sessions[0].phase).toBe('finished')
   })
 
+  // Team-Up is disabled in No Mercy, but a lobby can still store the flag: an expiry ranks INDIVIDUALLY there (hand totals
+  // A=1, B=2, C=9, D=3: team ranking would pick B from the lower-scoring team B+D, individual ranking picks A)
+  const expiryTotals = (t: Tables) => {
+    const hand = (i: number, value: number) =>
+      (t.uno_player_hands[i].cards = [{ id: `v${i}`, color: 'blue', kind: 'number', value }])
+    hand(0, 1)
+    hand(1, 2)
+    hand(2, 9)
+    hand(3, 3)
+    Object.assign(t.games[0], {
+      game_duration_seconds: 60,
+      uno_series_scoring: true,
+      uno_series_target: 100000,
+      uno_series_scores: {},
+    })
+  }
+  const expired = (mode: string) =>
+    ({ ...expiredGame, uno_team_mode: true, uno_mode: mode }) as unknown as Parameters<typeof finishExpiredUnoGame>[1]
+
+  it('a No Mercy expiry with a stored Team-Up flag ranks individually and scores the series for that winner', async () => {
+    const t = unoTables()
+    expiryTotals(t)
+    expect(await finishExpiredUnoGame(makeDb(t).supabase, expired('no_mercy'))).toEqual({ won: true })
+    expect(t.uno_sessions[0].winner_player_id).toBe('A')
+    expect(Object.keys(t.games[0].uno_series_scores as Record<string, number>)).toEqual(['A'])
+  })
+
+  it('a Classic Team-Up expiry keeps the team ranking', async () => {
+    const t = unoTables()
+    expiryTotals(t)
+    expect(await finishExpiredUnoGame(makeDb(t).supabase, expired('classic'))).toEqual({ won: true })
+    expect(t.uno_sessions[0].winner_player_id).toBe('B')
+  })
+
   it('a "nobody can play" finish that loses its CAS reports skipped, not success', async () => {
     const t = unoTables()
     Object.assign(t.uno_sessions[0], {
@@ -2185,6 +2219,29 @@ describe('Mercy knockout — committed in the same transaction as the move that 
     expect(t.uno_sessions[0].current_turn_index).toBe(1)
   })
 
+  it('a zero-card No Mercy penalty draw ends the round by lowest hand even when the drawer holds a playable card', async () => {
+    const t = unoTables()
+    Object.assign(t.games[0], { uno_mode: 'no_mercy' })
+    // +6 is pending and the deck holds nothing: the same underfunded penalty as a partial draw, whatever A holds
+    Object.assign(t.uno_sessions[0], {
+      top_card: { id: 'top', color: 'red', kind: 'number', value: 3 },
+      draw_pile: [],
+      discard_pile: [],
+      draw_penalty: 6,
+      draw_penalty_kind: 'draw6',
+      last_play_player_id: 'D',
+    })
+    // A holds a Draw 6: it could stack on the pending +6, which is what used to turn the unpayable penalty into a refusal
+    t.uno_player_hands[0].cards = [{ id: 'A1', color: 'red', kind: 'draw6' }]
+    t.uno_player_hands[1].cards = [card('B1'), card('B2')]
+    t.uno_player_hands[2].cards = [{ id: 'C1', color: 'blue', kind: 'number', value: 1 }]
+    t.uno_player_hands[3].cards = [card('D1'), card('D2'), card('D3')]
+    const res = await processUnoDraw(makeDb(t).supabase, 'G', 'A')
+    expect(res.error).toBeUndefined()
+    expect(t.uno_sessions[0].phase).toBe('finished')
+    expect(t.uno_sessions[0].winner_player_id).toBe('C')
+  })
+
   it('a partial-draw finish applies the Mercy limit BEFORE ranking: the knocked-out drawer cannot win', async () => {
     const t = unoTables()
     Object.assign(t.games[0], {
@@ -3386,9 +3443,19 @@ describe('round identity and mover writes around a finish', () => {
     t.scrabble_player_state.find((x) => x.player_id === 'A')!.rack = ['Q']
     // shuffle() keeps its order for a Math.random just below 1, so the drawn tile is deterministic (the first E).
     const random = vi.spyOn(Math, 'random').mockReturnValue(0.999999)
-    const res = await processScrabbleExchange(makeDb(t).supabase, 'G', 'A', [0])
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    const res = await processScrabbleExchange(db.supabase, 'G', 'A', [0])
     random.mockRestore()
     expect(res).toEqual({})
+    // the exchanged rack and its penalised score travel IN the finish call; nothing is written before or after it
+    const finishes = rec.rpcs.filter((c) => c.name === 'finish_scrabble_session')
+    expect(finishes).toHaveLength(1)
+    const stateWrite = (
+      finishes[0].args.p_state_writes as { player_id: string; rack?: string[]; score?: number }[]
+    ).find((w) => w.player_id === 'A')
+    expect(stateWrite).toMatchObject({ rack: ['E'], score: -1 })
+    expect(rec.mutations).toEqual([])
     expect(t.scrabble_sessions[0].phase).toBe('finished')
     const a = t.scrabble_player_state.find((x) => x.player_id === 'A')!
     // A holds a freshly drawn tile (not the Q) in the published result, and was penalised for THAT rack only.

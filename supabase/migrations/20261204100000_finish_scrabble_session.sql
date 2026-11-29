@@ -303,6 +303,10 @@ begin
   if v_game_status = 'waiting' then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_waiting');
   end if;
+  -- a move is applied only to an ACTIVE game: Admin End publishes a result while the session may still read `playing`
+  if v_game_status is distinct from 'active' then
+    return jsonb_build_object('status', 'lost');
+  end if;
 
   if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_state_writes) is distinct from 'array' then
     return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape');
@@ -541,6 +545,9 @@ begin
   -- ONE resolved clock mode for validation AND persistence: a deal that omits it must not keep the mode of the old
   -- (finished) session row it replaces.
   p_session_row := jsonb_set(p_session_row, '{clock_mode}', to_jsonb(coalesce(v_clock_mode, 'standard')));
+  -- every start clears the previous round's result and counters, whether or not the sparse deal names them (an existing session
+  -- row is UPDATED with only the supplied columns)
+  p_session_row := jsonb_build_object('winner_player_id', null, 'is_tie', false, 'consecutive_passes', 0, 'last_move', null) || p_session_row;
   -- The turn index is resolved against the NEW rotation on insert AND update: an omitted index starts at seat 0 (it must not
   -- keep the finished session's index), a supplied one must name a seat of the rotation.
   if not (p_session_row ? 'current_turn_index') then

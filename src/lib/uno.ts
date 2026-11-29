@@ -2437,7 +2437,7 @@ export async function processUnoDraw(
 
   // A No Mercy FORCED draw that the deck cannot fund at all (zero cards) is the same underfunded penalty as a partial one: the
   // round ends by lowest hand below, even when the next player could stack (that player never gets the unpaid penalty).
-  const unfundedNoMercyPenalty = penalty > 0 && rules.mode === 'no_mercy' && !hasPlayableCard(hand, session)
+  const unfundedNoMercyPenalty = penalty > 0 && rules.mode === 'no_mercy'
   if (drawn.length === 0 && !unfundedNoMercyPenalty) {
     if (hasPlayableCard(hand, session)) {
       return { error: 'Draw pile is empty — play a card from your hand' }
@@ -3648,7 +3648,7 @@ async function expireUnoTurn(
 
 export async function finishExpiredUnoGame(
   supabase: SupabaseClient,
-  game: Pick<Game, 'id' | 'status' | 'session_started_at' | 'game_duration_seconds' | 'uno_team_mode'> & {
+  game: Pick<Game, 'id' | 'status' | 'session_started_at' | 'game_duration_seconds' | 'uno_team_mode' | 'uno_mode'> & {
     sessions_played?: number | null
   }
 ): Promise<FinishResult> {
@@ -3680,7 +3680,9 @@ export async function finishExpiredUnoGame(
     hands,
     playerNames,
     "Time's up!",
-    game.uno_team_mode === true,
+    // the effective rule: Team-Up is disabled in No Mercy (a lobby can still store the flag), so a No Mercy expiry ranks
+    // INDIVIDUALLY and the same winner scores the series
+    game.uno_team_mode === true && parseUnoMode(game.uno_mode) !== 'no_mercy',
     // The expiry was decided from THIS snapshot: the finish applies only to that round (not a later rematch).
     {
       round: {

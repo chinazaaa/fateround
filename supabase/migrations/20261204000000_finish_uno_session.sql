@@ -326,6 +326,7 @@ as $$
 declare
   v_id text;
   v_session public.uno_sessions%rowtype;
+  v_game_status text;
   v_bad text;
   v_cols text;
   v_elem jsonb;
@@ -335,11 +336,24 @@ begin
   end if;
   v_id := upper(p_game_id);
 
+  -- games first, then the session (the order every function takes). A move is applied only to an ACTIVE game: a game that was
+  -- ended otherwise (Admin End) with a still-`playing` session has published its result, and a `waiting` game has no live
+  -- round (a legacy orphan session).
+  select status into v_game_status from public.games where id = v_id for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
+  end if;
   select * into v_session from public.uno_sessions where game_id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'session_missing');
   end if;
   if v_session.phase = 'finished' or v_session.updated_at <> p_expected_updated_at then
+    return jsonb_build_object('status', 'lost');
+  end if;
+  if v_game_status = 'waiting' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_waiting');
+  end if;
+  if v_game_status is distinct from 'active' then
     return jsonb_build_object('status', 'lost');
   end if;
 
@@ -792,6 +806,15 @@ begin
   if v_turn is null or v_turn is distinct from v_dealt then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_order_mismatch');
   end if;
+  -- the first turn: an omitted index is the first seat, a supplied one must name a seat of the dealt rotation
+  if not (p_session_row ? 'current_turn_index') then
+    p_session_row := jsonb_set(p_session_row, '{current_turn_index}', '0'::jsonb);
+  end if;
+  if jsonb_typeof(p_session_row->'current_turn_index') is distinct from 'number'
+     or (p_session_row->>'current_turn_index') !~ '^[0-9]{1,9}$'
+     or (p_session_row->>'current_turn_index')::integer >= array_length(v_turn, 1) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
+  end if;
 
   -- the previous deal (a finished result of a reopened lobby, or an orphan) goes; the games lock is held, so no start
   -- or leave can interleave with this replacement.
@@ -876,10 +899,12 @@ set search_path = public, pg_temp
 as $$
 declare
   v_status text;
+  v_type text;
 begin
   if coalesce(new.spectator, false) = false and coalesce(old.spectator, true) = true then
-    select status into v_status from public.games where id = new.game_id and game_type in ('uno', 'scrabble') for share;
-    if found and v_status = 'active' then
+    select status, game_type into v_status, v_type from public.games where id = new.game_id and game_type in ('uno', 'scrabble') for share;
+    -- a RUNNING round only: an `active` game whose session already finished is replayable (Play Again repairs it first)
+    if found and public.seat_round_running(new.game_id, v_type, v_status) then
       raise exception 'a seat can only be created while the game is waiting' using errcode = 'UF409';
     end if;
   end if;
@@ -899,6 +924,24 @@ create trigger players_seat_on_update_only_while_waiting
 -- check). These run in ONE transaction that takes the games lock FIRST (the lock every start holds), re-checks the status under
 -- it and only then touches the players rows, so a start can never commit between the check and the write, a conflict writes
 -- nothing, and the lock order (games, then players) matches the lobby removal functions.
+-- Whether a UNO / Scrabble round is genuinely RUNNING: the game is `active` AND its session is not finished. (An `active` game
+-- whose session already finished - a finish whose games flip failed - is replayable: Play Again repairs it.)
+create or replace function public.seat_round_running(p_game_id text, p_game_type text, p_status text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select p_status = 'active' and case p_game_type
+    when 'uno' then not exists (select 1 from public.uno_sessions where game_id = p_game_id and phase = 'finished')
+    when 'scrabble' then not exists (select 1 from public.scrabble_sessions where game_id = p_game_id and phase = 'finished')
+    else false end
+$$;
+
+revoke execute on function public.seat_round_running(text, text, text) from public, anon, authenticated;
+grant execute on function public.seat_round_running(text, text, text) to service_role;
+
 create or replace function public.reset_lobby_spectators(p_game_id text, p_except uuid[] default '{}')
 returns jsonb
 language plpgsql
@@ -918,7 +961,7 @@ begin
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
-  if v_type in ('uno', 'scrabble') and v_status = 'active' then
+  if public.seat_round_running(v_id, v_type, v_status) then
     return jsonb_build_object('status', 'conflict');
   end if;
   -- Bots have no client to opt back in from, so they are never demoted; everyone else sits out until they ready up again
@@ -953,7 +996,7 @@ begin
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
-  if p_spectator = false and v_type in ('uno', 'scrabble') and v_status = 'active' then
+  if p_spectator = false and public.seat_round_running(v_id, v_type, v_status) then
     return jsonb_build_object('status', 'conflict');
   end if;
   update public.players set spectator = p_spectator where id = p_player_id and game_id = v_id returning * into v_player;

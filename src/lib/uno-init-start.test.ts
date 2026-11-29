@@ -118,9 +118,20 @@ describe('initializeUnoGame — one transactional start', () => {
     expect(rpcCalls[0].args).toMatchObject({ p_uno_mode: 'classic', p_team_mode: false })
   })
 
-  it('a seat whose player row is gone fails the start', async () => {
+  it('a seat whose player left the lobby is the same retryable roster conflict as a join (nothing was started)', async () => {
+    // start_uno_game answers invalid/roster_changed when a well-formed player id no longer belongs to a seated player
+    const { supabase } = makeMock({ outcome: { status: 'invalid', reason: 'roster_changed' } })
+    expect(await initializeUnoGame(supabase, 'G', ['A', 'B'])).toEqual({
+      error: 'The player list changed — please start again.',
+      conflict: true,
+    })
+  })
+
+  it('a malformed hand row is an internal error, not a roster conflict', async () => {
     const { supabase } = makeMock({ outcome: { status: 'invalid', reason: 'hand_row' } })
-    expect((await initializeUnoGame(supabase, 'G', ['A', 'B'])).error).toBe(INTERNAL_ERROR_MESSAGE)
+    const result = await initializeUnoGame(supabase, 'G', ['A', 'B'])
+    expect(result.error).toBe(INTERNAL_ERROR_MESSAGE)
+    expect(result.conflict).toBeFalsy()
   })
 
   it('a database failure is the generic error', async () => {

@@ -63,8 +63,16 @@ export async function POST(req: NextRequest) {
     p_player_id: auth.player.id,
     p_spectator: !wantsSeat,
   })
-  if (!error && (seatData as { status?: string } | null)?.status === 'conflict') {
+  const seatStatus = (seatData as { status?: string } | null)?.status
+  if (!error && seatStatus === 'conflict') {
     return NextResponse.json({ error: 'The game just started — please try again.' }, { status: 409 })
+  }
+  // only `updated` is a success: the player (or the game) may have been removed after the checks above
+  if (!error && (seatStatus === 'not_found' || seatStatus === 'invalid')) {
+    return NextResponse.json(
+      { error: seatStatus === 'invalid' ? 'Game not found' : 'Player not found' },
+      { status: 404 }
+    )
   }
 
   // the database refuses to turn a spectator into a seat while a UNO / Scrabble round is active (a start won the race)
@@ -72,6 +80,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'The game just started — please try again.' }, { status: 409 })
   }
   if (error) return NextResponse.json({ error: internalErrorMessage('players/ready', error) }, { status: 500 })
+  if (seatStatus !== 'updated') {
+    return NextResponse.json(
+      { error: internalErrorMessage('players/ready', `set_player_spectator answered ${seatStatus}`) },
+      { status: 500 }
+    )
+  }
 
   return NextResponse.json({ success: true })
 }

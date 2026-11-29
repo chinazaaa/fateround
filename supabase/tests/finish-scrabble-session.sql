@@ -232,6 +232,7 @@ do $$
 declare
   v_v timestamptz := pg_temp.mk('GSE', 14);
   v_v2 timestamptz;
+  v_mal timestamptz;
   v_out jsonb;
 begin
   v_out := public.apply_scrabble_move('GSE', v_v, '{"status_message":"moved","current_turn_index":1,"bag":["Z"]}'::jsonb,
@@ -262,6 +263,7 @@ begin
   perform pg_temp.assert_eq('6e stale', v_out->>'status', 'lost');
   perform pg_temp.assert_eq('6e stale: nothing written', (pg_temp.st('GSE', 14, 1)).score, 77);
   -- malformed
+  v_mal := (pg_temp.sess('GSE')).updated_at;
   perform pg_temp.assert_eq('6e phase finished', public.apply_scrabble_move('GSE', (pg_temp.sess('GSE')).updated_at, '{"phase":"finished"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6e protected column', public.apply_scrabble_move('GSE', (pg_temp.sess('GSE')).updated_at, '{"game_id":"X"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6e unknown column', public.apply_scrabble_move('GSE', (pg_temp.sess('GSE')).updated_at, '{"nope":1}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
@@ -271,6 +273,7 @@ begin
   perform pg_temp.assert_eq('6e duplicate', public.apply_scrabble_move('GSE', (pg_temp.sess('GSE')).updated_at, '{}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(141), 'score', 1), jsonb_build_object('player_id', pg_temp.pid(141), 'score', 2)))->>'status', 'invalid');
   perform pg_temp.assert_eq('6e malformed: nothing written', (pg_temp.st('GSE', 14, 1)).score, 77);
+  perform pg_temp.assert_eq('6e malformed: the version is unchanged', (pg_temp.sess('GSE')).updated_at, v_mal);
   -- a write for a player who left is ignored, not rejected
   perform pg_temp.assert_eq('6e departed player ignored', public.apply_scrabble_move('GSE', (pg_temp.sess('GSE')).updated_at, '{}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'score', 5)))->>'status', 'applied');
@@ -287,6 +290,33 @@ begin
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
   begin perform public.apply_scrabble_move('GSE', v_v, '{}'::jsonb, null); raise exception 'FAIL 6e: null states accepted';
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
+end $$;
+
+-- 6e2. A move is applied only to an ACTIVE game: Admin End leaves the session `playing`, a waiting orphan has no live round.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZX1', 61);
+begin
+  update public.games set status = 'finished' where id = 'GZX1';
+  perform pg_temp.assert_eq('6e2 admin-ended game', public.apply_scrabble_move('GZX1', v_v, '{"status_message":"late"}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(611), 'score', 99)))->>'status', 'lost');
+  perform pg_temp.assert_eq('6e2 nothing written', ((pg_temp.sess('GZX1')).updated_at = v_v, (pg_temp.st('GZX1', 61, 1)).score)::text, '(t,10)');
+  update public.games set status = 'waiting' where id = 'GZX1';
+  perform pg_temp.assert_eq('6e2 waiting orphan', public.apply_scrabble_move('GZX1', v_v, '{}'::jsonb, '[]'::jsonb)->>'reason', 'game_waiting');
+  update public.games set status = 'active' where id = 'GZX1';
+  perform pg_temp.assert_eq('6e2 active game applies', public.apply_scrabble_move('GZX1', v_v, '{"status_message":"ok"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+end $$;
+
+-- 6e3. A finished round whose games flip never landed (game `active`, session `finished`) is replayable: the seat operations
+--      Play Again needs are allowed; a genuinely running round still conflicts.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZY1', 62);
+begin
+  perform pg_temp.assert_eq('6e3 running round', public.reset_lobby_spectators('GZY1', '{}')->>'status', 'conflict');
+  update public.scrabble_sessions set phase = 'finished' where game_id = 'GZY1';
+  perform pg_temp.assert_eq('6e3 admitted finished session: reset', public.reset_lobby_spectators('GZY1', array[pg_temp.pid(621)])->>'status', 'reset');
+  perform pg_temp.assert_eq('6e3 admitted finished session: seat', public.set_player_spectator('GZY1', pg_temp.pid(622), false)->>'status', 'updated');
 end $$;
 
 -- 6f. A game that was already ended otherwise keeps its finished_at: the finish still lands on the session, flips nothing.
@@ -408,6 +438,8 @@ begin
   perform pg_temp.assert_eq('6g failed deals: previous result intact', ((pg_temp.st('GSG', 17, 1)).score, (pg_temp.sess('GSG')).phase)::text, '(10,finished)');
   perform pg_temp.assert_eq('6g failed deals: all previous seats intact', (select count(*) from public.scrabble_player_state where game_id = 'GSG'), 3::bigint);
   update public.games set replay_pending = true where id = 'GSG';
+  -- the previous round's result sits on the finished session: a rematch deal that does not name it must still clear it
+  update public.scrabble_sessions set winner_player_id = pg_temp.pid(171), is_tie = true, consecutive_passes = 4, last_move = '{"x":1}'::jsonb where game_id = 'GSG';
   -- a valid deal replaces the racks and the session together
   v_out := public.start_scrabble_game('GSG', v_row, v_states, 'enable');
   perform pg_temp.assert_eq('6g started', v_out->>'status', 'started');
@@ -415,6 +447,8 @@ begin
   perform pg_temp.assert_eq('6g activated with the deal', (select (status, session_started_at is not null, current_round_number, rounds_count, replay_pending)::text
     from public.games where id = 'GSG'), '(active,t,1,1,f)');
   perform pg_temp.assert_eq('6g session republished', ((pg_temp.sess('GSG')).phase, (pg_temp.sess('GSG')).status_message, (pg_temp.sess('GSG')).bag)::text, '(playing,dealt,"[""Z"", ""Y""]")');
+  perform pg_temp.assert_eq('6g rematch clears the previous result', ((pg_temp.sess('GSG')).winner_player_id is null, (pg_temp.sess('GSG')).is_tie,
+    (pg_temp.sess('GSG')).consecutive_passes, (pg_temp.sess('GSG')).last_move is null)::text, '(t,f,0,t)');
   perform pg_temp.assert_eq('6g seats replaced', (select count(*) from public.scrabble_player_state where game_id = 'GSG'), 2::bigint);
   perform pg_temp.assert_eq('6g new racks', ((pg_temp.st('GSG', 17, 1)).rack, (pg_temp.st('GSG', 17, 1)).score, (pg_temp.st('GSG', 17, 2)).clock_ms_remaining)::text, '("[""A""]",0,300000)');
   perform pg_temp.assert_eq('6g other game untouched', (pg_temp.st('GSC', 11, 1)).score, 10);
