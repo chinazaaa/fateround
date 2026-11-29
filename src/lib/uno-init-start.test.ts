@@ -89,7 +89,10 @@ describe('initializeUnoGame — one transactional start', () => {
 
   it('a start on a game that is no longer waiting (another start won) is refused and deals nothing itself', async () => {
     const { supabase, ops } = makeMock({ outcome: { status: 'not_waiting' } })
-    expect(await initializeUnoGame(supabase, 'G', ['A', 'B'])).toEqual({ error: 'Game already in progress' })
+    expect(await initializeUnoGame(supabase, 'G', ['A', 'B'])).toEqual({
+      error: 'Game already in progress',
+      conflict: true,
+    })
     expect(ops).toEqual([])
   })
 
@@ -97,6 +100,7 @@ describe('initializeUnoGame — one transactional start', () => {
     const { supabase } = makeMock({ outcome: { status: 'invalid', reason: 'roster_changed' } })
     expect(await initializeUnoGame(supabase, 'G', ['A', 'B'])).toEqual({
       error: 'The player list changed — please start again.',
+      conflict: true,
     })
   })
 
@@ -104,6 +108,7 @@ describe('initializeUnoGame — one transactional start', () => {
     const { supabase } = makeMock({ outcome: { status: 'settings_changed' } })
     expect(await initializeUnoGame(supabase, 'G', ['A', 'B'])).toEqual({
       error: 'Game settings changed — please start again.',
+      conflict: true,
     })
   })
 
@@ -133,5 +138,34 @@ describe('initializeUnoGame — one transactional start', () => {
     const { supabase, rpcCalls } = makeMock({ teamMode: true })
     expect((await initializeUnoGame(supabase, 'G', ['A', 'B'])).error).toMatch(/Team-Up needs exactly/)
     expect(rpcCalls).toHaveLength(0)
+  })
+
+  it('a start that begins with bookkeeping owed recovers it and then deals and activates in the SAME request', async () => {
+    // a stateful stand-in for the database: start_uno_game refuses while the marker is owed; the bookkeeping claim clears it
+    let owed = true
+    const calls: string[] = []
+    const supabase = {
+      from: () => {
+        const result = { data: { timer_seconds: 0, uno_team_mode: false, uno_mode: 'classic' }, error: null }
+        const chain: Record<string, unknown> = {
+          select: () => chain,
+          eq: () => chain,
+          maybeSingle: () => Promise.resolve(result),
+          then: (resolve: (v: unknown) => unknown) => resolve({ data: [{ id: 'A', name: 'A' }], error: null }),
+        }
+        return chain
+      },
+      rpc: async (name: string) => {
+        calls.push(name)
+        if (name === 'claim_finish_bookkeeping') {
+          owed = false
+          return { data: { status: 'none' }, error: null }
+        }
+        return { data: { status: owed ? 'bookkeeping_pending' : 'started' }, error: null }
+      },
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect(await initializeUnoGame(supabase as any, 'G', ['A', 'B'])).toEqual({})
+    expect(calls).toEqual(['start_uno_game', 'claim_finish_bookkeeping', 'start_uno_game'])
   })
 })

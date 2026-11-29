@@ -315,22 +315,13 @@ export async function resetSpectatorsForLobby(
   gameId: string,
   exceptPlayerIds: string[] = []
 ): Promise<{ error: string | null; conflict?: boolean }> {
-  const { error: resetError } = await supabase
-    .from('players')
-    .update({ spectator: true })
-    .eq('game_id', gameId)
-    .neq('is_bot', true)
-  if (resetError) return { error: internalErrorMessage('viewers', resetError) }
-
-  if (exceptPlayerIds.length === 0) return { error: null }
-
-  const { error: readyError } = await supabase
-    .from('players')
-    .update({ spectator: false })
-    .eq('game_id', gameId)
-    .eq('is_eliminated', false)
-    .in('id', exceptPlayerIds)
-
-  // UF409: the database refuses to turn a spectator into a seat while a UNO / Scrabble round is active (a start won the race)
-  return { error: readyError?.message ?? null, conflict: readyError?.code === 'UF409' ? true : undefined }
+  // ONE database transaction under the games lock (reset_lobby_spectators): both updates apply, or - when a UNO / Scrabble round
+  // is ACTIVE (a start won the race) - NEITHER does, so a start can never be left with its seated players flagged as spectators.
+  const { data, error } = await supabase.rpc('reset_lobby_spectators', { p_game_id: gameId, p_except: exceptPlayerIds })
+  if (error) return { error: internalErrorMessage('viewers', error) }
+  const status = (data as { status?: string } | null)?.status
+  if (status === 'conflict') return { error: 'The game changed — please try again.', conflict: true }
+  if (status !== 'reset')
+    return { error: internalErrorMessage('viewers', `reset_lobby_spectators answered ${status ?? 'nothing'}`) }
+  return { error: null }
 }

@@ -56,11 +56,16 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const { error } = await supabase
-    .from('players')
-    .update({ spectator: !wantsSeat })
-    .eq('id', auth.player.id)
-    .eq('game_id', gameCode)
+  // ONE database transaction under the games lock (set_player_spectator): a seat cannot be taken in a UNO / Scrabble round that a
+  // start activated after the checks above
+  const { data: seatData, error } = await supabase.rpc('set_player_spectator', {
+    p_game_id: gameCode,
+    p_player_id: auth.player.id,
+    p_spectator: !wantsSeat,
+  })
+  if (!error && (seatData as { status?: string } | null)?.status === 'conflict') {
+    return NextResponse.json({ error: 'The game just started — please try again.' }, { status: 409 })
+  }
 
   // the database refuses to turn a spectator into a seat while a UNO / Scrabble round is active (a start won the race)
   if (error?.code === 'UF409') {

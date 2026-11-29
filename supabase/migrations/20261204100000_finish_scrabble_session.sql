@@ -338,6 +338,10 @@ begin
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
   end if;
+  -- a supplied phase must be `playing` (an omitted one is fine): any other value would violate the phase constraint and RAISE
+  if p_session_patch ? 'phase' and p_session_patch->>'phase' is distinct from 'playing' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
+  end if;
 
   for v_elem in select * from jsonb_array_elements(p_state_writes) loop
     if jsonb_typeof(v_elem) <> 'object'
@@ -557,6 +561,12 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'roster_changed');
   end if;
 
+  -- A seated player who is NOT dealt (a tournament room deals only its expected members) is not part of the round: the seat flag
+  -- agrees with the dealt roster in the same transaction, so lobby counts and views never report a non-dealt seat as a player.
+  update public.players p set spectator = true
+    where p.game_id = v_id and coalesce(p.spectator, false) = false
+      and not exists (select 1 from jsonb_array_elements(p_state_rows) e where (e->>'player_id')::uuid = p.id);
+
   delete from public.scrabble_player_state where game_id = v_id;
   insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order, clock_ms_remaining, timed_out)
     select v_id, (e->>'player_id')::uuid, coalesce(e->'rack', '[]'::jsonb), coalesce((e->>'score')::integer, 0),
@@ -738,6 +748,10 @@ begin
   end if;
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
+  end if;
+  -- a supplied phase must be `playing` (an omitted one is fine): any other value would violate the phase constraint and RAISE
+  if p_session_patch ? 'phase' and p_session_patch->>'phase' is distinct from 'playing' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
   end if;
   begin
     perform jsonb_populate_record(null::public.scrabble_sessions, p_session_patch);

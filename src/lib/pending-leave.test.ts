@@ -191,15 +191,25 @@ describe('completePendingFinishedLeave: whot', () => {
 
 describe('completePendingFinishedLeave: Uno Team-Up', () => {
   // The cleanup is ONE database function (complete_uno_departure): it re-checks the marked departure under the
-  // games / session locks. The stand-in below mirrors its contract.
-  const build = (session: Row | null) => {
+  // games / session locks. The stand-in below mirrors its contract, including the game row it reads.
+  const build = (
+    session: Row | null,
+    game: { status: string; pending: boolean; recoverable?: boolean } = { status: 'finished', pending: false }
+  ) => {
     const calls: { name: string; args: Row }[] = []
+    const state = { pending: game.pending }
     const client = {
       rpc: async (name: string, args: Row) => {
         calls.push({ name, args })
+        if (name === 'claim_finish_bookkeeping') {
+          if (game.recoverable) state.pending = false
+          return { data: { status: game.recoverable ? 'none' : 'held' }, error: null }
+        }
         // complete_uno_departure: a player marked in left_player_ids of the CURRENT session, in any phase
         const marked = session && (session.left_player_ids as string[]).includes(String(args.p_player_id))
-        return { data: { status: marked ? 'completed' : 'none' }, error: null }
+        if (!marked) return { data: { status: game.status === 'finished' ? 'none' : 'not_published' }, error: null }
+        if (state.pending) return { data: { status: 'bookkeeping_pending' }, error: null }
+        return { data: { status: 'completed' }, error: null }
       },
     } as unknown as SupabaseClient
     return { client, calls }
@@ -211,7 +221,7 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
     expect(db.calls).toEqual([{ name: 'complete_uno_departure', args: { p_game_id: 'G', p_player_id: 'a' } }])
   })
 
-  it('an unmarked seat (a finisher / winner) or a replaced round stays retained (null)', async () => {
+  it('an unmarked seat (a finisher / winner) of a still PUBLISHED round stays retained (null)', async () => {
     expect(
       await completePendingFinishedLeave(
         build({ phase: 'finished', left_player_ids: ['a'] }).client,
@@ -221,28 +231,48 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
         'Bob'
       )
     ).toBeNull()
-    // a replacement round carries no departure marker for the (re-dealt) player: nothing is pending, whatever the phase
+  })
+
+  it('a replaced or reopened round is NOT a retained result: a retryable 409, nothing to unsubscribe', async () => {
     expect(
       await completePendingFinishedLeave(
-        build({ phase: 'finished', left_player_ids: [] }).client,
+        build({ phase: 'finished', left_player_ids: [] }, { status: 'active', pending: false }).client,
         'uno',
         'G',
         'a',
         'Ann'
       )
-    ).toBeNull()
+    ).toEqual({ error: 'The game changed — please try again.', status: 409 })
   })
 
   it('a marked departure is completed on a live round too (the marker, not the phase, is the identity)', async () => {
     expect(
       await completePendingFinishedLeave(
-        build({ phase: 'playing', left_player_ids: ['a'] }).client,
+        build({ phase: 'playing', left_player_ids: ['a'] }, { status: 'active', pending: false }).client,
         'uno',
         'G',
         'a',
         'Ann'
       )
     ).toEqual({ error: null })
+  })
+
+  it('owed bookkeeping: the rows are kept; once the bookkeeping is run the same marked seat is deleted', async () => {
+    const recoverable = build(
+      { phase: 'finished', left_player_ids: ['a'] },
+      { status: 'finished', pending: true, recoverable: true }
+    )
+    expect(await completePendingFinishedLeave(recoverable.client, 'uno', 'G', 'a', 'Ann')).toEqual({ error: null })
+    expect(recoverable.calls.map((c) => c.name)).toEqual([
+      'complete_uno_departure',
+      'claim_finish_bookkeeping',
+      'complete_uno_departure',
+    ])
+  })
+
+  it('bookkeeping that cannot be completed leaves the seat and answers a retryable 409', async () => {
+    const stuck = build({ phase: 'finished', left_player_ids: ['a'] }, { status: 'finished', pending: true })
+    expect(await completePendingFinishedLeave(stuck.client, 'uno', 'G', 'a', 'Ann')).toMatchObject({ status: 409 })
   })
 
   it('a database failure is a 500', async () => {

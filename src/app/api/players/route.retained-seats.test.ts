@@ -144,6 +144,15 @@ describe('DELETE /api/players: a retained seat unsubscribes exactly that player'
     expect(pushDeletes()).toEqual([])
   })
 
+  it('a finished-game snapshot whose round was replaced meanwhile is a 409: nothing is reported retained or unsubscribed', async () => {
+    world('uno', 'finished')
+    rpcImpl = () => ({ data: { status: 'not_published' }, error: null })
+    const res = await remove(A)
+    expect(res.status).toBe(409)
+    expect(seatIds()).toEqual([A, B])
+    expect(pushDeletes()).toEqual([])
+  })
+
   it.each([
     ['uno', removeUnoPlayer],
     ['scrabble', removeScrabblePlayer],

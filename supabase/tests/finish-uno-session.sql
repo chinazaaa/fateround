@@ -29,7 +29,8 @@ begin
     values (gid, 'finish test', 'tok-' || gid, 'uno', 'waiting', series, 100);
   insert into public.players (id, game_id, name) values
     (pg_temp.pid(n * 10 + 1), gid, 'A'), (pg_temp.pid(n * 10 + 2), gid, 'B'), (pg_temp.pid(n * 10 + 3), gid, 'C');
-  -- activated AFTER the seats exist (a player inserted into an ACTIVE uno round is a spectator, see 6m3)
+  -- Seats are inserted while the game is `waiting` and the game is activated AFTERWARDS: a seat insert into an ACTIVE uno round is
+  -- refused (error code UF409), it is NOT converted into a spectator (see 6m3, which tests both the refusal and an explicit spectator).
   update public.games set status = 'active' where id = gid;
   insert into public.uno_sessions (game_id, turn_order, phase, draw_pile, status_message, updated_at)
     values (gid, array[pg_temp.pid(n * 10 + 1), pg_temp.pid(n * 10 + 2), pg_temp.pid(n * 10 + 3)], 'playing',
@@ -442,8 +443,12 @@ declare
   v_v timestamptz := pg_temp.mk('GUH', 17, false);
   v_out jsonb;
 begin
-  -- unmarked: nothing is touched, in any phase
+  -- unmarked: nothing is touched, in any phase. In a game that is not (or no longer) a PUBLISHED result the answer is
+  -- `not_published` (the caller's view of a published result is stale), in a published one `none` (a retained seat)
+  perform pg_temp.assert_eq('6h unmarked seat in a live game', public.complete_uno_departure('GUH', pg_temp.pid(172))->>'status', 'not_published');
+  update public.games set status = 'finished' where id = 'GUH';
   perform pg_temp.assert_eq('6h unmarked seat stays', public.complete_uno_departure('GUH', pg_temp.pid(172))->>'status', 'none');
+  update public.games set status = 'active' where id = 'GUH';
   perform pg_temp.assert_eq('6h unmarked rows untouched', (select count(*) from public.players where id = pg_temp.pid(172)), 1::bigint);
   perform pg_temp.assert_eq('6h unknown game', public.complete_uno_departure('NOPE', pg_temp.pid(171))->>'status', 'none');
   -- marked (a retry of a committed departure): the rows go, on a LIVE round too (the marker is the identity)
@@ -465,9 +470,17 @@ begin
   alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUH', pg_temp.pid(171), '[{"id":"new"}]', 0);
   update public.uno_sessions set left_player_ids = '[]'::jsonb, phase = 'finished' where game_id = 'GUH';
-  perform pg_temp.assert_eq('6h replaced round', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'none');
+  perform pg_temp.assert_eq('6h replaced round', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'not_published');
   perform pg_temp.assert_eq('6h replaced round: the new seat and hand remain', ((select count(*) from public.players where id = pg_temp.pid(171)),
     (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(171)))::text, '(1,1)');
+  -- a marked departure is not deleted while the finished round's bookkeeping is still owed
+  update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(171)::text) where game_id = 'GUH';
+  update public.games set finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0) where id = 'GUH';
+  perform pg_temp.assert_eq('6h bookkeeping owed', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'bookkeeping_pending');
+  perform pg_temp.assert_eq('6h bookkeeping owed: rows kept', ((select count(*) from public.players where id = pg_temp.pid(171)),
+    (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(171)))::text, '(1,1)');
+  update public.games set finish_bookkeeping = null where id = 'GUH';
+  perform pg_temp.assert_eq('6h once settled the same marked seat is deleted', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'completed');
   begin perform public.complete_uno_departure(null, pg_temp.pid(173)); raise exception 'FAIL 6h: null game id accepted';
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
   begin perform public.complete_uno_departure('GUH', null); raise exception 'FAIL 6h: null player id accepted';
@@ -585,8 +598,9 @@ begin
   -- malformed starts change nothing (the game stays waiting, no session, no hands)
   perform pg_temp.assert_eq('6m hand without a turn_order seat', public.start_uno_game('GUS', v_row || jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(311))), v_hands)->>'reason', 'turn_order_mismatch');
   perform pg_temp.assert_eq('6m turn_order seat without a hand', public.start_uno_game('GUS', v_row || jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(311), pg_temp.pid(312), pg_temp.pid(311))), v_hands)->>'reason', 'turn_order_mismatch');
-  perform pg_temp.assert_eq('6m seat of another game', public.start_uno_game('GUS', v_row || jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(321))),
-    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(321), 'cards', '[]'::jsonb, 'player_order', 0)))->>'reason', 'hand_row');
+  perform pg_temp.assert_eq('6m a player who is not seated in this game is a roster conflict', public.start_uno_game('GUS', v_row || jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(321))),
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(321), 'cards', '[]'::jsonb, 'player_order', 0)))->>'reason', 'roster_changed');
+  perform pg_temp.assert_eq('6m malformed hand data stays hand_row', public.start_uno_game('GUS', v_row, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(311), 'cards', 'x', 'player_order', 0), v_hands->1))->>'reason', 'hand_row');
   perform pg_temp.assert_eq('6m duplicate hands', public.start_uno_game('GUS', v_row, v_hands || v_hands)->>'reason', 'hand_row_duplicate');
   perform pg_temp.assert_eq('6m hand rows that are not an array', public.start_uno_game('GUS', v_row, '{}'::jsonb)->>'reason', 'payload_shape');
   perform pg_temp.assert_eq('6m phase must be playing', public.start_uno_game('GUS', v_row || '{"phase":"finished"}'::jsonb, v_hands)->>'status', 'invalid');
@@ -612,7 +626,7 @@ begin
   update public.players set spectator = true where id = pg_temp.pid(313);
   perform pg_temp.assert_eq('6m a hand for a spectator', public.start_uno_game('GUS',
     v_row || jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(311), pg_temp.pid(312), pg_temp.pid(313))),
-    v_hands || jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(313), 'cards', '[]'::jsonb, 'player_order', 2)))->>'reason', 'hand_row');
+    v_hands || jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(313), 'cards', '[]'::jsonb, 'player_order', 2)))->>'reason', 'roster_changed');
   -- a valid start deals and activates together
   v_out := public.start_uno_game('GUS', v_row, v_hands, 'classic', false);
   perform pg_temp.assert_eq('6m started', v_out->>'status', 'started');
@@ -747,6 +761,29 @@ begin
   update public.games set status = 'finished' where id = 'GUP';
   update public.players set spectator = false where id = pg_temp.pid(423);
   perform pg_temp.assert_eq('6n4 a finished game is not refused', (select spectator from public.players where id = pg_temp.pid(423)), false);
+end $$;
+
+-- 6n5. Atomic seat operations: reset_lobby_spectators / set_player_spectator take the games lock first, re-check the status
+--      under it and write nothing when a round is active; elsewhere they behave like the plain updates they replace.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUN5', 51, false);
+begin
+  -- an ACTIVE uno round: conflict, and NO player is touched (the first update of the old helper used to succeed alone)
+  perform pg_temp.assert_eq('6n5 reset on an active round', public.reset_lobby_spectators('GUN5', array[pg_temp.pid(511)])->>'status', 'conflict');
+  perform pg_temp.assert_eq('6n5 conflict wrote nothing', (select count(*) from public.players where game_id = 'GUN5' and spectator = true), 0::bigint);
+  perform pg_temp.assert_eq('6n5 set seat on an active round', public.set_player_spectator('GUN5', pg_temp.pid(512), false)->>'status', 'conflict');
+  -- becoming a spectator is always allowed
+  perform pg_temp.assert_eq('6n5 sit out', public.set_player_spectator('GUN5', pg_temp.pid(512), true)->>'status', 'updated');
+  -- a finished game (Play Again): everyone sits out, the host (and bots) stay / the named seats come back
+  update public.games set status = 'finished' where id = 'GUN5';
+  update public.players set is_bot = true where id = pg_temp.pid(513);
+  perform pg_temp.assert_eq('6n5 reset on a finished game', public.reset_lobby_spectators('GUN5', array[pg_temp.pid(511)])->>'status', 'reset');
+  perform pg_temp.assert_eq('6n5 only the named seat is back, bots untouched', (select string_agg(spectator::text, ',' order by id) from public.players where game_id = 'GUN5'), 'false,true,false');
+  -- a waiting lobby: promotion works and returns the row
+  update public.games set status = 'waiting' where id = 'GUN5';
+  perform pg_temp.assert_eq('6n5 promote in a waiting lobby', (public.set_player_spectator('GUN5', pg_temp.pid(512), false))->'player'->>'spectator', 'false');
+  perform pg_temp.assert_eq('6n5 unknown player', public.set_player_spectator('GUN5', pg_temp.pid(599), false)->>'status', 'not_found');
 end $$;
 
 -- 6n1. A live-leave patch is never applied to the orphan session of a `waiting` game: the caller removes the lobby seat.

@@ -112,7 +112,10 @@ describe('initializeScrabbleGame — one transactional deal', () => {
 
   it('a stale start on a game that is no longer waiting is refused', async () => {
     const { supabase } = makeMockSupabase({ status: 'not_waiting' })
-    expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).toEqual({ error: 'Game already in progress' })
+    expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).toEqual({
+      error: 'Game already in progress',
+      conflict: true,
+    })
   })
 
   it('requires the full roster by default; a tournament room deals a partial one on purpose', async () => {
@@ -128,6 +131,7 @@ describe('initializeScrabbleGame — one transactional deal', () => {
     const { supabase } = makeMockSupabase({ status: 'invalid', reason: 'roster_changed' })
     expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).toEqual({
       error: 'The player list changed — please start again.',
+      conflict: true,
     })
   })
 
@@ -140,6 +144,7 @@ describe('initializeScrabbleGame — one transactional deal', () => {
     const { supabase } = makeMockSupabase({ status: 'settings_changed' })
     expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).toEqual({
       error: 'Game settings changed — please start again.',
+      conflict: true,
     })
   })
 

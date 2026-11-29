@@ -758,7 +758,7 @@ export async function initializeUnoGame(
   supabase: SupabaseClient,
   gameId: string,
   playerIds: string[]
-): Promise<{ error?: string }> {
+): Promise<{ error?: string; conflict?: boolean }> {
   const { data: gameRow, error: gameError } = await supabase
     .from('games')
     .select('timer_seconds, uno_team_mode, uno_mode')
@@ -854,12 +854,15 @@ export async function initializeUnoGame(
   )
   if (error) return { error: internalErrorMessage('uno', error) }
   const outcome = (data ?? {}) as { status?: string; reason?: string }
-  if (outcome.status === 'not_waiting') return { error: 'Game already in progress' }
-  if (outcome.status === 'settings_changed') return { error: 'Game settings changed — please start again.' }
-  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR }
+  if (outcome.status === 'not_waiting') return { error: 'Game already in progress', conflict: true }
+  if (outcome.status === 'settings_changed') {
+    return { error: 'Game settings changed — please start again.', conflict: true }
+  }
+  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
   // a player joined after the roster was read: the deal would leave them without a hand, so nothing was started
-  if (outcome.status === 'invalid' && outcome.reason === 'roster_changed')
-    return { error: 'The player list changed — please start again.' }
+  if (outcome.status === 'invalid' && outcome.reason === 'roster_changed') {
+    return { error: 'The player list changed — please start again.', conflict: true }
+  }
   if (outcome.status !== 'started') {
     return {
       error: internalErrorMessage('uno', `start_uno_game rejected the call: ${outcome.reason ?? outcome.status}`),
@@ -3812,7 +3815,16 @@ async function removeUnoPlayerOnce(
           p_player_id: playerId,
         })
         if (departureError) return { error: internalErrorMessage('uno', departureError) }
-        if ((departure as { status?: string } | null)?.status === 'completed') return { error: null }
+        const departureStatus = (departure as { status?: string } | null)?.status
+        if (departureStatus === 'completed') return { error: null }
+        // the finished round's bookkeeping still reads this seat's rows: run it and decide again (an error is an error)
+        if (departureStatus === 'bookkeeping_pending') {
+          const recovered = await recoverOwedBookkeeping(supabase, gameId)
+          if (recovered.state === 'error') {
+            return { error: internalErrorMessage('uno', recovered.error ?? 'bookkeeping recovery') }
+          }
+          return 'retry'
+        }
         // `none`: nothing was deleted. That is fine while the SAME round still carries the marker (the cleanup is pending
         // until the round ends); but if the session no longer carries it (a finish and a rematch replaced the round) and
         // the leaver's row is still there, the leave did NOT happen: decide again from the current rows.

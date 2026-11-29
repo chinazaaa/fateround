@@ -299,6 +299,7 @@ begin
   v_out := public.finish_scrabble_session('GSF', v_v, '{}'::jsonb, '[]'::jsonb);
   perform pg_temp.assert_eq('6f status', v_out->>'status', 'finished');
   perform pg_temp.assert_eq('6f no flip', v_out->>'games_flipped', 'false');
+  perform pg_temp.assert_eq('6f the session did finish', (pg_temp.sess('GSF')).phase, 'finished');
   perform pg_temp.assert_eq('6f finished_at kept', (pg_temp.g('GSF')).finished_at, '2026-03-01T00:00:00Z'::timestamptz);
 end $$;
 
@@ -442,6 +443,8 @@ begin
   perform pg_temp.assert_eq('6g partial roster on purpose', public.start_scrabble_game('GSP',
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(401), pg_temp.pid(402)), 'phase', 'playing'),
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(401)), jsonb_build_object('player_id', pg_temp.pid(402))), null, false)->>'status', 'started');
+  perform pg_temp.assert_eq('6g partial roster: the non-dealt seat is no longer reported as a player, dealt seats stay',
+    (select string_agg(spectator::text, ',' order by id) from public.players where game_id = 'GSP'), 'false,false,true');
   perform pg_temp.assert_eq('6g unknown game', public.start_scrabble_game('NOPE', v_row, v_states)->>'status', 'invalid');
   begin perform public.start_scrabble_game(null, v_row, v_states); raise exception 'FAIL 6g: null game id accepted';
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
@@ -643,6 +646,10 @@ begin
   perform pg_temp.assert_eq('6k4 finish', public.finish_scrabble_session('GSU', v_v, '{"clock_mode":"bogus"}'::jsonb, v_w)->>'reason', 'patch_value');
   perform pg_temp.assert_eq('6k4 move', public.apply_scrabble_move('GSU', v_v, '{"clock_mode":"bogus"}'::jsonb, v_w)->>'reason', 'patch_value');
   perform pg_temp.assert_eq('6k4 leave', public.leave_scrabble_seat('GSU', pg_temp.pid(451), v_v, '{"clock_mode":"bogus"}'::jsonb)->>'reason', 'patch_value');
+  -- an unsupported phase is `invalid` too (the phase constraint would otherwise RAISE); `playing` and an omitted phase stay accepted
+  perform pg_temp.assert_eq('6k4 move bogus phase', public.apply_scrabble_move('GSU', v_v, '{"phase":"bogus"}'::jsonb, v_w)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6k4 leave bogus phase', public.leave_scrabble_seat('GSU', pg_temp.pid(451), v_v,
+    jsonb_build_object('phase', 'bogus', 'turn_order', jsonb_build_array(pg_temp.pid(452), pg_temp.pid(453))))->>'reason', 'patch_value');
   perform pg_temp.assert_eq('6k4 nothing written', ((pg_temp.sess('GSU')).updated_at = v_v, (select count(*) from public.players where game_id = 'GSU'))::text, '(t,3)');
   perform pg_temp.assert_eq('6k4 both valid modes stay accepted', public.apply_scrabble_move('GSU', v_v, '{"clock_mode":"chess"}'::jsonb, v_w)->>'status', 'applied');
 end $$;

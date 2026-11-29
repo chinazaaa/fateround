@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
 import { completePendingRummyRemoval } from '@/lib/rummy'
+import { recoverOwedBookkeeping } from '@/lib/finish-session'
 import {
   isCheckersGame,
   isChessGame,
@@ -159,7 +160,24 @@ async function completePendingUnoLeave(
   gameId: string,
   playerId: string
 ): Promise<PendingLeaveResult | null> {
-  const { data, error } = await supabase.rpc('complete_uno_departure', { p_game_id: gameId, p_player_id: playerId })
+  const call = () => supabase.rpc('complete_uno_departure', { p_game_id: gameId, p_player_id: playerId })
+  let { data, error } = await call()
   if (error) return fail('uno', error)
-  return (data as { status?: string } | null)?.status === 'completed' ? { error: null } : null
+  // The finished round's post-finish bookkeeping still reads this seat's rows: run it and try once more. If it is still owed
+  // the repeat leave is answered retryably (the seat and its rows stay).
+  if ((data as { status?: string } | null)?.status === 'bookkeeping_pending') {
+    const recovered = await recoverOwedBookkeeping(supabase, gameId)
+    if (recovered.state === 'error') return fail('uno', { message: recovered.error })
+    ;({ data, error } = await call())
+    if (error) return fail('uno', error)
+    if ((data as { status?: string } | null)?.status === 'bookkeeping_pending') {
+      return { error: 'The previous round is still being finalised — please try again in a moment.', status: 409 }
+    }
+  }
+  const status = (data as { status?: string } | null)?.status
+  if (status === 'completed') return { error: null }
+  // The round this request saw as published was replaced or reopened (a rematch started): its result is not what the caller's
+  // snapshot says, so the seat is NOT reported as retained (and nothing is unsubscribed): the caller retries on a fresh read.
+  if (status === 'not_published') return { error: 'The game changed — please try again.', status: 409 }
+  return null
 }

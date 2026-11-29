@@ -440,6 +440,8 @@ set search_path = public, pg_temp
 as $$
 declare
   v_id text;
+  v_status text;
+  v_pending jsonb;
   v_session public.uno_sessions%rowtype;
 begin
   if p_game_id is null or p_player_id is null then
@@ -447,17 +449,23 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  perform 1 from public.games where id = v_id for update;
+  select status, finish_bookkeeping into v_status, v_pending from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'none', 'reason', 'game_missing');
   end if;
   select * into v_session from public.uno_sessions where game_id = v_id for update;
   if not found or jsonb_typeof(v_session.left_player_ids) is distinct from 'array'
      or not (v_session.left_player_ids ? p_player_id::text) then
-    return jsonb_build_object('status', 'none');
+    -- no marked departure for this player: in a still PUBLISHED round that is an ordinary (retained) seat; in any other state
+    -- (a rematch replaced or reopened the round) the caller's view of a published result is stale
+    return jsonb_build_object('status', case when v_status = 'finished' then 'none' else 'not_published' end);
   end if;
   if not exists (select 1 from public.players p where p.id = p_player_id and p.game_id = v_id) then
     return jsonb_build_object('status', 'none');
+  end if;
+  -- the finished round's post-finish bookkeeping still reads this seat's rows: nothing is deleted until it has run
+  if v_pending is not null then
+    return jsonb_build_object('status', 'bookkeeping_pending');
   end if;
 
   delete from public.uno_player_hands where game_id = v_id and player_id = p_player_id;
@@ -739,13 +747,16 @@ begin
        or exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'player_order'))
        or jsonb_typeof(v_elem->'cards') is distinct from 'array'
        or jsonb_typeof(v_elem->'player_order') is distinct from 'number'
-       or (v_elem->>'player_order') !~ '^[0-9]{1,9}$'
-       or not exists (
-         -- a hand is dealt to a SEATED player only: a spectator has no turn
-         select 1 from public.players p
-         where p.id = (v_elem->>'player_id')::uuid and p.game_id = v_id and coalesce(p.spectator, false) = false
-       ) then
+       or (v_elem->>'player_order') !~ '^[0-9]{1,9}$' then
       return jsonb_build_object('status', 'invalid', 'reason', 'hand_row');
+    end if;
+    -- a hand is dealt to a SEATED player only (a spectator has no turn). A player who left, or was never seated, since the
+    -- caller read the lobby is a ROSTER CONFLICT (retryable), not malformed data.
+    if not exists (
+      select 1 from public.players p
+      where p.id = (v_elem->>'player_id')::uuid and p.game_id = v_id and coalesce(p.spectator, false) = false
+    ) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'roster_changed');
     end if;
   end loop;
   if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_hand_rows) e) <> jsonb_array_length(p_hand_rows) then
@@ -883,3 +894,75 @@ drop trigger if exists players_seat_on_update_only_while_waiting on public.playe
 create trigger players_seat_on_update_only_while_waiting
   before update of spectator on public.players
   for each row execute function public.players_seat_on_update_only_while_waiting();
+
+-- Atomic seat operations. A UNO / Scrabble seat may not be created while a round is ACTIVE (a start committed after the caller's
+-- check). These run in ONE transaction that takes the games lock FIRST (the lock every start holds), re-checks the status under
+-- it and only then touches the players rows, so a start can never commit between the check and the write, a conflict writes
+-- nothing, and the lock order (games, then players) matches the lobby removal functions.
+create or replace function public.reset_lobby_spectators(p_game_id text, p_except uuid[] default '{}')
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id text;
+  v_status text;
+  v_type text;
+begin
+  if p_game_id is null then
+    raise exception 'reset_lobby_spectators: game id is required';
+  end if;
+  v_id := upper(p_game_id);
+  select status, game_type into v_status, v_type from public.games where id = v_id for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
+  end if;
+  if v_type in ('uno', 'scrabble') and v_status = 'active' then
+    return jsonb_build_object('status', 'conflict');
+  end if;
+  -- Bots have no client to opt back in from, so they are never demoted; everyone else sits out until they ready up again
+  update public.players set spectator = true where game_id = v_id and is_bot is distinct from true;
+  if coalesce(array_length(p_except, 1), 0) > 0 then
+    update public.players set spectator = false where game_id = v_id and is_eliminated = false and id = any (p_except);
+  end if;
+  return jsonb_build_object('status', 'reset');
+end;
+$$;
+
+revoke execute on function public.reset_lobby_spectators(text, uuid[]) from public, anon, authenticated;
+grant execute on function public.reset_lobby_spectators(text, uuid[]) to service_role;
+
+create or replace function public.set_player_spectator(p_game_id text, p_player_id uuid, p_spectator boolean)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id text;
+  v_status text;
+  v_type text;
+  v_player public.players%rowtype;
+begin
+  if p_game_id is null or p_player_id is null or p_spectator is null then
+    raise exception 'set_player_spectator: game id, player id and flag are required';
+  end if;
+  v_id := upper(p_game_id);
+  select status, game_type into v_status, v_type from public.games where id = v_id for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
+  end if;
+  if p_spectator = false and v_type in ('uno', 'scrabble') and v_status = 'active' then
+    return jsonb_build_object('status', 'conflict');
+  end if;
+  update public.players set spectator = p_spectator where id = p_player_id and game_id = v_id returning * into v_player;
+  if not found then
+    return jsonb_build_object('status', 'not_found');
+  end if;
+  return jsonb_build_object('status', 'updated', 'player', to_jsonb(v_player));
+end;
+$$;
+
+revoke execute on function public.set_player_spectator(text, uuid, boolean) from public, anon, authenticated;
+grant execute on function public.set_player_spectator(text, uuid, boolean) to service_role;

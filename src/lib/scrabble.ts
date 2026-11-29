@@ -584,7 +584,7 @@ export async function initializeScrabbleGame(
     /** The room deals only its expected members (tournament rooms): seated strangers are not part of the round. */
     partialRoster?: boolean
   }
-): Promise<{ error?: string }> {
+): Promise<{ error?: string; conflict?: boolean }> {
   if (playerIds.length < SCRABBLE_MIN_PLAYERS || playerIds.length > SCRABBLE_MAX_PLAYERS) {
     return { error: `Need ${SCRABBLE_MIN_PLAYERS}-${SCRABBLE_MAX_PLAYERS} players to start` }
   }
@@ -651,13 +651,16 @@ export async function initializeScrabbleGame(
   )
   if (error) return { error: internalErrorMessage('scrabble', error) }
   const outcome = (data ?? {}) as { status?: string; reason?: string }
-  if (outcome.status === 'not_waiting') return { error: 'Game already in progress' }
+  // these are RETRYABLE conflicts (the lobby changed under the start), not failures: the start route answers 409
+  if (outcome.status === 'not_waiting') return { error: 'Game already in progress', conflict: true }
   // the lobby settings changed after they were read for this deal (decided under the games lock): nothing was started
-  if (outcome.status === 'settings_changed') return { error: 'Game settings changed — please start again.' }
-  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR }
+  if (outcome.status === 'settings_changed') {
+    return { error: 'Game settings changed — please start again.', conflict: true }
+  }
+  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
   // a player joined after the roster was read: the deal would leave them without a rack, so nothing was started
   if (outcome.status === 'invalid' && outcome.reason === 'roster_changed')
-    return { error: 'The player list changed — please start again.' }
+    return { error: 'The player list changed — please start again.', conflict: true }
   if (outcome.status !== 'started') {
     return {
       error: internalErrorMessage(

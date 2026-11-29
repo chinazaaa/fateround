@@ -98,6 +98,18 @@ describe('POST /api/games/[code]/start — a start that activates in the databas
     expect(gameWrites).toEqual([])
   })
 
+  it.each([
+    ['scrabble', initializeScrabbleGame],
+    ['uno', initializeUnoGame],
+  ])('%s: a retryable conflict from the start (the lobby changed under it) is a 409, not a 500', async (type, init) => {
+    game = gameRow({ status: 'waiting', game_type: type })
+    init.mockResolvedValue({ error: 'The player list changed — please start again.', conflict: true })
+    const res = await post()
+    expect(res.status).toBe(409)
+    await expect(res.json()).resolves.toEqual({ error: 'The player list changed — please start again.' })
+    expect(gameWrites).toEqual([])
+  })
+
   it('a game whose initializer does not activate still gets the route flip', async () => {
     game = gameRow({ status: 'waiting', game_type: 'whot' })
     const res = await post()

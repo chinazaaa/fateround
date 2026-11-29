@@ -43,7 +43,7 @@ cleanup() {
   [ -n "$TMPD" ] && rm -rf "$TMPD"
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLS$S', 'FINLM$S', 'FINLV$S', 'FINLD$S', 'FINLF$S', 'FINLG$S', 'FINLH$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
+  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLS$S', 'FINLM$S', 'FINLV$S', 'FINLD$S', 'FINLF$S', 'FINLG$S', 'FINLH$S', 'FINLI$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
   return 0
 }
 trap cleanup EXIT
@@ -106,6 +106,8 @@ P14=00000000-0000-0000-$RUN-00000000f014
 P15=00000000-0000-0000-$RUN-00000000f015
 P16=00000000-0000-0000-$RUN-00000000f016
 P17=00000000-0000-0000-$RUN-00000000f017
+P18=00000000-0000-0000-$RUN-00000000f018
+P19=00000000-0000-0000-$RUN-00000000f019
 
 # ---- Case A: Uno ---------------------------------------------------------------------------------------------
 CASE=A
@@ -361,5 +363,33 @@ reap "$W1" "case H first backend"
 grep -q JOIN-REFUSED "$OUT_H" || fail "case H: expected the late seat to be refused, got '$(cat "$OUT_H")'"
 [ "$(psqlq -c "select count(*) from public.players where id = '$P17'")" = "0" ] || fail "case H: the refused seat exists"
 [ "$(psqlq -c "select (select status from public.games where id = 'FINLH$S') || '/' || (select count(*) from public.uno_player_hands where game_id = 'FINLH$S')")" = "active/2" ] || fail "case H: the start did not complete with its two hands"
+
+# ---- Case I: a spectator reset racing a start --------------------------------------------------------------
+CASE=I
+# Play Again's reset_lobby_spectators() takes the games lock a start holds and re-checks the status under it. The start deals and
+# activates first; the reset, observed WAITING on it, then answers `conflict` and writes NOTHING: the started round keeps its
+# seated players (the old two-statement reset flagged everyone a spectator before its second statement failed).
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLI$S', 'lock test I', 'tok-finli$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P18', 'FINLI$S', 'A'), ('$P19', 'FINLI$S', 'B');
+SQL
+START_ROW4="{\"turn_order\":[\"$P18\",\"$P19\"],\"phase\":\"playing\",\"status_message\":\"deal I\"}"
+HANDS4="[{\"player_id\":\"$P18\",\"cards\":[],\"player_order\":0},{\"player_id\":\"$P19\",\"cards\":[],\"player_order\":1}]"
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; select public.start_uno_game('FINLI$S', '$START_ROW4'::jsonb, '$HANDS4'::jsonb)->>'status'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the start holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_I="$TMPD/out_I"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.reset_lobby_spectators('FINLI$S', array['$P18'::uuid])->>'status'" >"$OUT_I" 2>&1 &
+W_I=$!
+track $W_I
+wait_for "the reset waits on the start" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the reset answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_I" "case I"
+reap "$W1" "case I first backend"
+[ "$(cat "$OUT_I")" = "conflict" ] || fail "case I: expected the reset to answer 'conflict', got '$(cat "$OUT_I")'"
+[ "$(psqlq -c "select count(*) from public.players where game_id = 'FINLI$S' and spectator = true")" = "0" ] || fail "case I: the conflicting reset flagged seated players as spectators"
 
 echo "finish-session-locks: ok"

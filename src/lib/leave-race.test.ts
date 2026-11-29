@@ -104,12 +104,11 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     const pid = args.p_player_id as string
     const sess = tables.uno_sessions.find((r) => r.game_id === String(args.p_game_id).toUpperCase())
     // like the SQL: a marked leaver whose seat still exists is cleaned up (whatever the phase); anything else is `none`
-    if (
-      !sess ||
-      !((sess.left_player_ids as string[] | undefined) ?? []).includes(pid) ||
-      !tables.players.some((x) => x.id === pid)
-    )
-      return { status: 'none' }
+    if (!sess || !((sess.left_player_ids as string[] | undefined) ?? []).includes(pid)) {
+      const g = tables.games.find((x) => x.id === String(args.p_game_id).toUpperCase())
+      return { status: g?.status === 'finished' ? 'none' : 'not_published' }
+    }
+    if (!tables.players.some((x) => x.id === pid)) return { status: 'none' }
     tables.uno_player_hands = tables.uno_player_hands.filter((x) => x.player_id !== pid)
     tables.players = tables.players.filter((x) => x.id !== pid)
     return { status: 'completed' }
@@ -4042,5 +4041,23 @@ describe('Team-Up is effective only outside No Mercy when a player leaves', () =
     expect(t.uno_sessions[0].turn_order).toEqual(['A', 'B', 'D'])
     expect(t.uno_sessions[0].phase).toBe('playing')
     expect(t.uno_sessions[0].team_decider_id ?? null).toBeNull()
+  })
+})
+
+describe('a marked Team-Up departure while the finished round still owes its bookkeeping', () => {
+  it('the rows are kept, the bookkeeping is run, and a failure of that is an error (not a conflict)', async () => {
+    const t = unoTables()
+    t.games[0].uno_team_mode = true
+    Object.assign(t.uno_sessions[0], { phase: 'playing', left_player_ids: ['A'] })
+    const db = makeDb(t)
+    const real = db.supabase.rpc
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      if (name === 'complete_uno_departure')
+        return Promise.resolve({ data: { status: 'bookkeeping_pending' }, error: null })
+      if (name === 'claim_finish_bookkeeping') return Promise.resolve({ data: null, error: { message: 'boom' } })
+      return real(name, args)
+    }
+    expect(await removeUnoPlayer(db.supabase, 'G', 'A', 'A')).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+    expect(t.players.map((p) => p.id)).toContain('A')
   })
 })

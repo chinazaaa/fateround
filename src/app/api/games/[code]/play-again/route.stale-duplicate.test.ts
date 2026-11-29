@@ -44,7 +44,7 @@ let failRoundsDelete = false
 let failBookkeepingRead: number | null = null
 let bookkeepingReads = 0
 
-const supabase = makeSupabaseStub({
+const stub = makeSupabaseStub({
   games: (ctx: ResolverContext) => {
     if (ctx.op === 'update') {
       const wants = ctx.filters['sessions_played']
@@ -74,6 +74,15 @@ const supabase = makeSupabaseStub({
     return { data: [], error: null }
   },
 })
+let resetStatus = 'reset'
+const supabase = {
+  ...stub,
+  // the atomic spectator reset (reset_lobby_spectators) is a database function: its answer is scripted here
+  rpc: async () => {
+    log.push('rpc:reset_lobby_spectators')
+    return { data: { status: resetStatus }, error: null }
+  },
+}
 vi.mock('@/lib/supabase-admin', () => ({ getSupabaseAdmin: () => supabase }))
 vi.mock('@/lib/supabase-anon', () => ({ getSupabaseAnon: () => supabase }))
 vi.mock('@/lib/push', () => ({ notifyGameEvent: async () => {} }))
@@ -89,6 +98,7 @@ beforeEach(() => {
   stored = { sessions_played: 1, finish_bookkeeping: null, status: 'finished', session_started_at: null }
   log.length = 0
   failRoundsDelete = false
+  resetStatus = 'reset'
   bookkeepingReads = 0
   clearUnoSessionData.mockReset().mockResolvedValue({ error: null })
   recoverOwedBookkeeping.mockReset().mockResolvedValue({ state: 'held' })
@@ -184,5 +194,13 @@ describe('POST /api/games/[code]/play-again — claiming the round before destro
     const res = await post()
     expect(res.status).toBe(200)
     expect(clearUnoSessionData).not.toHaveBeenCalled()
+  })
+
+  it('a start that wins the race against the spectator reset (conflict from the atomic reset) is a 409', async () => {
+    resetStatus = 'conflict'
+    const res = await post()
+    expect(res.status).toBe(409)
+    // the claim is put back; the round was not reset
+    expect(stored.sessions_played).toBe(1)
   })
 })
