@@ -2,7 +2,13 @@ import { describe, it, expect, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
 // The last-round finish goes through the game-finish module; only its outcome matters here.
-const finish = vi.hoisted(() => ({ won: true, opts: null as unknown, bookkeeping: 'none' as string }))
+const finish = vi.hoisted(() => ({
+  won: true,
+  opts: null as unknown,
+  bookkeeping: 'none' as string,
+  /** The state a bookkeeping recovery reports (an unbound one: the recheck of the reset guard). */
+  recovery: 'none' as string,
+}))
 vi.mock('@/lib/game-finish', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/game-finish')>()),
   markGameFinished: async (_s: unknown, _g: string, _t: unknown, opts: unknown) => {
@@ -12,7 +18,7 @@ vi.mock('@/lib/game-finish', async (importOriginal) => ({
   // The claim of a deferred host-left finish: recorded with the finish it is bound to.
   recoverFinishBookkeeping: async (_s: unknown, gameId: string, expectedFinishedAt?: string) => {
     if (expectedFinishedAt) deferred.bookkeeping.push([gameId, expectedFinishedAt])
-    return { state: 'none' }
+    return { state: expectedFinishedAt ? 'none' : finish.recovery }
   },
 }))
 // What a deferred host-left finish owes besides the bookkeeping: the session-bound cleanup.
@@ -509,6 +515,21 @@ describe('ensureWordRushGameFinalized completes the recorded leaves before Play 
     expect((await ensureWordRushGameFinalized(f.client, 'GAME')).error).toMatch(/could not be removed/)
   })
 
+  it.each(['held', 'retry', 'error'])(
+    'refuses while the finish a completed leave wrote still has its bookkeeping %s (a live runner may be reading the rows)',
+    async (state) => {
+      finish.recovery = state
+      try {
+        const f = fake(baseSession({ roster: ['a', 'd'], leavers: ['b'] }), {
+          rpc: () => ({ data: { status: 'deleted' } }),
+        })
+        expect((await ensureWordRushGameFinalized(f.client, 'GAME')).error).toMatch(/still being finalized/)
+      } finally {
+        finish.recovery = 'none'
+      }
+    }
+  )
+
   it('passes when every recorded leave is completed (or retained for a result)', async () => {
     const f = fake(baseSession({ roster: ['a', 'd'], leavers: ['b', 'c'] }), {
       rpc: (_fn, args) => ({ data: { status: args.p_player_id === 'b' ? 'deleted' : 'game_finished' } }),
@@ -887,7 +908,9 @@ describe('review 6098178725', () => {
       const f = team(() => ({ data: 'recorded' }))
       const result = await processWordRushSubmit(f.client, 'GAME', 'c', 'cake')
       expect(result).toMatchObject({ correct: true })
-      const call = f.rpcCalls.find((c) => c.fn === 'word_rush_record_team_answer')!
+      // exactly one answer RPC (a handler that called it twice would also satisfy a `find` on the first)
+      expect(f.rpcCalls.map((c) => c.fn)).toEqual(['word_rush_record_team_answer'])
+      const call = f.rpcCalls[0]
       expect(call.args).toMatchObject({
         p_game_id: 'GAME',
         p_session_id: 'S-1',
@@ -905,6 +928,7 @@ describe('review 6098178725', () => {
       ['prompt_taken', /already solved this pair/],
       ['left', /not in this game/],
       ['session_changed', /has ended/],
+      ['round_closed', /has ended/],
     ])('%s is answered without scoring', async (status, message) => {
       const f = team(() => ({ data: status }))
       const result = await processWordRushSubmit(f.client, 'GAME', 'c', 'cake')
@@ -968,8 +992,8 @@ describe('review 6098178725', () => {
     expect(f.rpcCalls).toHaveLength(1)
   })
 
-  it('the reset guard refuses while the round that a completed leave just closed still owes its effects', async () => {
-    // The marker appears during the completion (a close whose finalization failed) and its resume fails again.
+  it('the reset guard refuses while an unawarded round_finalize marker is already present on the first read and its resume fails', async () => {
+    // (the marker a completion's close leaves BEHIND is the scheduled-read test below: this one returns at the first resume)
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const f = fake(

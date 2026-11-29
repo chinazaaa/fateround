@@ -143,7 +143,11 @@ describe('adminEndGame — finish outcome propagation', () => {
 
     const result = await adminEndGame(supabase, { id: 'AAAA', status: 'active', game_type: 'trivia' })
 
-    expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: false, trackBookkeeping: false })
+    expect(markGameFinished.mock.calls[0][3]).toEqual({
+      onlyIfActive: false,
+      trackBookkeeping: false,
+      onlyIfLive: true,
+    })
     expect(result).toEqual({ error: null, won: true })
     expect(recorded.gameUpdates).toEqual([{ result_reason: 'admin_ended' }])
   })
@@ -153,10 +157,10 @@ describe('adminEndGame — finish outcome propagation', () => {
     const { supabase } = mockSupabase()
 
     await adminEndGame(supabase, { id: 'AAAA', status: 'active', game_type: 'word_rush' }, { onlyIfActive: true })
-    expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: true, trackBookkeeping: true })
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: true, trackBookkeeping: true, onlyIfLive: true })
     markGameFinished.mockClear()
     await adminEndGame(supabase, { id: 'BBBB', status: 'active', game_type: 'trivia' }, { onlyIfActive: true })
-    expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: true, trackBookkeeping: false })
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: true, trackBookkeeping: false, onlyIfLive: true })
   })
 
   it('closes the rounds BEFORE the finish (its response completes first) and again AFTER it', async () => {
@@ -188,7 +192,7 @@ describe('adminEndGame — finish outcome propagation', () => {
     markGameFinished.mockResolvedValue({ error: null, won: true })
     const { supabase, recorded } = mockSupabase()
     await adminEndGame(supabase, { id: 'AAAA', status: 'active', game_type: 'two_truths' })
-    expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: false, trackBookkeeping: true })
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: false, trackBookkeeping: true, onlyIfLive: true })
     // (only the first, pre-finish close ran here; the finish-bound one is a step of the tracked bookkeeping)
     expect(recorded.roundUpdates).toBe(1)
   })

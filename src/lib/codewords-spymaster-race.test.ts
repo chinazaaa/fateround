@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { makeSupabaseStub } from '@/test-support/host-auth'
 import {
@@ -488,10 +488,22 @@ describe('forfeit finish is single-winner', () => {
 })
 
 describe("session-bound finish never wipes a newer session's chat", () => {
+  /** Direct chat deletes: the wipe must go through the session-bound function, never a delete that bypasses its guard. */
+  const directChatDeletes: string[] = []
+  beforeEach(() => {
+    directChatDeletes.length = 0
+  })
+  afterEach(() => {
+    expect(directChatDeletes).toEqual([])
+  })
   /** The wipe is one database function bound to a finished_at; record each call. */
   function chatDb(opts: { flipWins: boolean; current?: Record<string, unknown> }) {
     const wipes: Array<{ p_game_id: string; p_finished_at: string; p_kind: string }> = []
     const base = makeSupabaseStub({
+      codewords_messages: ({ op }) => {
+        if (op === 'delete') directChatDeletes.push(op)
+        return { data: null, error: null }
+      },
       games: ({ op }) =>
         op === 'update'
           ? { data: opts.flipWins ? [{ id: 'ABCD' }] : [], error: null }

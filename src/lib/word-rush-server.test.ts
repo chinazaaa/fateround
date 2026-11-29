@@ -386,8 +386,12 @@ describe('individual round finalization is resumable', () => {
     }
     const resumed = makeStatefulClient({ session: { phase: 'finished', status: 'finished', round_finalize: owed } })
     await processWordRushExpireTurn(resumed.client, GAME)
-    expect(resumed.state.finishArgs[0]).toEqual(expect.objectContaining({ p_game_id: GAME, p_session_id: 'S-old' }))
-    expect(resumed.state.finishArgs[0]).not.toHaveProperty('p_leaver_player_id')
+    // The COMPLETE payload: an unexpected extra argument (a leaver, bookkeeping flags) fails here.
+    expect(resumed.state.finishArgs[0]).toEqual({
+      p_game_id: GAME,
+      p_session_id: 'S-old',
+      p_finished_at: expect.any(String),
+    })
   })
 
   it('applies the points and the game finish in the same request when nothing fails', async () => {

@@ -253,7 +253,9 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
         fail_finish_bookkeeping: 'retry',
       })
       expect((await recoverFinishBookkeeping(failing.supabase, 'GAME')).state).toBe('retry')
-      expect(failing.rpcCalls.map(([fn]) => fn)).toContain('fail_finish_bookkeeping')
+      // Only the cleanup failed: the lease is released WITHOUT spending an attempt (the cap is for steps that can never succeed).
+      expect(failing.rpcCalls.map(([fn]) => fn)).toContain('release_finish_bookkeeping')
+      expect(failing.rpcCalls.map(([fn]) => fn)).not.toContain('fail_finish_bookkeeping')
       expect(failing.rpcCalls.map(([fn]) => fn)).not.toContain('complete_finish_bookkeeping')
     } finally {
       log.mockRestore()

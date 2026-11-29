@@ -356,7 +356,12 @@ export async function initializeWordRushGame(
     if (playerIds.length < WORD_RUSH_MIN_PLAYERS) {
       return { error: `Need at least ${WORD_RUSH_MIN_PLAYERS} players to start` }
     }
-    const existingRows = await loadTeamRows(supabase, gameId)
+    let existingRows: Awaited<ReturnType<typeof loadTeamRows>>
+    try {
+      existingRows = await loadTeamRows(supabase, gameId)
+    } catch (err) {
+      return internalFailure('word-rush:initialize:teams', err)
+    }
     const assignment = balanceWordRushTeams(playerIds, existingRows, numTeams)
     const existingIds = new Set(existingRows.map((r) => r.player_id))
     const newRows = [...assignment.entries()]
@@ -368,7 +373,14 @@ export async function initializeWordRushGame(
         .upsert(newRows, { onConflict: 'game_id,player_id' })
       if (assignError) return internalFailure('word-rush:initialize:assign', assignError)
     }
-    const teamRows = newRows.length > 0 ? await loadTeamRows(supabase, gameId) : existingRows
+    let teamRows = existingRows
+    if (newRows.length > 0) {
+      try {
+        teamRows = await loadTeamRows(supabase, gameId)
+      } catch (err) {
+        return internalFailure('word-rush:initialize:teams', err)
+      }
+    }
     const ready = wordRushLobbyReady(teamRows, numTeams, mode)
     if (!ready.ok) return { error: ready.error }
   }
@@ -376,10 +388,14 @@ export async function initializeWordRushGame(
   const promptSetterId =
     mode === 'individual' && promptMode === 'manual' ? promptSetterForIndividualRound(roster, 0) : null
 
-  const teamPromptSetter =
-    mode === 'team' && promptMode === 'manual'
-      ? promptSetterForTeamRound(teamRoster(await loadTeamRows(supabase, gameId)).get(1) ?? [], 0)
-      : null
+  let teamPromptSetter: string | null = null
+  if (mode === 'team' && promptMode === 'manual') {
+    try {
+      teamPromptSetter = promptSetterForTeamRound(teamRoster(await loadTeamRows(supabase, gameId)).get(1) ?? [], 0)
+    } catch (err) {
+      return internalFailure('word-rush:initialize:teams', err)
+    }
+  }
 
   const startPartial =
     mode === 'individual'
@@ -477,7 +493,8 @@ export async function processWordRushPrompt(
     .select('id')
 
   if (!claimed?.length) {
-    const { session: now } = await loadSession(supabase, gameId)
+    // (bound to the session this call inspected: a replacement session's owed effects are not resumed by a stale request)
+    const { session: now } = await loadSession(supabase, gameId, session.id)
     if (
       now &&
       now.id === session.id &&
@@ -628,6 +645,7 @@ export async function processWordRushSubmit(
     p_status_message: `${name} got it! ${auto ? `Starts with ${auto.start.toUpperCase()}, Ends with ${auto.end.toUpperCase()}${minHint}` : 'Next letters…'}`,
   })
   if (recordError) return internalFailure('word-rush team answer', recordError, 'Could not record your answer')
+  if (outcome === 'round_closed') return { error: 'This run has ended — wait for the next team' }
   if (outcome === 'prompt_taken') return { error: 'Your team already solved this pair — check the new letters' }
   if (outcome === 'left') return { error: 'You are not in this game' }
   if (outcome === 'session_changed') return { error: 'This run has ended — wait for the next team' }
@@ -728,7 +746,7 @@ async function endTeamTurn(
     .select('id')
   if (error) return internalFailure('word-rush:end-team-turn', error)
   if (!advanced?.length && !retry) {
-    const { session: now } = await loadSession(supabase, gameId)
+    const { session: now } = await loadSession(supabase, gameId, session.id)
     if (
       now &&
       now.id === session.id &&
@@ -834,7 +852,7 @@ async function endIndividualRound(
     // Lost: either another request closed the round (nothing left to do) or the setter changed under this close: re-decide
     // ONCE from the current session, so the marker names the setter who really set the prompt.
     if (!retry) {
-      const { session: now } = await loadSession(supabase, gameId)
+      const { session: now } = await loadSession(supabase, gameId, session.id)
       if (
         now &&
         now.id === session.id &&
@@ -1320,6 +1338,8 @@ export type WordRushLeaveOutcome =
   | { status: 'participant_ambiguous' }
   /** A host leave of another generation: nothing was changed; the caller retries against the current one. */
   | { status: 'session_changed' }
+  /** A lobby-only (host-initiated) removal of a game that has started: nothing was changed. */
+  | { status: 'game_started' }
   | { status: 'error'; error: string; internal: boolean }
 
 /**
@@ -1334,12 +1354,15 @@ export async function leaveWordRushPlayer(
   playerId: string,
   opts: {
     hostLeave?: { sessionsPlayed: number | null; sessionStartedAt: string | null; trackBookkeeping: boolean }
+    /** A host-initiated removal (the participants endpoint): refused by the database once the game has left the lobby. */
+    lobbyOnly?: boolean
   } = {}
 ): Promise<WordRushLeaveOutcome> {
   const { data, error } = await supabase.rpc('word_rush_remove_player', {
     p_game_id: gameId,
     p_player_id: playerId,
     p_stage: 'leave',
+    ...(opts.lobbyOnly ? { p_lobby_only: true } : {}),
     ...(opts.hostLeave
       ? {
           p_host_leave: true,
@@ -1358,6 +1381,8 @@ export async function leaveWordRushPlayer(
       return { status: 'participant_ambiguous' }
     case 'session_changed':
       return { status: 'session_changed' }
+    case 'game_started':
+      return { status: 'game_started' }
     case 'game_finished':
       return { status: 'game_finished' }
     case 'deleted':
@@ -1503,6 +1528,12 @@ export async function ensureWordRushGameFinalized(
   // leaver is unchanged). The reset deletes the session and the marker with it, so it is refused while one remains.
   const closing = await resumeWordRushFinalization(supabase, gameId)
   if (closing.error) return { error: 'The previous game is still being finalized — try again in a moment' }
+  // Completing the leaves may also have FINISHED the game (a host-alone `host_ended`) and written a new finish marker: refuse while
+  // that bookkeeping is held by a live runner or still owed, so the reset cannot delete rows it is reading.
+  const finishedByLeave = await recoverFinishBookkeeping(supabase, gameId)
+  if (finishedByLeave.state !== 'none' && finishedByLeave.state !== 'done') {
+    return { error: 'The previous game is still being finalized — try again in a moment' }
+  }
   // ...and never discard the record of a leave whose seat the database did NOT delete (an ambiguous participant name that
   // appeared after the leave): the reset deletes the session row, and with it the leavers list, which would turn that seat
   // back into a lobby player. `game_finished` is the one intentional exception (the seat is part of a finished result and the

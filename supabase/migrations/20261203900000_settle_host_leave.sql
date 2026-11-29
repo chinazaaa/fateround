@@ -323,6 +323,55 @@ $$;
 revoke execute on function public.claim_finish_bookkeeping(text, integer, uuid, timestamptz) from public, anon, authenticated;
 grant execute on function public.claim_finish_bookkeeping(text, integer, uuid, timestamptz) to service_role;
 
+-- Claiming the host role (the nominee's own claim, or anyone's open claim after the nomination went stale), decided under the games row
+-- lock: a player who has LEFT (recorded in word_rush_sessions.leavers, seat awaiting its delete) or whose seat is gone can never become
+-- host (their later seat delete would null the host with no successor chosen). Returns 'named' | 'open' | 'none' | 'left'.
+create or replace function public.claim_host_transfer(
+  p_game_id text,
+  p_player_id uuid,
+  p_host_token text,
+  p_host_user_id uuid,
+  p_open_cutoff timestamptz
+)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_game public.games%rowtype;
+  v_player public.players%rowtype;
+begin
+  select * into v_game from public.games where id = upper(p_game_id) for update;
+  if not found then
+    return 'none';
+  end if;
+  select * into v_player from public.players where id = p_player_id and game_id = v_game.id;
+  if not found or exists (select 1 from public.word_rush_sessions s where s.game_id = v_game.id and p_player_id = any (s.leavers)) then
+    return 'left';
+  end if;
+  if v_game.pending_host_player_id = p_player_id then
+    update public.games
+      set host_token = p_host_token, pending_host_player_id = null, pending_host_nominated_at = null,
+          host_player_id = p_player_id, host_user_id = p_host_user_id
+      where id = v_game.id;
+    return 'named';
+  end if;
+  if v_player.is_bot = false and v_player.spectator = false
+     and v_game.pending_host_player_id is not null and v_game.pending_host_nominated_at < p_open_cutoff then
+    update public.games
+      set host_token = p_host_token, pending_host_player_id = null, pending_host_nominated_at = null,
+          host_player_id = p_player_id, host_user_id = p_host_user_id
+      where id = v_game.id;
+    return 'open';
+  end if;
+  return 'none';
+end;
+$$;
+
+revoke execute on function public.claim_host_transfer(text, uuid, text, uuid, timestamptz) from public, anon, authenticated;
+grant execute on function public.claim_host_transfer(text, uuid, text, uuid, timestamptz) to service_role;
+
 -- The oldest ELIGIBLE successor of a leaving host (same game, not a bot, not a spectator, not already recorded as having left),
 -- LOCKED (FOR NO KEY UPDATE) until the calling transaction ends, or NULL when there is none. A host-alone decision is only
 -- sound if it cannot be undone before it is acted on: a successor who sits out (`/api/players/spectate` updates the player row
@@ -798,7 +847,10 @@ create or replace function public.word_rush_remove_player(
   -- The FINISH (games.finished_at) the caller observed when it chose the finished-game completion. The delete stage then proceeds
   -- only if the game is still finished with exactly that finished_at (a replay that finished again, or reopened, is another
   -- finish and answers `session_changed`), compared under the games row lock before the seat or its record is touched.
-  p_finished_at timestamptz default null
+  p_finished_at timestamptz default null,
+  -- A HOST-initiated removal (the participants endpoint) is a lobby operation: refused (`game_started`) under the games lock once
+  -- the game has left `waiting`. Player leaves during play do not set it.
+  p_lobby_only boolean default false
 )
 returns jsonb
 language plpgsql
@@ -826,6 +878,9 @@ begin
   select * into v_game from public.games where id = upper(p_game_id) for update;
   if not found then
     return jsonb_build_object('status', 'game_missing');
+  end if;
+  if p_lobby_only and v_game.status <> 'waiting' then
+    return jsonb_build_object('status', 'game_started');
   end if;
   select * into v_session from public.word_rush_sessions where game_id = v_game.id for update;
   v_has_session := found;
@@ -1004,8 +1059,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz) from public, anon, authenticated;
-grant execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz) to service_role;
+revoke execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz, boolean) from public, anon, authenticated;
+grant execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz, boolean) to service_role;
 
 
 
@@ -1042,10 +1097,15 @@ as $$
 declare
   v_session public.word_rush_sessions%rowtype;
   v_setter uuid;
+  v_game_status text;
 begin
-  -- Lock order: the games row (KEY SHARE: the answer insert's foreign key takes it anyway) BEFORE the session row, like the leave
-  -- (games FOR UPDATE, then the session): the other order is a deadlock cycle with it.
-  perform 1 from public.games where id = upper(p_game_id) for key share;
+  -- Lock order: the games row BEFORE the session row, like the leave (games FOR UPDATE, then the session): the other order is a
+  -- deadlock cycle with it. FOR SHARE conflicts with a finish (an UPDATE of the row), so an answer in flight and a host-alone /
+  -- admin finish serialise: an answer is only admitted while the game is ACTIVE.
+  select status into v_game_status from public.games where id = upper(p_game_id) for share;
+  if not found or v_game_status <> 'active' then
+    return 'round_closed';
+  end if;
   select * into v_session from public.word_rush_sessions
     where game_id = upper(p_game_id) and id = p_session_id
     for update;
@@ -1119,8 +1179,12 @@ declare
   v_prompt integer;
   v_leavers uuid[];
   v_rows integer;
+  v_game_status text;
 begin
-  perform 1 from public.games where id = upper(p_game_id) for key share;
+  select status into v_game_status from public.games where id = upper(p_game_id) for share;
+  if not found or v_game_status <> 'active' then
+    return 'round_closed';
+  end if;
   select phase, status, turn_index, prompt_index, leavers into v_phase, v_status, v_turn, v_prompt, v_leavers
   from public.word_rush_sessions
   where game_id = p_game_id and id = p_session_id

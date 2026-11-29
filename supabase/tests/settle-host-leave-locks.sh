@@ -76,9 +76,9 @@ psqlq() { psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
 APP="shl-$RUN"
 GATE=$(( ((0x${RUN} * 131 + $$) % 2000000000) + 1 ))
-GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GF="SHF$RUN"; GG="SHG$RUN"; GH="SHH$RUN"; GI="SHI$RUN"; GJ="SHJ$RUN"; GK="SHK$RUN"; GM="SHM$RUN"; GN="SHN$RUN"; GP="SHP$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GR="SHR$RUN"; GS="SHS$RUN"
+GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GF="SHF$RUN"; GG="SHG$RUN"; GH="SHH$RUN"; GI="SHI$RUN"; GJ="SHJ$RUN"; GK="SHK$RUN"; GM="SHM$RUN"; GN="SHN$RUN"; GP="SHP$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GR="SHR$RUN"; GS="SHS$RUN"; GT="SHT$RUN"
 new_uuid() { psqlq -c "select gen_random_uuid()"; }
-HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; TTHOST="$(new_uuid)"; TTSUB="$(new_uuid)"; WRSEAT="$(new_uuid)"; WRKEEP="$(new_uuid)"; WRSESS="$(new_uuid)"; WRSESS2="$(new_uuid)"; RND1="$(new_uuid)"; RND2="$(new_uuid)"; RND3="$(new_uuid)"; RND4="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; WRSEAT2="$(new_uuid)"; WRSEAT3="$(new_uuid)"; WRSEAT4="$(new_uuid)"; WRSEAT5="$(new_uuid)"; WRKEEP2="$(new_uuid)"; WRKEEP3="$(new_uuid)"; WRSESS3="$(new_uuid)"; WRSESS4="$(new_uuid)"; WRSESS5="$(new_uuid)"; HOSTM="$(new_uuid)"; WRSEAT6="$(new_uuid)"; WRKEEP4="$(new_uuid)"; WRKEEP5="$(new_uuid)"; WRSESS6="$(new_uuid)"; JOINERM="$(new_uuid)"; QSEAT="$(new_uuid)"; RSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"
+HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; TTHOST="$(new_uuid)"; TTSUB="$(new_uuid)"; WRSEAT="$(new_uuid)"; WRKEEP="$(new_uuid)"; WRSESS="$(new_uuid)"; WRSESS2="$(new_uuid)"; RND1="$(new_uuid)"; RND2="$(new_uuid)"; RND3="$(new_uuid)"; RND4="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; WRSEAT2="$(new_uuid)"; WRSEAT3="$(new_uuid)"; WRSEAT4="$(new_uuid)"; WRSEAT5="$(new_uuid)"; WRKEEP2="$(new_uuid)"; WRKEEP3="$(new_uuid)"; WRSESS3="$(new_uuid)"; WRSESS4="$(new_uuid)"; WRSESS5="$(new_uuid)"; HOSTM="$(new_uuid)"; WRSEAT6="$(new_uuid)"; WRKEEP4="$(new_uuid)"; WRKEEP5="$(new_uuid)"; WRSESS6="$(new_uuid)"; JOINERM="$(new_uuid)"; QSEAT="$(new_uuid)"; RSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"; TNOM="$(new_uuid)"; TOLD="$(new_uuid)"; TSESS="$(new_uuid)"
 WORKERS=()
 # Every worker's output lives in ONE run-specific directory that cleanup removes (no temp files are left behind).
 OUT_DIR="$(mktemp -d)"
@@ -86,7 +86,7 @@ OUT_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GF', '$GG', '$GH', '$GI', '$GJ', '$GK', '$GL', '$GM', '$GN', '$GP', '$GQ', '$GR', '$GS')" >/dev/null 2>&1 || true
+  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GF', '$GG', '$GH', '$GI', '$GJ', '$GK', '$GL', '$GM', '$GN', '$GP', '$GQ', '$GR', '$GS', '$GT')" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -517,6 +517,9 @@ reap "$HOSTLEAVE_PID" "host leave (case K)"
 [ "$(tr -d '[:space:]' <"$OUT_K")" = "deleted" ] || fail "case K: the host leave finished the game over a seated joiner (got $(cat "$OUT_K"))"
 [ "$(psqlq -c "select status from public.games where id = '$GK'")" = "waiting" ] || fail "case K: the game was finished"
 [ "$(psqlq -c "select count(*) from public.players where game_id = '$GK'")" = "1" ] || fail "case K: the joiner was lost"
+# ...and it is the HOST that was removed, not the joiner (a removal of the wrong seat would leave one seat and still pass the count)
+[ "$(psqlq -c "select exists (select 1 from public.players where id = '$JOINERK')")" = "t" ] || fail "case K: the joiner's seat is gone"
+[ "$(psqlq -c "select exists (select 1 from public.players where id = '$HOSTK')")" = "f" ] || fail "case K: the host's seat remains"
 
 # ---- Case L: a join vs a finish that is committing (the seat is never inserted into the finished game) --------------
 # The join handler reads the status and inserts in separate calls; the insert's BEFORE trigger re-checks the status under the
@@ -626,5 +629,33 @@ reap "$SPEC_PID" "spectate (case S)"
 reap "$HL_PID" "host leave (case S)"
 [ "$(tr -d '[:space:]' <"$OUT_S")" = "host_ended" ] || fail "case S: expected host_ended (nobody eligible once the spectate committed), got '$(cat "$OUT_S")'"
 [ "$(psqlq -c "select count(*) from public.players where id = '$SHOST'")" = "1" ] || fail "case S: the host's seat was deleted"
+
+# ---- Case T: a pending nominee's claim of host vs their own leave in flight --------------------------------------------
+# The leave records the nominee as a leaver under the games row lock and keeps it; /claim-host (claim_host_transfer) takes the
+# SAME lock, so the claim waits for the leave and then sees the recorded leave: it is refused and nobody becomes host.
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('$GT', 'lock test T', 'tok-$RUN-t', 'word_rush', 'active');
+insert into public.players (id, game_id, name) values ('$TOLD', '$GT', 'Old host'), ('$TNOM', '$GT', 'Nominee');
+update public.games set host_player_id = '$TOLD', pending_host_player_id = '$TNOM', pending_host_nominated_at = now() - interval '5 minutes' where id = '$GT';
+insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, roster)
+  values ('$TSESS', '$GT', 'individual', 'automatic', 1, 3, 60, array['$TOLD'::uuid, '$TNOM'::uuid]);
+SQL
+start_gate
+PGAPPNAME="$APP-leavet" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+  begin;
+  select public.word_rush_remove_player('$GT', '$TNOM');
+  select pg_advisory_xact_lock($GATE);
+  commit;" >/dev/null 2>&1 &
+LEAVET_PID=$!
+wait_for "the nominee's leave holds the games row (case T)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-leavet' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_T="$OUT_DIR/out_t"
+PGAPPNAME="$APP-claimt" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.claim_host_transfer('$GT', '$TNOM', 'claimed-token', null, now() - interval '60 seconds')" >"$OUT_T" 2>&1 &
+CLAIMT_PID=$!
+wait_blocked "the claim waits for the leave (the games row lock)" claimt leavet
+open_gate
+reap "$LEAVET_PID" "nominee leave (case T)"
+reap "$CLAIMT_PID" "claim (case T)"
+[ "$(tr -d '[:space:]' <"$OUT_T")" = "left" ] || fail "case T: a recorded leaver's claim was not refused (got '$(cat "$OUT_T")')"
+[ "$(psqlq -c "select host_token from public.games where id = '$GT'")" = "tok-$RUN-t" ] || fail "case T: the host token was swapped to a leaver"
 
 echo "ok"

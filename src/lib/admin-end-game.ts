@@ -262,6 +262,7 @@ export async function adminEndGame(
     // Word Rush's bookkeeping reads rows a replay deletes; a Two Truths round that a forced advance activated after the first
     // round close is closed and revealed by the tracked bookkeeping (retried by the sweep if it fails).
     trackBookkeeping: isWordRushGame(gameType) || isTwoTruthsGame(gameType),
+    onlyIfLive: true,
   })
   if (error) return { error: internalErrorMessage('admin-end-game', error), won: false }
 

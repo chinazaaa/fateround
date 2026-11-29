@@ -32,19 +32,33 @@ function memberOf(e: ts.Node): { name: string; receiver: ts.Expression } | null 
   return null
 }
 
-/** The initializer of the (first) variable declaration named like this identifier in its source file, if any. */
+/**
+ * The initializer of the variable this identifier REFERS to, resolved through its lexical scope: the nearest enclosing block (or
+ * file) that declares the name before the use, stopping at a function whose parameter shadows it. Two functions that declare the
+ * same name for different tables each resolve to their own declaration.
+ */
 function localInitializer(id: ts.Identifier): ts.Expression | undefined {
-  let found: ts.Expression | undefined
-  const visit = (n: ts.Node) => {
-    if (found) return
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === id.text && n.initializer) {
-      found = n.initializer
-      return
+  const declares = (statement: ts.Statement): ts.Expression | undefined | null => {
+    if (!ts.isVariableStatement(statement) || statement.getStart() >= id.getStart()) return null
+    for (const d of statement.declarationList.declarations) {
+      if (ts.isIdentifier(d.name) && d.name.text === id.text) return d.initializer
     }
-    ts.forEachChild(n, visit)
+    return null
   }
-  visit(id.getSourceFile())
-  return found
+  for (let n: ts.Node | undefined = id.parent; n; n = n.parent) {
+    if (ts.isFunctionLike(n) && n.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === id.text))
+      return undefined
+    if (ts.isBlock(n) || ts.isSourceFile(n) || ts.isModuleBlock(n)) {
+      // the latest declaration in this scope that precedes the use
+      let found: ts.Expression | undefined | null = null
+      for (const st of n.statements) {
+        const d = declares(st)
+        if (d !== null) found = d
+      }
+      if (found !== null) return found
+    }
+  }
+  return undefined
 }
 
 /** The calls of one method chain, outermost first, down to the receiver that is not itself a call (parentheses are seen through). */
@@ -207,6 +221,24 @@ describe('the scanner itself (self-checks on synthetic sources, through the same
     expect(
       scan("async function f() { const rows = supabase.from('games'); await rows.update(p).eq('id', x) }")
     ).toHaveLength(0)
+  })
+
+  it("a same-named builder in two functions resolves to each function's OWN declaration", () => {
+    const found = scan(
+      "async function a() { const rows = supabase.from('games'); await rows.update(p).eq('id', x) }\n" +
+        "async function b() { const rows = supabase.from('word_rush_sessions'); await rows.update(p).eq('game_id', gameId) }"
+    )
+    // only the Word Rush update is found, and it is rejected as unbound (the first declaration is not used for both)
+    expect(found).toHaveLength(1)
+    expect(found[0].fn).toBe('b')
+    expect(bindsSessionId(found[0])).toBe(false)
+    // ...and in the opposite order
+    const reversed = scan(
+      "async function b() { const rows = supabase.from('word_rush_sessions'); await rows.update(p).eq('game_id', gameId) }\n" +
+        "async function a() { const rows = supabase.from('games'); await rows.update(p).eq('id', x) }"
+    )
+    expect(reversed).toHaveLength(1)
+    expect(reversed[0].fn).toBe('b')
   })
 
   it('a PARENTHESIZED table argument is the same table: found and rejected as unbound', () => {

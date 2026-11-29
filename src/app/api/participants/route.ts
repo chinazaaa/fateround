@@ -235,13 +235,16 @@ export async function DELETE(req: NextRequest) {
             { status: 409 }
           )
         }
-        const left = await leaveWordRushPlayer(getSupabaseAdmin(), auth.id, linkedPlayer.id)
+        const left = await leaveWordRushPlayer(getSupabaseAdmin(), auth.id, linkedPlayer.id, { lobbyOnly: true })
         switch (left.status) {
           case 'deleted':
           case 'pending':
             return NextResponse.json({ success: true, ...(left.status === 'pending' ? { pending: true } : {}) })
           case 'participant_ambiguous':
             return NextResponse.json({ error: PARTICIPANT_AMBIGUOUS_MESSAGE }, { status: 409 })
+          case 'game_started':
+            // The same conflict every other game type answers once the game has started (decided in the database, under the lock).
+            return NextResponse.json({ error: 'Game has already started' }, { status: 409 })
           case 'session_changed':
           case 'game_finished':
           case 'host_ended':

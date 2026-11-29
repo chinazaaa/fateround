@@ -2329,14 +2329,19 @@ async function removePlayer(
         await resumeHostLeftBookkeeping(getSupabaseAdmin(), id, cleanup.finishedAt)
       }
     }
+    // The finish this request observed: the one a database answer returned (a host-alone end), else the one read with the
+    // game. The Word Rush seat deletion is bound to exactly it, so with neither known there is nothing to bind it to.
+    const observedFinish = observedFinishedAt ?? (game as { finished_at?: string | null }).finished_at ?? null
+    if (observedFinish === null && isWordRushGame((game as { game_type?: string }).game_type)) {
+      return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
+    }
     const pending = await completePendingFinishedLeave(
       getSupabaseAdmin(),
       (game as { game_type?: string }).game_type,
       id,
       playerId,
       player.name,
-      // The finish this request observed (read with the game): the Word Rush deletion is bound to exactly it.
-      (game as { finished_at?: string | null }).finished_at ?? null
+      observedFinish
     )
     if (pending) {
       if (pending.error) {
@@ -2606,11 +2611,12 @@ async function removePlayer(
         ctx.seatMayBeRemoved = false
         return NextResponse.json({ error: removal.error }, { status: 409 })
       }
-      if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
-      // The guarded delete refused, but whether the seat still exists could not be confirmed: neither retained nor gone.
+      // Whether the seat still exists could not be confirmed (after an error, or after a refusal): neither retained nor gone,
+      // so neither the removal error (which advises a retry) nor a retained answer is true.
       if (seat === 'unknown') {
         return NextResponse.json({ error: 'Could not confirm that you left the game' }, { status: 500 })
       }
+      if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
       if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
       return retainedLeaveResponse(ctx, id, playerId)
     }

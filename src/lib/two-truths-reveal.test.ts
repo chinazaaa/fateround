@@ -253,7 +253,7 @@ describe('revealFinishedTtlRounds limited to the rounds a database function conf
 })
 
 describe('a Two Truths round is activated through the locked database function only', () => {
-  const makeSupabase = (answer: { data: unknown; error: unknown }) => {
+  const makeSupabase = (answer: { data: unknown; error: unknown }, sessionsPlayed?: number) => {
     const rpcCalls: Array<{ fn: string; args: unknown }> = []
     const writes: string[] = []
     const table = (rows: unknown) => {
@@ -270,7 +270,13 @@ describe('a Two Truths round is activated through the locked database function o
     const supabase = {
       from: (t: string) =>
         t === 'games'
-          ? table({ id: 'ABCD', game_type: 'two_truths', status: 'active', current_round_number: 1 })
+          ? table({
+              id: 'ABCD',
+              game_type: 'two_truths',
+              status: 'active',
+              current_round_number: 1,
+              ...(sessionsPlayed === undefined ? {} : { sessions_played: sessionsPlayed }),
+            })
           : table([{ id: 'r1', game_id: 'ABCD', round_number: 1, status: 'pending', participant_ids: [] }]),
       rpc: async (fn: string, args: unknown) => {
         rpcCalls.push({ fn, args })
@@ -280,7 +286,13 @@ describe('a Two Truths round is activated through the locked database function o
     return { supabase, rpcCalls, writes }
   }
 
-  it('activates the pending pointer round through activate_ttl_round, naming the game, round and number', async () => {
+  it('passes the generation it read through to the locked function (a non-null generation is what its guard compares)', async () => {
+    const { supabase, rpcCalls } = makeSupabase({ data: { status: 'activated' }, error: null }, 7)
+    expect((await syncTwoTruthsGameState(supabase, 'ABCD')).code).toBe('synced_pointer')
+    expect(rpcCalls[0].args).toMatchObject({ p_sessions_played: 7 })
+  })
+
+  it('with no generation on the game row, activates the pending pointer round through activate_ttl_round, naming the game, round and number', async () => {
     const { supabase, rpcCalls, writes } = makeSupabase({ data: { status: 'activated' }, error: null })
     expect((await syncTwoTruthsGameState(supabase, 'ABCD')).code).toBe('synced_pointer')
     expect(rpcCalls).toEqual([

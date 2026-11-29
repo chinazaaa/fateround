@@ -204,7 +204,14 @@ function builder(table: string) {
     if (table === 'games' && failGamesSessionRead && selectedCols === 'session_started_at, sessions_played') {
       return { data: null, error: { message: 'read failed' } }
     }
-    let out = match().map((r) => ({ ...r }))
+    // A read returns only the columns it SELECTED (when they are plain column names): a query that stops selecting a column
+    // it relies on must fail its test instead of silently receiving the whole row.
+    const cols = selectedCols?.split(',').map((c) => c.trim())
+    const project = (r: Row): Row => {
+      if (!cols || cols.some((c) => !/^[a-z_]+$/.test(c))) return { ...r }
+      return Object.fromEntries(cols.map((c) => [c, r[c]]))
+    }
+    let out = match().map(project)
     // The roster read relies on the database ordering and limiting it; model both.
     if (orderBy) {
       const { col, asc } = orderBy

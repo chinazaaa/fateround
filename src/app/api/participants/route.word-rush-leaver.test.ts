@@ -14,15 +14,17 @@ const writes: string[] = []
 /** The filters of every participants delete: it must name the requested participant by id. */
 const deleted: Array<Record<string, unknown>> = []
 let failPlayers: 'link' | 'name' | false = false
-const leaves: Array<{ gameId: string; playerId: string }> = []
+const leaves: Array<{ gameId: string; playerId: string; opts?: unknown }> = []
+/** Every RPC, recorded apart from the direct row deletes. */
+const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = []
 let outcome: { status: string; [k: string]: unknown } = { status: 'deleted' }
 let gameType = 'word_rush'
 let divergedName = false
 let hostSeat = false
 vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/word-rush-server')>()),
-  leaveWordRushPlayer: async (_s: unknown, gameId: string, playerId: string) => {
-    leaves.push({ gameId, playerId })
+  leaveWordRushPlayer: async (_s: unknown, gameId: string, playerId: string, opts?: unknown) => {
+    leaves.push({ gameId, playerId, opts })
     return outcome
   },
 }))
@@ -67,7 +69,7 @@ const supabase = {
   // The pair delete is ONE database function (a failed seat delete rolls the participant delete back).
   rpc: async (name: string, args: Record<string, unknown>) => {
     writes.push(`rpc:${name}`)
-    if (name === 'delete_joiner_pair') deleted.push({ id: args.p_participant_id })
+    rpcCalls.push({ name, args })
     return { data: { status: 'deleted' }, error: pairError }
   },
 }
@@ -88,6 +90,7 @@ beforeEach(() => {
   pairError = null
   hostSeat = false
   deleted.length = 0
+  rpcCalls.length = 0
 })
 
 const call = () =>
@@ -103,7 +106,16 @@ describe('DELETE /api/participants on a Word Rush joiners game', () => {
   it('removes the linked seat through the leave function, with no direct row delete', async () => {
     const res = await call()
     expect(res.status).toBe(200)
-    expect(leaves).toEqual([{ gameId: 'ABCD', playerId: LEAVER }])
+    // A host-initiated removal: the database refuses it once the game has started (decided under the games row lock).
+    expect(leaves).toEqual([{ gameId: 'ABCD', playerId: LEAVER, opts: { lobbyOnly: true } }])
+    expect(writes).toEqual([])
+  })
+
+  it('a removal of a game that has started is the same 409 every other game type answers, and changes nothing', async () => {
+    outcome = { status: 'game_started' }
+    const res = await call()
+    expect(res.status).toBe(409)
+    expect(((await res.json()) as { error: string }).error).toBe('Game has already started')
     expect(writes).toEqual([])
   })
 
@@ -111,7 +123,7 @@ describe('DELETE /api/participants on a Word Rush joiners game', () => {
     divergedName = true
     const res = await call()
     expect(res.status).toBe(200)
-    expect(leaves).toEqual([{ gameId: 'ABCD', playerId: LEAVER }])
+    expect(leaves).toEqual([{ gameId: 'ABCD', playerId: LEAVER, opts: { lobbyOnly: true } }])
     expect(writes).toEqual([])
   })
 
@@ -156,8 +168,12 @@ describe('DELETE /api/participants on a Word Rush joiners game', () => {
     divergedName = true
     const res = await call()
     expect(res.status).toBe(200)
-    expect(deleted).toEqual([expect.objectContaining({ id: PARTICIPANT_ID })])
-    expect(deleted[0]).not.toHaveProperty('name')
+    // The pair goes through ONE database function naming both the participant and its seat; no direct participant delete.
+    expect(rpcCalls.filter((c) => c.name === 'delete_joiner_pair')).toEqual([
+      { name: 'delete_joiner_pair', args: expect.objectContaining({ p_participant_id: PARTICIPANT_ID }) },
+    ])
+    expect(rpcCalls[0].args).toEqual(expect.objectContaining({ p_player_id: LEAVER }))
+    expect(deleted).toEqual([])
   })
 
   it('the host seat is not removed as an ordinary participant (a host leave is not performed here)', async () => {
