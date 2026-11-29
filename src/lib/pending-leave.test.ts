@@ -285,6 +285,22 @@ describe('completePendingFinishedLeave: Word Rush (a player who LEFT a finished 
     ])
   })
 
+  it('carries the finish the caller observed, so the database deletes only for exactly that finish', async () => {
+    rpcCalls.length = 0
+    await completePendingFinishedLeave(
+      client({ data: { status: 'deleted' } }),
+      'word_rush',
+      'G',
+      'a',
+      'Ann',
+      '2026-01-01T00:00:00.000Z'
+    )
+    expect(rpcCalls[0].args).toMatchObject({ p_session_id: 'S-1', p_finished_at: '2026-01-01T00:00:00.000Z' })
+    rpcCalls.length = 0
+    await completePendingFinishedLeave(client({ data: { status: 'deleted' } }), 'word_rush', 'G', 'a', 'Ann')
+    expect(rpcCalls[0].args).not.toHaveProperty('p_finished_at')
+  })
+
   it('a due deletion (the database deleted the seat) completes the leave', async () => {
     expect(
       await completePendingFinishedLeave(client({ data: { status: 'deleted' } }), 'word_rush', 'G', 'a', 'Ann')

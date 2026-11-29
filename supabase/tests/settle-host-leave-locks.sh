@@ -50,6 +50,10 @@
 # the insert holds on it, so the removal waits for the insert and then COUNTS it (`participant_ambiguous`, nothing deleted)
 # instead of counting one participant and deleting both.
 #
+# Case S (the only successor sits out vs the host leaving): the host-leave decision LOCKS the successor, so a spectate update of
+# that player that is in flight makes the leave WAIT, and the leave then sees nobody eligible and ends the game with the host's
+# seat intact (instead of deleting the seat and finishing without it afterwards).
+#
 # Case I (Two Truths activation vs the finish): the finish waits for a committing activation; afterwards no round can be
 # activated in the finished game.
 #
@@ -69,9 +73,9 @@ psqlq() { psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
 APP="shl-$RUN"
 GATE=$(( ((0x${RUN} * 131 + $$) % 2000000000) + 1 ))
-GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GF="SHF$RUN"; GG="SHG$RUN"; GH="SHH$RUN"; GI="SHI$RUN"; GJ="SHJ$RUN"; GK="SHK$RUN"; GM="SHM$RUN"; GN="SHN$RUN"; GP="SHP$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GR="SHR$RUN"
+GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GF="SHF$RUN"; GG="SHG$RUN"; GH="SHH$RUN"; GI="SHI$RUN"; GJ="SHJ$RUN"; GK="SHK$RUN"; GM="SHM$RUN"; GN="SHN$RUN"; GP="SHP$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GR="SHR$RUN"; GS="SHS$RUN"
 new_uuid() { psqlq -c "select gen_random_uuid()"; }
-HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; TTHOST="$(new_uuid)"; TTSUB="$(new_uuid)"; WRSEAT="$(new_uuid)"; WRKEEP="$(new_uuid)"; WRSESS="$(new_uuid)"; WRSESS2="$(new_uuid)"; RND1="$(new_uuid)"; RND2="$(new_uuid)"; RND3="$(new_uuid)"; RND4="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; WRSEAT2="$(new_uuid)"; WRSEAT3="$(new_uuid)"; WRSEAT4="$(new_uuid)"; WRSEAT5="$(new_uuid)"; WRKEEP2="$(new_uuid)"; WRKEEP3="$(new_uuid)"; WRSESS3="$(new_uuid)"; WRSESS4="$(new_uuid)"; WRSESS5="$(new_uuid)"; HOSTM="$(new_uuid)"; WRSEAT6="$(new_uuid)"; WRKEEP4="$(new_uuid)"; WRKEEP5="$(new_uuid)"; WRSESS6="$(new_uuid)"; JOINERM="$(new_uuid)"; QSEAT="$(new_uuid)"; RSEAT="$(new_uuid)"
+HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; TTHOST="$(new_uuid)"; TTSUB="$(new_uuid)"; WRSEAT="$(new_uuid)"; WRKEEP="$(new_uuid)"; WRSESS="$(new_uuid)"; WRSESS2="$(new_uuid)"; RND1="$(new_uuid)"; RND2="$(new_uuid)"; RND3="$(new_uuid)"; RND4="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; WRSEAT2="$(new_uuid)"; WRSEAT3="$(new_uuid)"; WRSEAT4="$(new_uuid)"; WRSEAT5="$(new_uuid)"; WRKEEP2="$(new_uuid)"; WRKEEP3="$(new_uuid)"; WRSESS3="$(new_uuid)"; WRSESS4="$(new_uuid)"; WRSESS5="$(new_uuid)"; HOSTM="$(new_uuid)"; WRSEAT6="$(new_uuid)"; WRKEEP4="$(new_uuid)"; WRKEEP5="$(new_uuid)"; WRSESS6="$(new_uuid)"; JOINERM="$(new_uuid)"; QSEAT="$(new_uuid)"; RSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"
 WORKERS=()
 # Every worker's output lives in ONE run-specific directory that cleanup removes (no temp files are left behind).
 OUT_DIR="$(mktemp -d)"
@@ -79,7 +83,7 @@ OUT_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GF', '$GG', '$GH', '$GI', '$GJ', '$GK', '$GL', '$GM', '$GN', '$GP', '$GQ', '$GR')" >/dev/null 2>&1 || true
+  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GF', '$GG', '$GH', '$GI', '$GJ', '$GK', '$GL', '$GM', '$GN', '$GP', '$GQ', '$GR', '$GS')" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -335,7 +339,8 @@ reap "$LEAVE1_PID" "first leave (case H)"
 reap "$LEAVE2_PID" "second leave (case H)"
 [ "$(tr -d '[:space:]' <"$OUT_H")" = "left" ] || fail "case H: expected left, got '$(cat "$OUT_H")'"
 [ "$(psqlq -c "select roster::text from public.word_rush_sessions where id = '$WRSESS2'")" = "{$WRKEEP2}" ] || fail "case H: a leaver is still on the roster (a write was lost)"
-[ "$(psqlq -c "select cardinality(leavers) from public.word_rush_sessions where id = '$WRSESS2'")" = "2" ] || fail "case H: a leaver was not recorded (a write was lost)"
+# BOTH ids, exactly once each (a duplicate of one and a missing other would still have two entries).
+[ "$(psqlq -c "select (select array_agg(x order by x) from unnest(leavers) x)::text from public.word_rush_sessions where id = '$WRSESS2'")" = "$(psqlq -c "select (select array_agg(x order by x) from unnest(array['$WRSEAT2'::uuid, '$WRSEAT3'::uuid]) x)::text")" ] || fail "case H: a leaver was not recorded exactly once (a write was lost or duplicated)"
 
 # ---- Case M: a Word Rush host leave vs a join in flight -------------------------------------------------------------
 psqlq <<SQL
@@ -594,5 +599,29 @@ SQL
 }
 participant_race Q "$GQ" "$QSEAT" "select public.remove_player_if_game_open('$GQ', '$QSEAT', 'Dup')->>'status'"
 participant_race R "$GR" "$RSEAT" "select public.word_rush_remove_player('$GR', '$RSEAT')->>'status'"
+
+# ---- Case S: the only successor sits out (spectate) vs the host leaving ------------------------------------------------
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('$GS', 'lock test S', 'tok-$RUN-s', 'trivia', 'active');
+insert into public.players (id, game_id, name, joined_at) values ('$SHOST', '$GS', 'Host', now() - interval '2 minutes'), ('$SSUCC', '$GS', 'Succ', now() - interval '1 minute');
+update public.games set host_player_id = '$SHOST' where id = '$GS';
+SQL
+start_gate
+PGAPPNAME="$APP-spec" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+  begin;
+  update public.players set spectator = true where id = '$SSUCC';
+  select pg_advisory_xact_lock($GATE);
+  commit;" >/dev/null 2>&1 &
+SPEC_PID=$!
+wait_for "the spectate holds its uncommitted update (case S)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-spec' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_S="$OUT_DIR/out_s"
+PGAPPNAME="$APP-hostleave" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GS', '$SHOST', p_host_leave => true, p_sessions_played => (select sessions_played from public.games where id = '$GS'))->>'status'" >"$OUT_S" 2>&1 &
+HL_PID=$!
+wait_blocked "the host leave waits for the successor's spectate update (the successor lock)" hostleave spec
+open_gate
+reap "$SPEC_PID" "spectate (case S)"
+reap "$HL_PID" "host leave (case S)"
+[ "$(tr -d '[:space:]' <"$OUT_S")" = "host_ended" ] || fail "case S: expected host_ended (nobody eligible once the spectate committed), got '$(cat "$OUT_S")'"
+[ "$(psqlq -c "select count(*) from public.players where id = '$SHOST'")" = "1" ] || fail "case S: the host's seat was deleted"
 
 echo "ok"

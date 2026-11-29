@@ -226,7 +226,10 @@ begin
 
   if v_game.status = 'finished' then
     if v_game.result_reason = 'host_ended' then
-      return jsonb_build_object('status', 'finished', 'finished_now', false, 'finished_at', v_game.finished_at);
+      -- `generation_matches`: the finish is one of the generation the caller inspected (a later generation's finish is not the
+      -- caller's to clean up or to resume; one of the same generation is, even after a Start moved session_started_at).
+      return jsonb_build_object('status', 'finished', 'finished_now', false, 'finished_at', v_game.finished_at,
+        'generation_matches', v_game.sessions_played is not distinct from p_sessions_played);
     end if;
     -- Finished for another reason: the caller must not remove the host's seat from a finished result.
     return jsonb_build_object('status', 'continue', 'game_status', v_game.status);
@@ -308,6 +311,34 @@ $$;
 
 revoke execute on function public.claim_finish_bookkeeping(text, integer, uuid, timestamptz) from public, anon, authenticated;
 grant execute on function public.claim_finish_bookkeeping(text, integer, uuid, timestamptz) to service_role;
+
+-- The oldest ELIGIBLE successor of a leaving host (same game, not a bot, not a spectator, not already recorded as having left),
+-- LOCKED (FOR NO KEY UPDATE) until the calling transaction ends, or NULL when there is none. A host-alone decision is only
+-- sound if it cannot be undone before it is acted on: a successor who sits out (`/api/players/spectate` updates the player row
+-- without the games lock) waits for this transaction, or has already committed and is not returned. Callers decide "alone"
+-- with it (`is null`) and, when a successor is locked, hand over in the SAME transaction as the host's seat deletion.
+create or replace function public.lock_host_successor(p_game_id text, p_excluded uuid)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id uuid;
+begin
+  select id into v_id
+    from public.players
+    where game_id = upper(p_game_id) and is_bot = false and spectator = false and id <> p_excluded
+      and not exists (select 1 from public.word_rush_sessions s where s.game_id = upper(p_game_id) and players.id = any (s.leavers))
+    order by joined_at, id
+    limit 1
+    for no key update;
+  return v_id;
+end;
+$$;
+
+revoke execute on function public.lock_host_successor(text, uuid) from public, anon, authenticated;
+grant execute on function public.lock_host_successor(text, uuid) to service_role;
 
 -- A seat is never inserted into a game that a HOST LEAVE has finished (result_reason 'host_ended'), decided under the games
 -- row lock: the join handler reads the status and inserts in separate calls, so a host-alone finish (settle_host_leave /
@@ -397,10 +428,7 @@ begin
   end if;
   if p_host_leave and v_game.status in ('waiting', 'active') and v_game.host_player_id = p_player_id
      and v_game.sessions_played is not distinct from p_sessions_played
-     and not exists (
-       select 1 from public.players
-       where game_id = v_game.id and is_bot = false and spectator = false and id <> p_player_id
-     ) then
+     and public.lock_host_successor(v_game.id, p_player_id) is null then
     -- clock_timestamp(): the finish happens NOW, not when this transaction started (it may have waited for the lock).
     v_now := clock_timestamp();
     update public.games
@@ -447,6 +475,14 @@ begin
     else
       delete from public.participants where id = any (coalesce(v_name_ids, '{}'::uuid[]));
     end if;
+  end if;
+  -- A leaving HOST whose successor was locked above hands over in THIS transaction (the locked successor cannot sit out before
+  -- it commits), so the seat deletion and the nomination cannot be split by a successor who spectates in between. The caller's
+  -- own settlement afterwards finds a nominee in place and only releases what is left.
+  if p_host_leave and v_deleted > 0 and v_game.host_player_id = p_player_id
+     and v_game.sessions_played is not distinct from p_sessions_played then
+    perform public.settle_host_leave(v_game.id, p_player_id, v_game.host_user_id, v_game.session_started_at,
+                                     v_game.sessions_played, coalesce(p_track_bookkeeping, true));
   end if;
   return jsonb_build_object('status', 'deleted');
 end;
@@ -677,7 +713,11 @@ create or replace function public.word_rush_remove_player(
   -- indexes, so a runner that was paused across a replay must not complete, on the new session's record, what it decided for
   -- the old one: a mismatch answers `session_changed` before anything is read or written (the new record is left to the runner
   -- that reconciles it). NULL: no binding (the leave stage, whose caller has no session yet).
-  p_session_id uuid default null
+  p_session_id uuid default null,
+  -- The FINISH (games.finished_at) the caller observed when it chose the finished-game completion. The delete stage then proceeds
+  -- only if the game is still finished with exactly that finished_at (a replay that finished again, or reopened, is another
+  -- finish and answers `session_changed`), compared under the games row lock before the seat or its record is touched.
+  p_finished_at timestamptz default null
 )
 returns jsonb
 language plpgsql
@@ -709,6 +749,9 @@ begin
   select * into v_session from public.word_rush_sessions where game_id = v_game.id for update;
   v_has_session := found;
   if p_session_id is not null and (not v_has_session or v_session.id <> p_session_id) then
+    return jsonb_build_object('status', 'session_changed');
+  end if;
+  if p_finished_at is not null and (v_game.status <> 'finished' or v_game.finished_at is distinct from p_finished_at) then
     return jsonb_build_object('status', 'session_changed');
   end if;
   v_in_leavers := v_has_session and p_player_id = any (v_session.leavers);
@@ -753,12 +796,8 @@ begin
     end if;
     if p_host_leave and v_game.status in ('waiting', 'active') and v_game.host_player_id = p_player_id
        and v_game.sessions_played is not distinct from p_sessions_played
-       and not exists (
-         select 1 from public.players
-         where game_id = v_game.id and is_bot = false and spectator = false and id <> p_player_id
-           -- a player who has already LEFT (recorded, seat awaiting its delete) is not a successor
-           and not (id = any (coalesce(v_session.leavers, '{}'::uuid[])))
-       ) then
+       -- (a player who has already LEFT, seat awaiting its delete, is not a successor; the successor found is LOCKED)
+       and public.lock_host_successor(v_game.id, p_player_id) is null then
       v_now := clock_timestamp();
       update public.games
         set status = 'finished',
@@ -784,8 +823,12 @@ begin
               else prompt_setter_player_id
             end,
             leavers = case when p_player_id = any (leavers) then leavers else array_append(leavers, p_player_id) end,
+            -- A recorded handoff keeps the generation it was recorded for until the delete stage settles it: the first writer wins,
+            -- and a leave from ANOTHER generation (a stale request) records nothing (it never replaces an entry).
             leaver_handoffs = case
-              when p_host_leave then leaver_handoffs || jsonb_build_object(p_player_id::text, jsonb_build_object(
+              when p_host_leave and not (leaver_handoffs ? p_player_id::text)
+                   and p_sessions_played is not distinct from v_game.sessions_played
+                then leaver_handoffs || jsonb_build_object(p_player_id::text, jsonb_build_object(
                 'session_started_at', p_session_started_at, 'sessions_played', p_sessions_played))
               else leaver_handoffs
             end,
@@ -815,11 +858,7 @@ begin
   if p_stage = 'delete' and v_has_session and v_session.leaver_handoffs ? p_player_id::text
      and v_game.status in ('waiting', 'active') and v_game.host_player_id = p_player_id
      and v_game.sessions_played is not distinct from nullif(v_session.leaver_handoffs -> p_player_id::text ->> 'sessions_played', '')::integer
-     and not exists (
-       select 1 from public.players
-       where game_id = v_game.id and is_bot = false and spectator = false and id <> p_player_id
-         and not (id = any (coalesce(v_session.leavers, '{}'::uuid[])))
-     ) then
+     and public.lock_host_successor(v_game.id, p_player_id) is null then
     v_now := clock_timestamp();
     update public.games
       set status = 'finished', finished_at = v_now, result_reason = 'host_ended', pending_host_player_id = null,
@@ -844,7 +883,9 @@ begin
   -- (the BEFORE DELETE trigger has already dropped the player from the roster and the leavers list)
   -- A departing host's handoff is settled in THIS transaction (against the then-current row), so the seat deletion and the
   -- handoff cannot be separated by a crash.
-  if v_has_session and v_session.leaver_handoffs ? p_player_id::text then
+  -- (An entry of ANOTHER generation than the game's current one is stale: that session is gone, so it is dropped unsettled.)
+  if v_has_session and v_session.leaver_handoffs ? p_player_id::text
+     and nullif(v_session.leaver_handoffs -> p_player_id::text ->> 'sessions_played', '')::integer is not distinct from v_game.sessions_played then
     v_settled := public.settle_host_leave(
       v_game.id,
       p_player_id,
@@ -853,6 +894,8 @@ begin
       nullif(v_session.leaver_handoffs -> p_player_id::text ->> 'sessions_played', '')::integer,
       true
     );
+  end if;
+  if v_has_session and v_session.leaver_handoffs ? p_player_id::text then
     update public.word_rush_sessions set leaver_handoffs = leaver_handoffs - p_player_id::text where id = v_session.id;
   end if;
   -- A recorded leave whose seat was already gone (the delete trigger did not run) is retired here, so the session never lists
@@ -865,11 +908,155 @@ begin
 end;
 $$;
 
-revoke execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid) from public, anon, authenticated;
-grant execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid) to service_role;
+revoke execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz) from public, anon, authenticated;
+grant execute on function public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz) to service_role;
 
 
 
+
+-- Word Rush answers are admitted against the RECORDED departures, in the same transaction that writes them.
+--
+-- A player who has LEFT keeps their seat (off the roster, recorded in session.leavers) until the leave is completed, and a request
+-- that read the team rows before the leave committed could still pass its team check and score. Both answer functions therefore
+-- take the session row lock (the leave takes it too, so admission and a leave serialise), refuse a recorded leaver, and only then
+-- write: a team answer claims the current prompt and inserts the answer in ONE transaction, so a refused answer never advances the
+-- prompt and a failed insert rolls the claim back. Statuses: recorded | prompt_taken | left | session_changed.
+create or replace function public.word_rush_record_team_answer(
+  p_game_id text,
+  p_session_id uuid,
+  p_player_id uuid,
+  p_turn_index integer,
+  p_prompt_index integer,
+  p_round integer,
+  p_team integer,
+  p_start_letter text,
+  p_end_letter text,
+  p_text text,
+  p_next_phase text,
+  p_next_start_letter text,
+  p_next_end_letter text,
+  p_next_used_pairs text[],
+  p_status_message text
+)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_session public.word_rush_sessions%rowtype;
+begin
+  select * into v_session from public.word_rush_sessions
+    where game_id = upper(p_game_id) and id = p_session_id
+    for update;
+  if not found then
+    return 'session_changed';
+  end if;
+  if v_session.status = 'finished' or v_session.phase is distinct from 'playing'
+     or v_session.turn_index is distinct from p_turn_index or v_session.prompt_index is distinct from p_prompt_index then
+    return 'prompt_taken';
+  end if;
+  if p_player_id = any (v_session.leavers) or not exists (
+       select 1 from public.players where id = p_player_id and game_id = upper(p_game_id)) then
+    return 'left';
+  end if;
+  update public.word_rush_sessions
+    set phase = p_next_phase,
+        prompt_index = p_prompt_index + 1,
+        start_letter = p_next_start_letter,
+        end_letter = p_next_end_letter,
+        used_pairs = p_next_used_pairs,
+        status_message = p_status_message,
+        updated_at = clock_timestamp()
+    where id = v_session.id;
+  insert into public.word_rush_answers (
+    game_id, turn_index, round, team, team_turn_index, prompt_index, start_letter, end_letter, player_id, text, correct
+  ) values (
+    upper(p_game_id), p_turn_index, p_round, p_team, p_turn_index, p_prompt_index, p_start_letter, p_end_letter,
+    p_player_id, p_text, true
+  );
+  return 'recorded';
+end;
+$$;
+
+revoke execute on function public.word_rush_record_team_answer(text, uuid, uuid, integer, integer, integer, integer, text, text, text, text, text, text, text[], text) from public, anon, authenticated;
+grant execute on function public.word_rush_record_team_answer(text, uuid, uuid, integer, integer, integer, integer, text, text, text, text, text, text, text[], text) to service_role;
+
+-- The individual-mode admission (20261202400000) with the same departure check (a recorded leaver's answer is refused: `left`) and
+-- bound to the SESSION the caller inspected (a replay reuses the game id and can reuse turn / prompt indexes). The old,
+-- session-unaware signature is dropped so no caller can reach the unbound form.
+drop function if exists public.word_rush_record_individual_answer(text, uuid, integer, integer, integer, integer, text, text, text, integer);
+create or replace function public.word_rush_record_individual_answer(
+  p_game_id text,
+  p_player_id uuid,
+  p_turn_index integer,
+  p_prompt_index integer,
+  p_round integer,
+  p_team integer,
+  p_start_letter text,
+  p_end_letter text,
+  p_text text,
+  p_points integer,
+  p_session_id uuid
+)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_phase text;
+  v_status text;
+  v_turn integer;
+  v_prompt integer;
+  v_leavers uuid[];
+  v_rows integer;
+begin
+  select phase, status, turn_index, prompt_index, leavers into v_phase, v_status, v_turn, v_prompt, v_leavers
+  from public.word_rush_sessions
+  where game_id = p_game_id and id = p_session_id
+  for share;
+
+  if not found or v_status = 'finished' or v_phase is distinct from 'playing'
+     or v_turn is distinct from p_turn_index or v_prompt is distinct from p_prompt_index then
+    return 'round_closed';
+  end if;
+  if p_player_id = any (v_leavers) then
+    return 'left';
+  end if;
+
+  update public.word_rush_answers
+  set round = p_round, team = p_team, team_turn_index = null, prompt_index = p_prompt_index,
+      start_letter = p_start_letter, end_letter = p_end_letter, text = p_text, correct = true
+  where game_id = p_game_id and turn_index = p_turn_index and player_id = p_player_id
+    and prompt_index = p_prompt_index and correct = false;
+  get diagnostics v_rows = row_count;
+
+  if v_rows = 0 then
+    insert into public.word_rush_answers (
+      game_id, turn_index, round, team, team_turn_index, prompt_index,
+      start_letter, end_letter, player_id, text, correct
+    ) values (
+      p_game_id, p_turn_index, p_round, p_team, null, p_prompt_index,
+      p_start_letter, p_end_letter, p_player_id, p_text, true
+    )
+    on conflict (game_id, turn_index, player_id, prompt_index) do nothing;
+    get diagnostics v_rows = row_count;
+    if v_rows = 0 then
+      return 'already_correct';
+    end if;
+  end if;
+
+  update public.word_rush_players
+  set score = score + p_points
+  where game_id = p_game_id and player_id = p_player_id;
+
+  return 'recorded';
+end;
+$$;
+
+revoke execute on function public.word_rush_record_individual_answer(text, uuid, integer, integer, integer, integer, text, text, text, integer, uuid) from public, anon, authenticated;
+grant execute on function public.word_rush_record_individual_answer(text, uuid, integer, integer, integer, integer, text, text, text, integer, uuid) to service_role;
 
 -- Two Truths: activate a pending round (and move the game's round pointer) only while the game is ACTIVE, under the games
 -- row lock. The finish cleanup (finish_rounds_of_finished_session) takes the same lock and requires a finished game, so

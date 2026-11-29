@@ -202,6 +202,30 @@ export async function completeHostLeftCleanup(
   }
 }
 
+/**
+ * The round cleanup of a finished Two Truths game, bound to exactly `finishedAt` (nothing happens when the game is not that
+ * finished session any more). Run as a step of the tracked bookkeeping, so a failure keeps the marker and the cron sweep retries
+ * it without any request: an admin end whose second round close failed owes it durably.
+ */
+export async function completeFinishedRoundsCleanup(
+  supabase: SupabaseClient,
+  gameId: string,
+  finishedAt: string
+): Promise<{ error: string | null }> {
+  const { data: game, error } = await supabase
+    .from('games')
+    .select('status, game_type, finished_at')
+    .eq('id', gameId)
+    .maybeSingle()
+  if (error) return { error: internalErrorMessage('admin-end-game', error) }
+  if (game?.status !== 'finished' || !game.finished_at) return { error: null }
+  if (Date.parse(game.finished_at) !== Date.parse(finishedAt)) return { error: null }
+  const gameType = parseGameType(game.game_type)
+  if (!isTwoTruthsGame(gameType)) return { error: null }
+  const rounds = await finishGameRounds(supabase, gameId, gameType, finishedAt, finishedAt)
+  return { error: rounds.error }
+}
+
 export async function adminEndGame(
   supabase: SupabaseClient,
   game: AdminGameToEnd,
@@ -233,7 +257,9 @@ export async function adminEndGame(
   // durable and recoverable (see markGameFinished's `trackBookkeeping`) on this path too.
   const { error, won } = await markGameFinished(supabase, gameId, now, {
     onlyIfActive,
-    trackBookkeeping: isWordRushGame(gameType),
+    // Word Rush's bookkeeping reads rows a replay deletes; a Two Truths round that a forced advance activated after the first
+    // round close is closed and revealed by the tracked bookkeeping (retried by the sweep if it fails).
+    trackBookkeeping: isWordRushGame(gameType) || isTwoTruthsGame(gameType),
   })
   if (error) return { error: internalErrorMessage('admin-end-game', error), won: false }
 
@@ -260,9 +286,13 @@ export async function adminEndGame(
   // operator and the finish-bound cleanup (Play Again, a repeat) repairs it.
   // Bound to the finish THIS request wrote (finished_at = now): Play Again may already have reopened the game, and a replay's
   // own rounds are never closed (or revealed) by this pass.
-  const after = await finishGameRounds(supabase, gameId, gameType, now, now)
-  if (after.error)
-    console.error(`admin-end-game: closing the rounds after the finish failed for ${gameId}`, after.error)
+  // Two Truths owes it durably (the tracked bookkeeping above ran it and keeps the marker for a retry if it failed); every other
+  // game closes its rounds once more here, best-effort.
+  if (!isTwoTruthsGame(gameType)) {
+    const after = await finishGameRounds(supabase, gameId, gameType, now, now)
+    if (after.error)
+      console.error(`admin-end-game: closing the rounds after the finish failed for ${gameId}`, after.error)
+  }
   return { error: null, won: true }
 }
 

@@ -32,10 +32,15 @@ const hostLeftCleanup = vi.hoisted(() => ({
     error: string | null
   },
 }))
+const roundsCleanup = vi.hoisted(() => ({ calls: [] as unknown[][], error: null as string | null }))
 vi.mock('@/lib/admin-end-game', () => ({
   completeHostLeftCleanup: async (...args: unknown[]) => {
     hostLeftCleanup.calls.push(args.slice(1))
     return hostLeftCleanup.result
+  },
+  completeFinishedRoundsCleanup: async (...args: unknown[]) => {
+    roundsCleanup.calls.push(args.slice(1))
+    return { error: roundsCleanup.error }
   },
 }))
 
@@ -175,7 +180,11 @@ describe('runPostFinishBookkeeping (the bookkeeping owed to a finish a database 
   it('a tracked finish runs it under the durable lease (claims the marker), not directly', async () => {
     const rpc = vi.fn().mockResolvedValue({ data: null, error: null })
     await runPostFinishBookkeeping({ rpc, from: vi.fn() } as never, 'GAME', '2026-01-01T00:00:00.000Z', true)
-    expect(rpc).toHaveBeenCalledWith('claim_finish_bookkeeping', expect.objectContaining({ p_game_id: 'GAME' }))
+    // ...bound to the finish the caller committed (never to a later finish's marker).
+    expect(rpc).toHaveBeenCalledWith(
+      'claim_finish_bookkeeping',
+      expect.objectContaining({ p_game_id: 'GAME', p_expected_finished_at: '2026-01-01T00:00:00.000Z' })
+    )
     expect(award).not.toHaveBeenCalled()
   })
 })
@@ -207,8 +216,26 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     return { supabase: { from: () => b, rpc } as never, payloads, rpcCalls, inFilters }
   }
 
+  it('a failing round cleanup (the admin end of a Two Truths game) keeps the marker for a retry', async () => {
+    roundsCleanup.error = 'reveal failed'
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const failing = makeTracked({
+        claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 },
+        fail_finish_bookkeeping: 'retry',
+      })
+      expect((await recoverFinishBookkeeping(failing.supabase, 'GAME')).state).toBe('retry')
+      expect(failing.rpcCalls.map(([fn]) => fn)).not.toContain('complete_finish_bookkeeping')
+    } finally {
+      log.mockRestore()
+      roundsCleanup.error = null
+    }
+  })
+
   it('a tracked run also performs the host-left cleanup of ITS finish, and a failing cleanup keeps the marker for a retry', async () => {
     hostLeftCleanup.calls.length = 0
+    roundsCleanup.calls.length = 0
+    roundsCleanup.error = null
     hostLeftCleanup.result = { finished: true, hostEnded: true, error: null }
     const ok = makeTracked({
       claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 },
@@ -216,6 +243,7 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     })
     expect((await recoverFinishBookkeeping(ok.supabase, 'GAME')).state).toBe('done')
     expect(hostLeftCleanup.calls).toEqual([['GAME', { finishedAt: '2026-01-01T00:00:00.000Z' }]])
+    expect(roundsCleanup.calls).toEqual([['GAME', '2026-01-01T00:00:00.000Z']])
 
     hostLeftCleanup.result = { finished: true, hostEnded: true, error: 'reveal failed' }
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})

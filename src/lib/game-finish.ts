@@ -125,8 +125,10 @@ export async function runFinishSideEffects(
   if (leaseOwner) {
     if (proceed && !(await proceed())) return { ok: false, lostLease: true, stepFailed: !ok }
     try {
-      const { completeHostLeftCleanup } = await import('@/lib/admin-end-game')
-      const cleanup = await completeHostLeftCleanup(supabase, gameId, { finishedAt })
+      const { completeHostLeftCleanup, completeFinishedRoundsCleanup } = await import('@/lib/admin-end-game')
+      const hostLeft = await completeHostLeftCleanup(supabase, gameId, { finishedAt })
+      // (a Two Truths finish of any other reason owes its round close / reveal the same way)
+      const cleanup = hostLeft.error ? hostLeft : await completeFinishedRoundsCleanup(supabase, gameId, finishedAt)
       if (cleanup.error) {
         ok = false
         console.error(`host-left cleanup failed for game ${gameId}`, cleanup.error)
@@ -297,7 +299,8 @@ export async function runPostFinishBookkeeping(
   finishedAt: string,
   trackBookkeeping: boolean
 ): Promise<FinishBookkeepingState | undefined> {
-  if (trackBookkeeping) return (await recoverFinishBookkeeping(supabase, gameId)).state
+  // Bound to the finish this caller committed: a stalled request must never claim the marker of a LATER finish.
+  if (trackBookkeeping) return (await recoverFinishBookkeeping(supabase, gameId, finishedAt)).state
   await runFinishSideEffects(supabase, gameId, finishedAt)
   return undefined
 }

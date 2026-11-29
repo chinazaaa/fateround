@@ -145,6 +145,12 @@ let failLinkageClear = false
 let removalCalls = 0
 let tables: Record<string, Row[]> = {}
 
+/** The same-name participants of a game that no seat is linked to (the only ones a name fallback may count or delete). */
+function nameCandidates(gameId: string, name: string): Row[] {
+  const linked = new Set(tables.players.map((p) => p.participant_id).filter(Boolean))
+  return (tables.participants ?? []).filter((r) => r.game_id === gameId && r.name === name && !linked.has(r.id))
+}
+
 /** Deleting players models ON DELETE SET NULL for the games columns that reference them. */
 function deletePlayers(ids: unknown[]) {
   tables.players = tables.players.filter((p) => !ids.includes(p.id))
@@ -265,6 +271,7 @@ let deleteCommitsButErrors = false
 let removeArgs: Array<Record<string, unknown>> = []
 /** The seats the Word Rush delete stage was asked about. */
 let removeWordRushDeletes: string[] = []
+let removeWordRushArgs: Array<Record<string, unknown>> = []
 /** What word_rush_remove_player (stage `delete`) answers. */
 let wordRushDeleteAnswer: { status: string } = { status: 'game_finished' }
 /** The participant name each ACCEPTED removal deleted together with the seat (joiners mode). */
@@ -361,7 +368,12 @@ function endModel(a: {
   if (!g) return { status: 'game_missing' }
   if (g.status === 'finished') {
     return g.result_reason === 'host_ended'
-      ? { status: 'finished', finished_now: false, finished_at: g.finished_at }
+      ? {
+          status: 'finished',
+          finished_now: false,
+          finished_at: g.finished_at,
+          generation_matches: g.sessions_played === a.p_sessions_played,
+        }
       : { status: 'continue', game_status: g.status }
   }
   const eligible = tables.players.some(
@@ -442,7 +454,7 @@ async function rpc(name: string, args: Record<string, unknown>) {
       a.p_participant_name !== undefined &&
       seatToRemove &&
       !seatToRemove.participant_id &&
-      (tables.participants ?? []).filter((r) => r.game_id === g.id && r.name === a.p_participant_name).length > 1
+      nameCandidates(g.id as string, a.p_participant_name).length > 1
     ) {
       return { data: { status: 'participant_ambiguous' }, error: null }
     }
@@ -453,9 +465,9 @@ async function rpc(name: string, args: Record<string, unknown>) {
     if (a.p_participant_name !== undefined && seat) {
       participantDeletes.push(a.p_participant_name)
       const pid = seat.participant_id
-      tables.participants = (tables.participants ?? []).filter((r) =>
-        pid ? r.id !== pid : !(r.game_id === g.id && r.name === a.p_participant_name)
-      )
+      // (the SQL's candidate set: same-name participants that NO seat references; an own link takes precedence)
+      const doomed = pid ? [pid] : nameCandidates(g.id as string, a.p_participant_name).map((r) => r.id)
+      tables.participants = (tables.participants ?? []).filter((r) => !doomed.includes(r.id))
     }
     // Only the matched seat of THIS game goes (the SQL filters by game id and player id); an absent seat deletes nothing,
     // runs no commit hook and still answers `deleted` (idempotent).
@@ -468,8 +480,20 @@ async function rpc(name: string, args: Record<string, unknown>) {
   }
   if (name === 'word_rush_remove_player') {
     // Stage `delete` for a player who LEFT a finished Word Rush game (the retained-leave completion): scripted answer.
-    const a = args as { p_player_id: string }
+    const a = args as { p_player_id: string; p_session_id?: string; p_finished_at?: string }
     removeWordRushDeletes.push(a.p_player_id)
+    removeWordRushArgs.push(a as Record<string, unknown>)
+    // The real function answers from the RECORD: the session must be the one named, the game still the finish observed, and the
+    // player recorded as a leaver; anything else is `session_changed` / `game_finished` and nothing is touched.
+    const session = (tables.word_rush_sessions ?? [])[0]
+    const game = tables.games[0]
+    if (a.p_session_id && session?.id !== a.p_session_id) return { data: { status: 'session_changed' }, error: null }
+    if (a.p_finished_at && game.finished_at !== a.p_finished_at) {
+      return { data: { status: 'session_changed' }, error: null }
+    }
+    if (!((session?.leavers as string[] | undefined) ?? []).includes(a.p_player_id)) {
+      return { data: { status: 'game_finished' }, error: null }
+    }
     if (wordRushDeleteAnswer.status === 'deleted') deletePlayers([a.p_player_id])
     return { data: wordRushDeleteAnswer, error: null }
   }
@@ -642,6 +666,7 @@ beforeEach(() => {
   recovery.calls = 0
   recovery.games = () => tables.games
   removeWordRushDeletes = []
+  removeWordRushArgs = []
   wordRushDeleteAnswer = { status: 'game_finished' }
   settleAttempts = []
   deleteCommitsButErrors = false
@@ -1361,7 +1386,9 @@ describe('DELETE /api/players: a host-left finish owes its bookkeeping, durably'
       Object.assign(tables.games[0], { status: 'finished', result_reason: 'host_ended', finished_at: FINISHED_AT })
     const res = await leave()
     expect(res.status).toBe(200)
-    expect(endCalls).toEqual([{ status: 'finished', finished_now: false, finished_at: FINISHED_AT }])
+    expect(endCalls).toEqual([
+      { status: 'finished', finished_now: false, finished_at: FINISHED_AT, generation_matches: true },
+    ])
     expect(bookkeeping.calls).toEqual(['ABCD'])
   })
 
@@ -1396,9 +1423,42 @@ describe('DELETE /api/players: a host-left finish owes its bookkeeping, durably'
     expect(res.status).toBe(200)
     expect(endCalls).toEqual([
       { status: 'finished', finished_now: true, finished_at: FINISHED_AT },
-      { status: 'finished', finished_now: false, finished_at: FINISHED_AT },
+      { status: 'finished', finished_now: false, finished_at: FINISHED_AT, generation_matches: true },
     ])
     expect(bookkeeping.calls).toEqual(['ABCD'])
+  })
+
+  it('a finish observed by the pre-removal check after a Start moved the session start (same generation) is cleaned up and resumed, bound to THAT finish', async () => {
+    hostOnly('codewords')
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active' }]
+    // The request that committed the finish has not cleaned up yet; a Start in the same generation moved session_started_at.
+    beforeEndCheck = () =>
+      Object.assign(tables.games[0], {
+        status: 'finished',
+        result_reason: 'host_ended',
+        finished_at: FINISHED_AT,
+        session_started_at: 'S2',
+      })
+    expect((await leave()).status).toBe(200)
+    expect(wipeCalls).toEqual([{ p_game_id: 'ABCD', p_finished_at: FINISHED_AT, p_kind: 'codewords' }])
+    expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
+    expect(bookkeeping.expected).toEqual([FINISHED_AT])
+  })
+
+  it("...but a finish of a LATER generation is never this leave's to clean up or resume", async () => {
+    hostOnly('codewords')
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active' }]
+    beforeEndCheck = () =>
+      Object.assign(tables.games[0], {
+        status: 'finished',
+        result_reason: 'host_ended',
+        finished_at: FINISHED_AT,
+        sessions_played: 2,
+      })
+    expect((await leave()).status).toBe(200)
+    expect(wipeCalls).toEqual([])
+    expect(tables.rounds.map((r) => r.status)).toEqual(['active'])
+    expect(bookkeeping.calls).toEqual([])
   })
 
   it('a finish by someone else (another reason) is never resumed by this leave', async () => {
@@ -1429,7 +1489,11 @@ describe('DELETE /api/players: a host-left finish owes its bookkeeping, durably'
     expect(settleAttempts).toHaveLength(2)
     expect(settleResults).toHaveLength(2)
     expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: true })
-    expect(settleResults[1]).toMatchObject({ status: 'finished', finished_now: false, finished_at: FINISHED_AT })
+    expect(settleResults[1]).toMatchObject({
+      status: 'finished',
+      finished_now: false,
+      finished_at: FINISHED_AT,
+    })
     expect(bookkeeping.calls).toEqual(['ABCD'])
     // ...bound to the finish the settlement observed, not to whichever finish the game has later.
     expect(bookkeeping.expected).toEqual([FINISHED_AT])
@@ -1908,10 +1972,14 @@ describe('DELETE /api/players: a Word Rush leave is ONE durable database step, n
 
   it('a leave of a finished game completes a RECORDED leave through the delete stage; owed bookkeeping is a retryable 409', async () => {
     setup('word_rush', { status: 'finished', result_reason: null, finished_at: 'WR-FINISH' })
+    // The recorded departure (the session and its leavers) the delete stage answers from.
+    tables.word_rush_sessions = [{ id: 'WR-S1', game_id: 'ABCD', leavers: [HOST_PID] }]
     wordRushDeleteAnswer = { status: 'bookkeeping_owed' }
     const early = await leave()
     expect(early.status).toBe(409)
     expect(removeWordRushDeletes).toEqual([HOST_PID])
+    // The completion carries the session and the finish this request observed (the database checks both under its lock).
+    expect(removeWordRushArgs[0]).toMatchObject({ p_session_id: 'WR-S1', p_finished_at: 'WR-FINISH' })
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     wordRushDeleteAnswer = { status: 'deleted' }
     const repeat = await leave()
@@ -2226,6 +2294,21 @@ describe('DELETE /api/players: a failed cleanup after the removal finished the g
     expect(tables.games[0].result_reason).toBe('host_ended')
     expect(removeArgs.some((a) => (a as { p_host_leave?: boolean }).p_host_leave)).toBe(true)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+})
+
+describe('DELETE /api/players: the name fallback only considers participants no seat references', () => {
+  it('an unlinked seat leaves; a same-named participant linked to ANOTHER seat is neither counted nor deleted', async () => {
+    setup('trivia', { participant_mode: 'joiners' })
+    tables.participants = [
+      { id: 'p-free', game_id: 'ABCD', name: 'Host' },
+      { id: 'p-other', game_id: 'ABCD', name: 'Host' },
+    ]
+    // the other seat is linked to p-other; the leaving host seat has no link
+    tables.players = tables.players.map((p) => (p.id === OTHER_PID ? { ...p, participant_id: 'p-other' } : p))
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.participants.map((r) => r.id)).toEqual(['p-other'])
   })
 })
 

@@ -685,6 +685,15 @@ describe('review 6098178725', () => {
     expect(await leaveWordRushPlayer(gone.client, 'GAME', 'b')).toEqual({ status: 'deleted' })
   })
 
+  it('`not_left` (another runner completed this leave first) is settled by the seat read-back too, never reported as pending', async () => {
+    const rpc = (_fn: string, args: Record<string, unknown>) =>
+      args.p_stage === 'leave' ? { data: { status: 'left' } } : { data: { status: 'not_left' } }
+    const gone = fake(baseSession({ roster: ['a', 'd'], leavers: ['b'] }), { rpc, seatsPresent: [] })
+    expect(await leaveWordRushPlayer(gone.client, 'GAME', 'b')).toEqual({ status: 'deleted' })
+    const kept = fake(baseSession({ roster: ['a', 'd'], leavers: ['b'] }), { rpc, seatsPresent: ['b'] })
+    expect(await leaveWordRushPlayer(kept.client, 'GAME', 'b')).toEqual({ status: 'game_finished' })
+  })
+
   it('a host whose seat deletion became a host-alone finish is reported to its own request, which owes the work', async () => {
     const f = fake(baseSession({ roster: ['a'], leavers: ['b'] }), {
       rpc: (_fn, args) =>
@@ -837,5 +846,83 @@ describe('review 6098178725', () => {
     } finally {
       log.mockRestore()
     }
+  })
+
+  describe('a team answer is ONE database step (claim + departure check + insert)', () => {
+    const rows = [
+      { player_id: 'a', team: 1, score: 0, players: { spectator: false } },
+      { player_id: 'c', team: 1, score: 0, players: { spectator: false } },
+    ]
+    const team = (
+      rpc: (fn: string, args: Record<string, unknown>) => { data?: unknown; error?: { message: string } }
+    ) =>
+      fake(
+        baseSession({
+          mode: 'team',
+          phase: 'playing',
+          leavers: [],
+          roster: ['a', 'c'],
+          active_team: 1,
+          start_letter: 'c',
+          end_letter: 'e',
+        }),
+        {
+          teamRows: rows,
+          rpc,
+        }
+      )
+
+    it('sends exactly the observed prompt and session, and nothing is written separately', async () => {
+      const f = team(() => ({ data: 'recorded' }))
+      const result = await processWordRushSubmit(f.client, 'GAME', 'c', 'cake')
+      expect(result).toMatchObject({ correct: true })
+      const call = f.rpcCalls.find((c) => c.fn === 'word_rush_record_team_answer')!
+      expect(call.args).toMatchObject({
+        p_game_id: 'GAME',
+        p_session_id: 'S-1',
+        p_player_id: 'c',
+        p_turn_index: 2,
+        p_prompt_index: 0,
+        p_text: 'cake',
+      })
+      expect(f.updates).toEqual([])
+    })
+
+    it.each([
+      ['prompt_taken', /already solved this pair/],
+      ['left', /not in this game/],
+      ['session_changed', /has ended/],
+    ])('%s is answered without scoring', async (status, message) => {
+      const f = team(() => ({ data: status }))
+      const result = await processWordRushSubmit(f.client, 'GAME', 'c', 'cake')
+      expect(result.error).toMatch(message)
+      expect(result.correct).toBeUndefined()
+    })
+
+    it('a database error is an internal failure (the prompt was not advanced: the claim rolled back with it)', async () => {
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        const f = team(() => ({ error: { message: 'down' } }))
+        expect((await processWordRushSubmit(f.client, 'GAME', 'c', 'cake')).internal).toBe(true)
+      } finally {
+        log.mockRestore()
+      }
+    })
+  })
+
+  it('an individual answer is admitted for the session it inspected (and a recorded leaver is refused)', async () => {
+    const rows = [
+      { player_id: 'a', team: 1, score: 0, players: { spectator: false } },
+      { player_id: 'c', team: 1, score: 0, players: { spectator: false } },
+    ]
+    const base = baseSession({ phase: 'playing', leavers: [], roster: ['a', 'c'], start_letter: 'c', end_letter: 'e' })
+    const ok = fake(base, { teamRows: rows, rpc: () => ({ data: 'recorded' }) })
+    await processWordRushSubmit(ok.client, 'GAME', 'c', 'cake')
+    expect(ok.rpcCalls.find((c) => c.fn === 'word_rush_record_individual_answer')!.args).toMatchObject({
+      p_session_id: 'S-1',
+      p_player_id: 'c',
+    })
+    const left = fake(base, { teamRows: rows, rpc: () => ({ data: 'left' }) })
+    expect((await processWordRushSubmit(left.client, 'GAME', 'c', 'cake')).error).toMatch(/not in this game/)
   })
 })

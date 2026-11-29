@@ -47,7 +47,9 @@ export async function completePendingFinishedLeave(
   gameTypeRaw: string | null | undefined,
   gameId: string,
   playerId: string,
-  playerName: string
+  playerName: string,
+  /** The finish (games.finished_at) the caller observed when it chose this completion: Word Rush binds the deletion to it. */
+  observedFinishedAt?: string | null
 ): Promise<PendingLeaveResult | null> {
   const gameType = parseGameType(gameTypeRaw ?? undefined)
 
@@ -79,6 +81,8 @@ export async function completePendingFinishedLeave(
       p_player_id: playerId,
       p_stage: 'delete',
       ...(sessionId ? { p_session_id: sessionId } : {}),
+      // Checked under the games lock: a replay that reopened or re-finished the game is another finish and deletes nothing.
+      ...(observedFinishedAt ? { p_finished_at: observedFinishedAt } : {}),
     })
     if (error) return fail('word-rush', error, true)
     const status = (data as { status?: string } | null)?.status

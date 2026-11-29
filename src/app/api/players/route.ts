@@ -122,7 +122,7 @@ async function assertPlayerSessionGame(gameCode: string, { allowFinishedLeave = 
   const id = gameCode.toUpperCase()
   const { data: game } = await supabase
     .from('games')
-    .select('status, participant_mode, game_type, custom_slots, gender_based, max_players')
+    .select('status, participant_mode, game_type, custom_slots, gender_based, max_players, finished_at')
     .eq('id', id)
     .maybeSingle()
 
@@ -2061,7 +2061,9 @@ async function resumeHostLeftBookkeeping(
  * `host_ended` and the bookkeeping marker written by the same UPDATE. Returns 'finished' (including a repeat after a
  * lost response), 'continue' (remove the seat and settle the handoff against the current row) or 'error'.
  */
-async function endGameIfHostAlone(h: HostHandoff): Promise<'finished' | 'closed' | 'continue' | 'error'> {
+async function endGameIfHostAlone(
+  h: HostHandoff
+): Promise<{ result: 'finished' | 'closed' | 'continue' | 'error'; finishedAt?: string }> {
   const admin = getSupabaseAdmin()
   for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt++) {
     const { data, error } = await admin.rpc('end_game_if_host_alone', {
@@ -2072,13 +2074,21 @@ async function endGameIfHostAlone(h: HostHandoff): Promise<'finished' | 'closed'
       p_track_bookkeeping: true,
     })
     if (error || !data) continue
-    const { status } = data as { status?: string }
-    // A 'finished' answer falls into the finished-game branch, which cleans up and resumes the owed bookkeeping.
-    if (status === 'finished') return 'finished'
+    const { status, finished_at, generation_matches } = data as {
+      status?: string
+      finished_at?: string
+      generation_matches?: boolean
+    }
+    // A 'finished' answer falls into the finished-game branch, which cleans up and resumes the owed bookkeeping. The finish it
+    // names is kept (when it is one of the generation this leave inspected) so that branch binds to EXACTLY that finish, even
+    // after a Start moved the session start time.
+    if (status === 'finished') {
+      return { result: 'finished', ...(finished_at && generation_matches !== false ? { finishedAt: finished_at } : {}) }
+    }
     // Finished for another reason (read under the lock): the host's seat belongs to a result and must not be removed.
-    return (data as { game_status?: string }).game_status === 'finished' ? 'closed' : 'continue'
+    return { result: (data as { game_status?: string }).game_status === 'finished' ? 'closed' : 'continue' }
   }
-  return 'error'
+  return { result: 'error' }
 }
 
 /**
@@ -2230,6 +2240,8 @@ async function removePlayer(
    *     for leaderboard integrity.
    */
   let leavingHost: HostHandoff | null = null
+  // The finish (of this leave's generation) the pre-removal check observed, when it did.
+  let observedFinishedAt: string | undefined
   if (!hostToken) {
     const { data: gameRow } = await getSupabaseAdmin()
       .from('games')
@@ -2251,7 +2263,9 @@ async function removePlayer(
       }
       // Also with a pending nominee: the database counts a nominee only while it is eligible (a spectator is no successor).
       if (gameRow.status === 'waiting' || gameRow.status === 'active') {
-        const ended = await endGameIfHostAlone(leavingHost)
+        const endCheck = await endGameIfHostAlone(leavingHost)
+        const ended = endCheck.result
+        observedFinishedAt = endCheck.finishedAt
         // Nothing is removed yet: a failed end must not fall through and delete the host from a live game.
         if (ended === 'error') {
           return NextResponse.json({ error: 'Could not end the game — try again' }, { status: 500 })
@@ -2299,7 +2313,11 @@ async function removePlayer(
     if (leavingHost) {
       // No finish was observed from a database answer here: the captured session identity binds it (a replay that
       // ended again since belongs to a later leave).
-      const cleanup = await completeHostLeftCleanup(getSupabaseAdmin(), id, { session: leavingHost.session })
+      const cleanup = await completeHostLeftCleanup(
+        getSupabaseAdmin(),
+        id,
+        observedFinishedAt ? { finishedAt: observedFinishedAt } : { session: leavingHost.session }
+      )
       if (cleanup.error) return NextResponse.json({ error: cleanup.error }, { status: 500 })
       // A repeat of a leave whose end response was lost resumes the bookkeeping the finish's marker owes.
       if (cleanup.hostEnded && !cleanup.superseded) {
@@ -2311,7 +2329,9 @@ async function removePlayer(
       (game as { game_type?: string }).game_type,
       id,
       playerId,
-      player.name
+      player.name,
+      // The finish this request observed (read with the game): the Word Rush deletion is bound to exactly it.
+      (game as { finished_at?: string | null }).finished_at ?? null
     )
     if (pending) {
       if (pending.error) {

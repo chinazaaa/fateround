@@ -412,7 +412,7 @@ select pg_temp.assert_eq('16 finished game: roster untouched', (select count(*) 
 
 -- A submitter whose seat is gone (left since the route counted): rejected, nothing written.
 select pg_temp.mk('STS', 'waiting');
-select pg_temp.assert_eq('16 missing submitter seat', pg_temp.start_tt('STS', array[pg_temp.late('STS'), pg_temp.early('STS'), pg_temp.hostid('STS')])->>'status', 'submitters_changed');
+select pg_temp.assert_eq('16 missing submitter seat', pg_temp.start_tt('STS', array[pg_temp.late('STS'), pg_temp.early('STS'), ('00000000-0000-0000-0000-0000000003' || lpad(ascii('S')::text, 2, '0'))::uuid, pg_temp.hostid('STS')])->>'status', 'submitters_changed');
 select pg_temp.assert_eq('16 rejected: still waiting', (pg_temp.g('STS')).status, 'waiting');
 select pg_temp.assert_eq('16 rejected: no rounds', (select count(*) from public.rounds where game_id = 'STS'), 0::bigint);
 select pg_temp.assert_eq('16 rejected: flags untouched', (select count(*) from public.players where game_id = 'STS' and spectator = false), 3::bigint);
@@ -585,12 +585,12 @@ select pg_temp.assert_eq('17e not callable by clients', has_function_privilege('
 select pg_temp.assert_eq('17d host-leave removal locks FOR UPDATE',
   pg_get_functiondef('public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean)'::regprocedure) ~* 'if p_host_leave or p_participant_name is not null then\s+select \* into v_game from public.games where id = upper\(p_game_id\) for update;', true);
 select pg_temp.assert_eq('17d the Word Rush removal locks the games row FOR UPDATE at every stage (host-alone finish; joiners participant delete)',
-  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure) ~* 'select \* into v_game from public.games where id = upper\(p_game_id\) for update;\s+if not found', true);
+  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz)'::regprocedure) ~* 'select \* into v_game from public.games where id = upper\(p_game_id\) for update;\s+if not found', true);
 select pg_temp.assert_eq('17d the Word Rush function takes the session row lock AFTER the games row (the established order)',
-  position('word_rush_sessions where game_id = v_game.id for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure))
-    > position('from public.games where id = upper(p_game_id) for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure))
-  and position('from public.games where id = upper(p_game_id) for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure)) > 0, true);
-select pg_temp.assert_eq('19 service role only', has_function_privilege('anon', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)', 'execute') or has_function_privilege('authenticated', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)', 'execute'), false);
+  position('word_rush_sessions where game_id = v_game.id for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz)'::regprocedure))
+    > position('from public.games where id = upper(p_game_id) for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz)'::regprocedure))
+  and position('from public.games where id = upper(p_game_id) for update' in pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz)'::regprocedure)) > 0, true);
+select pg_temp.assert_eq('19 service role only', has_function_privilege('anon', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz)', 'execute') or has_function_privilege('authenticated', 'public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz)', 'execute'), false);
 select pg_temp.assert_eq('17d activation stamps started_at with clock_timestamp()',
   pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure) ~* 'clock_timestamp\(\) - statement_timestamp\(\)', true);
 select pg_temp.assert_eq('17d no function of this change takes the transaction-start time for an event',
@@ -811,7 +811,7 @@ select pg_temp.assert_eq('17 both delete exactly the locked rows, never by name 
      and pg_get_functiondef(oid) ~* 'delete from public.participants where id = any \(coalesce\(v_name_ids'
      and pg_get_functiondef(oid) !~* 'delete from public.participants where game_id = [^;]* and name = '), 2::bigint);
 select pg_temp.assert_eq('17 word_rush_remove_player locks the counted participants',
-  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid)'::regprocedure) ~* 'pt\.name = v_name[^;]*for update', true);
+  pg_get_functiondef('public.word_rush_remove_player(text, uuid, text, boolean, integer, boolean, timestamptz, uuid, timestamptz)'::regprocedure) ~* 'pt\.name = v_name[^;]*for update', true);
 
 -- The finish transaction records the bookkeeping marker, bound to its own finished_at, for EVERY finish path (the route resumes
 -- it on the first answer and on a retry whose answer reports finished_now = false), and a repeat never rewrites it.
@@ -871,13 +871,82 @@ select pg_temp.assert_eq('7 a stale runner (another session): session_changed', 
 select pg_temp.assert_eq('7 ...the seat is untouched', (select count(*) from public.players where id = pg_temp.late('STU')), 1::bigint);
 select pg_temp.assert_eq('7 ...and the new record is left to its own runner', (select leavers from public.word_rush_sessions where game_id = 'STU'), array[pg_temp.late('STU')]);
 select pg_temp.assert_eq('7 the matching session completes normally', public.word_rush_remove_player('STU', pg_temp.late('STU'), 'delete', p_session_id => '19191919-0000-4000-8000-000000001915')->>'status', 'deleted');
+-- With NO session row at all (it is deleted first), a bound delete is a mismatch too and the remaining seat stays.
+delete from public.word_rush_sessions where game_id = 'STU';
 select pg_temp.assert_eq('7 a session id with NO session at all is also a mismatch', public.word_rush_remove_player('STU', pg_temp.early('STU'), 'delete', p_session_id => '19191919-0000-4000-8000-0000000000ee')->>'status', 'session_changed');
+select pg_temp.assert_eq('7 ...and the remaining seat stays', (select count(*) from public.players where id = pg_temp.early('STU')), 1::bigint);
+
+-- 7. The finished-game completion is bound to the FINISH the caller observed (compared under the games lock).
+select pg_temp.remk('STU', 'active');
+insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, status, roster, leavers)
+  values ('19191919-0000-4000-8000-000000001917', 'STU', 'individual', 'automatic', 1, 3, 60, 'finished', 'finished', array[pg_temp.early('STU')], array[pg_temp.late('STU')]);
+update public.games set status = 'finished', finished_at = '2030-02-02T00:00:00Z' where id = 'STU';
+select pg_temp.assert_eq('7 a stale request (it observed another finish): refused, the seat and its record stay',
+  public.word_rush_remove_player('STU', pg_temp.late('STU'), 'delete', p_finished_at => '2029-02-02T00:00:00Z')->>'status', 'session_changed');
+select pg_temp.assert_eq('7 ...nothing was deleted', (select count(*) from public.players where id = pg_temp.late('STU')) || ':' || cardinality((select leavers from public.word_rush_sessions where game_id = 'STU')), '1:1');
+select pg_temp.assert_eq('7 the matching finish completes normally',
+  (select public.word_rush_remove_player('STU', pg_temp.late('STU'), 'delete', p_finished_at => '2030-02-02T00:00:00Z')->>'status'), 'deleted');
 
 -- 8. The pending round is locked in its own statement before the start time is computed.
 select pg_temp.assert_eq('8 the round is locked BEFORE the update computes started_at',
   position('perform 1 from public.rounds' in pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure)) > 0
   and position('perform 1 from public.rounds' in pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure))
     < position('started_at = coalesce' in pg_get_functiondef('public.activate_ttl_round(text, uuid, integer, integer, timestamptz)'::regprocedure)), true);
+
+-- 12. A host leaving with an eligible successor hands over in the SAME transaction as the seat deletion (the successor is locked).
+select pg_temp.remk('STY', 'active');
+update public.games set host_player_id = pg_temp.late('STY') where id = 'STY';
+select pg_temp.assert_eq('12 the successor is found and locked', public.lock_host_successor('STY', pg_temp.late('STY')), pg_temp.early('STY'));
+select pg_temp.assert_eq('12 the host leaves', public.remove_player_if_game_open('STY', pg_temp.late('STY'), p_host_leave => true, p_sessions_played => (pg_temp.g('STY')).sessions_played)->>'status', 'deleted');
+select pg_temp.assert_eq('12 ...and the successor is nominated by that very call', (pg_temp.g('STY')).pending_host_player_id, pg_temp.early('STY'));
+select pg_temp.assert_eq('12 the helper takes FOR NO KEY UPDATE', pg_get_functiondef('public.lock_host_successor(text, uuid)'::regprocedure) ~* 'for no key update;', true);
+select pg_temp.assert_eq('12 a leaver is not a successor, a spectator is not either', (select count(*) from (select public.lock_host_successor('STY', pg_temp.early('STY')) as r) q where r is not null), 0::bigint);
+
+-- 3. A recorded host handoff keeps the generation it was recorded for: a leave of ANOTHER generation never replaces it.
+select pg_temp.remk('STU', 'active');
+update public.games set host_player_id = pg_temp.late('STU'), sessions_played = 4 where id = 'STU';
+insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, roster)
+  values ('19191919-0000-4000-8000-000000001916', 'STU', 'individual', 'automatic', 1, 3, 60, 'playing', array[pg_temp.late('STU'), pg_temp.early('STU')]);
+select public.word_rush_remove_player('STU', pg_temp.late('STU'), p_host_leave => true, p_sessions_played => 3);
+select pg_temp.assert_eq('3 a stale-generation host leave records no handoff', (select leaver_handoffs from public.word_rush_sessions where game_id = 'STU'), '{}'::jsonb);
+select public.word_rush_remove_player('STU', pg_temp.late('STU'), p_host_leave => true, p_sessions_played => 4);
+select public.word_rush_remove_player('STU', pg_temp.late('STU'), p_host_leave => true, p_sessions_played => 3);
+select pg_temp.assert_eq('3 the current-generation entry survives a later stale leave', (select leaver_handoffs -> pg_temp.late('STU')::text ->> 'sessions_played' from public.word_rush_sessions where game_id = 'STU'), '4');
+
+-- 8. Answers are admitted against the RECORDED departures, in the transaction that writes them.
+select pg_temp.remk('STU', 'active');
+insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, roster, turn_index, prompt_index, start_letter, end_letter)
+  values ('19191919-0000-4000-8000-000000001918', 'STU', 'team', 'automatic', 2, 3, 60, 'playing', array[pg_temp.late('STU'), pg_temp.early('STU')], 0, 0, 'a', 'z');
+create function pg_temp.team_answer(sid text, pid uuid, prompt integer default 0) returns text language sql as $f$
+  select public.word_rush_record_team_answer('STU', sid::uuid, pid, 0, prompt, 1, 1, 'a', 'z', 'abcz', 'playing', 'b', 'y', array['b-y'], 'got it')
+$f$;
+select pg_temp.assert_eq('8 a team answer: claimed and recorded in one step', pg_temp.team_answer('19191919-0000-4000-8000-000000001918', pg_temp.late('STU')), 'recorded');
+select pg_temp.assert_eq('8 ...the prompt moved on and the answer is stored', (select prompt_index::text || ':' || (select count(*) from public.word_rush_answers where game_id = 'STU')::text from public.word_rush_sessions where game_id = 'STU'), '1:1');
+select pg_temp.assert_eq('8 the same prompt again: taken', pg_temp.team_answer('19191919-0000-4000-8000-000000001918', pg_temp.early('STU')), 'prompt_taken');
+update public.word_rush_sessions set leavers = array[pg_temp.early('STU')] where game_id = 'STU';
+select pg_temp.assert_eq('8 a RECORDED leaver is refused (their request read the team before the leave committed)', pg_temp.team_answer('19191919-0000-4000-8000-000000001918', pg_temp.early('STU'), 1), 'left');
+select pg_temp.assert_eq('8 ...and the prompt did NOT advance, nothing was stored', (select prompt_index::text || ':' || (select count(*) from public.word_rush_answers where game_id = 'STU')::text from public.word_rush_sessions where game_id = 'STU'), '1:1');
+select pg_temp.assert_eq('8 a replaced session is refused', pg_temp.team_answer('19191919-0000-4000-8000-0000000000aa', pg_temp.late('STU'), 1), 'session_changed');
+select pg_temp.assert_eq('8 the individual admission refuses a recorded leaver too',
+  public.word_rush_record_individual_answer('STU', pg_temp.early('STU'), 0, 1, 1, 1, 'a', 'z', 'abcz', 5, '19191919-0000-4000-8000-000000001918'), 'left');
+select pg_temp.assert_eq('8 ...and one bound to ANOTHER session is a closed round',
+  public.word_rush_record_individual_answer('STU', pg_temp.late('STU'), 0, 1, 1, 1, 'a', 'z', 'abcz', 5, '19191919-0000-4000-8000-0000000000bb'), 'round_closed');
+
+-- 3. A recorded handoff of ANOTHER generation than the game's current one is dropped unsettled at the delete stage.
+select pg_temp.remk('STY', 'active');
+update public.games set host_player_id = pg_temp.late('STY'), sessions_played = 6 where id = 'STY';
+insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, roster, leavers, leaver_handoffs)
+  values ('19191919-0000-4000-8000-000000001919', 'STY', 'individual', 'automatic', 1, 3, 60, 'playing', array[pg_temp.early('STY')], array[pg_temp.late('STY')],
+          jsonb_build_object(pg_temp.late('STY')::text, jsonb_build_object('session_started_at', null, 'sessions_played', 5)));
+select pg_temp.assert_eq('3 a stale-generation entry is not settled (no handoff of a session that is gone)',
+  (public.word_rush_remove_player('STY', pg_temp.late('STY'), 'delete') ? 'settled')::text, 'false');
+select pg_temp.assert_eq('3 ...and is dropped', (select leaver_handoffs from public.word_rush_sessions where game_id = 'STY'), '{}'::jsonb);
+
+-- 2. The end check names the finish AND whether it belongs to the generation the caller inspected.
+select pg_temp.remk('STU', 'active');
+update public.games set host_player_id = pg_temp.late('STU'), status = 'finished', result_reason = 'host_ended', finished_at = '2030-03-03T00:00:00Z', sessions_played = 8 where id = 'STU';
+select pg_temp.assert_eq('2 same generation', public.end_game_if_host_alone('STU', pg_temp.late('STU'), null, 8, true)->>'generation_matches', 'true');
+select pg_temp.assert_eq('2 another generation', public.end_game_if_host_alone('STU', pg_temp.late('STU'), null, 7, true)->>'generation_matches', 'false');
 
 -- 9. A leave for a seat that is already GONE records nothing (and retires a record whose seat is gone).
 select pg_temp.remk('STU', 'active');

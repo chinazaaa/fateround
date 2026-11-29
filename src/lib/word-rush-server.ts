@@ -556,11 +556,14 @@ export async function processWordRushSubmit(
       p_end_letter: session.end_letter,
       p_text: guess.slice(0, 80),
       p_points: points,
+      // Bound to the session this call inspected (a replay can reuse the turn and prompt indexes).
+      p_session_id: session.id,
     })
     if (recordError) {
       return internalFailure('word-rush individual answer', recordError, 'Could not record your answer')
     }
     if (outcome === 'round_closed') return { error: 'This round has ended — wait for the next one' }
+    if (outcome === 'left') return { error: 'You are not in this game' }
     if (outcome === 'already_correct') return { error: 'You already got this round right' }
     if (outcome !== 'recorded') {
       return internalFailure(
@@ -590,52 +593,39 @@ export async function processWordRushSubmit(
   }
 
   const name = await playerName(supabase, gameId, playerId)
-  const nextPromptIndex = session.prompt_index + 1
   const auto = session.prompt_mode === 'automatic' ? nextAutoPrompt(session.used_pairs, session.min_word_length) : null
   const nextPhase: WordRushPhase = session.prompt_mode === 'manual' ? 'awaiting_prompt' : 'playing'
   const minHint = wordRushMinLengthHint(session.min_word_length)
 
-  const { data: claimed } = await supabase
-    .from('word_rush_sessions')
-    .update({
-      phase: nextPhase,
-      prompt_index: nextPromptIndex,
-      start_letter: auto?.start ?? null,
-      end_letter: auto?.end ?? null,
-      used_pairs: auto ? [...session.used_pairs, auto.key] : session.used_pairs,
-      status_message: `${name} got it! ${auto ? `Starts with ${auto.start.toUpperCase()}, Ends with ${auto.end.toUpperCase()}${minHint}` : 'Next letters…'}`,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('game_id', gameId)
-    // Bound to the session this call inspected: a replacement session (Play Again reuses the game id and can reuse the
-    // turn index) must match no row.
-    .eq('id', session.id)
-    .eq('phase', 'playing')
-    .eq('turn_index', session.turn_index)
-    .eq('prompt_index', session.prompt_index)
-    .select('id')
-
-  if (!claimed?.length) {
-    return { error: 'Your team already solved this pair — check the new letters' }
-  }
-
-  const { error: answerError } = await supabase.from('word_rush_answers').insert({
-    game_id: gameId,
-    turn_index: session.turn_index,
-    round: session.current_round,
-    team: mine.team,
-    team_turn_index: session.turn_index,
-    prompt_index: session.prompt_index,
-    start_letter: session.start_letter,
-    end_letter: session.end_letter,
-    player_id: playerId,
-    text: guess.slice(0, 80),
-    correct: true,
+  // ONE transaction: claims the current prompt, checks the player has not LEFT (a recorded leave refuses the answer), and inserts
+  // the answer. A refused answer never advances the prompt and a failed insert rolls the claim back.
+  const { data: outcome, error: recordError } = await supabase.rpc('word_rush_record_team_answer', {
+    p_game_id: gameId,
+    p_session_id: session.id,
+    p_player_id: playerId,
+    p_turn_index: session.turn_index,
+    p_prompt_index: session.prompt_index,
+    p_round: session.current_round,
+    p_team: mine.team,
+    p_start_letter: session.start_letter,
+    p_end_letter: session.end_letter,
+    p_text: guess.slice(0, 80),
+    p_next_phase: nextPhase,
+    p_next_start_letter: auto?.start ?? null,
+    p_next_end_letter: auto?.end ?? null,
+    p_next_used_pairs: auto ? [...session.used_pairs, auto.key] : session.used_pairs,
+    p_status_message: `${name} got it! ${auto ? `Starts with ${auto.start.toUpperCase()}, Ends with ${auto.end.toUpperCase()}${minHint}` : 'Next letters…'}`,
   })
-  // Don't swallow a failed insert: the team score is a count of answer rows, so a
-  // dropped row silently stalls the score even though the word was accepted.
-  if (answerError) {
-    return internalFailure('word-rush team answer', answerError, 'Could not record your answer')
+  if (recordError) return internalFailure('word-rush team answer', recordError, 'Could not record your answer')
+  if (outcome === 'prompt_taken') return { error: 'Your team already solved this pair — check the new letters' }
+  if (outcome === 'left') return { error: 'You are not in this game' }
+  if (outcome === 'session_changed') return { error: 'This run has ended — wait for the next team' }
+  if (outcome !== 'recorded') {
+    return internalFailure(
+      'word-rush team answer',
+      new Error(`unexpected outcome ${String(outcome)}`),
+      'Could not record your answer'
+    )
   }
 
   return { correct: true }
@@ -1340,7 +1330,7 @@ export async function leaveWordRushPlayer(
   }
   if (mine === 'game_finished') return { status: 'game_finished' }
   if (mine === 'deleted') return { status: 'deleted', ...durable }
-  if (mine === undefined && !completed.error) {
+  if ((mine === undefined || mine === 'not_left') && !completed.error) {
     // Not in this pass's list: another runner completed the leave meanwhile. That deleted the seat, or the database KEPT it
     // for a finished result (and dropped the leave record): only the seat itself tells them apart.
     const { data: seat, error: seatError } = await supabase

@@ -79,8 +79,8 @@ function sessionUpdateChains(sf: ts.SourceFile): Chain[] {
           (c) =>
             c.name === 'from' &&
             c.args[0] &&
-            ts.isStringLiteralLike(c.args[0]) &&
-            c.args[0].text === 'word_rush_sessions'
+            ts.isStringLiteralLike(unwrap(c.args[0])) &&
+            (unwrap(c.args[0]) as ts.StringLiteralLike).text === 'word_rush_sessions'
         )
         if (from && calls.some((c) => c.name === 'update')) {
           out.push({ calls, fn: enclosingFunction(node), text: node.getText(sf).replace(/\s+/g, ' ') })
@@ -166,6 +166,14 @@ describe('the scanner itself (self-checks on synthetic sources, through the same
     const bound = scan("void supabase.from('word_rush_sessions')['update'](p)['eq']('id', session.id)\n")
     expect(bound).toHaveLength(1)
     expect(bindsSessionId(bound[0])).toBe(true)
+  })
+
+  it('a PARENTHESIZED table argument is the same table: found and rejected as unbound', () => {
+    const found = scan("void supabase.from(('word_rush_sessions')).update(patch).eq('game_id', gameId)\n")
+    expect(found).toHaveLength(1)
+    expect(bindsSessionId(found[0])).toBe(false)
+    const asCast = scan("void supabase.from('word_rush_sessions' as string).update(patch).eq('game_id', gameId)\n")
+    expect(asCast).toHaveLength(1)
   })
 
   it('a PARENTHESIZED called method is seen through as well', () => {

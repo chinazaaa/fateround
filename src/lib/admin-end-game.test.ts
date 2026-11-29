@@ -16,7 +16,12 @@ vi.mock('@/lib/game-finish', () => ({ markGameFinished }))
 const revealFinishedTtlRounds = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/two-truths-advance', () => ({ revealFinishedTtlRounds }))
 
-import { adminEndGame, cleanupFinishedSession, completeHostLeftCleanup } from './admin-end-game'
+import {
+  adminEndGame,
+  cleanupFinishedSession,
+  completeFinishedRoundsCleanup,
+  completeHostLeftCleanup,
+} from './admin-end-game'
 
 type Recorded = {
   gameUpdates: Array<Record<string, unknown>>
@@ -37,6 +42,8 @@ function mockSupabase(
     roundError?: { message: string }
     roundStatus?: string
     wipeStatus?: string
+    /** The unbound round update's response is held until this resolves. */
+    holdRoundUpdate?: Promise<void>
     gameRow?: Record<string, unknown>
   } = {}
 ): {
@@ -56,7 +63,9 @@ function mockSupabase(
         // Awaitable at any point in the chain — the rounds update ends on `.eq`, the
         // result_reason update ends on `.is`.
         chain.then = (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>
-          Promise.resolve({ error: table === 'rounds' ? (opts.roundError ?? null) : null }).then(resolve, reject)
+          (table === 'rounds' && opts.holdRoundUpdate ? opts.holdRoundUpdate : Promise.resolve())
+            .then(() => ({ error: table === 'rounds' ? (opts.roundError ?? null) : null }))
+            .then(resolve, reject)
         return chain
       },
       // The row a lost finish / a cleanup recovery reads back.
@@ -150,22 +159,38 @@ describe('adminEndGame — finish outcome propagation', () => {
     expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: true, trackBookkeeping: false })
   })
 
-  it('closes the rounds BEFORE the finish and again AFTER it (a forced advance in the gap must not leave a round active)', async () => {
-    const { supabase, recorded } = mockSupabase()
-    let beforeFinish = -1
+  it('closes the rounds BEFORE the finish (its response completes first) and again AFTER it', async () => {
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { supabase, recorded } = mockSupabase({ holdRoundUpdate: hold })
+    let finishStarted = false
     markGameFinished.mockImplementation(async () => {
-      beforeFinish = recorded.roundUpdates
+      finishStarted = true
       return { error: null, won: true }
     })
-    expect(await adminEndGame(supabase, { id: 'AAAA', status: 'active', game_type: 'trivia' })).toEqual({
-      error: null,
-      won: true,
-    })
-    expect(beforeFinish).toBe(1)
+    const ending = adminEndGame(supabase, { id: 'AAAA', status: 'active', game_type: 'trivia' })
+    // The first round update has been issued but its response is still pending: the finish must not have started.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(recorded.roundUpdates).toBe(1)
+    expect(finishStarted).toBe(false)
+    release()
+    expect(await ending).toEqual({ error: null, won: true })
+    expect(finishStarted).toBe(true)
     expect(recorded.roundUpdates).toBe(2)
     // The second pass is bound to the finish this request wrote (the first is the plain close of an active game).
     expect(recorded.roundBounds).toHaveLength(1)
     expect(recorded.roundBounds[0]).toBe(markGameFinished.mock.calls[0][2])
+  })
+
+  it('a Two Truths admin end makes its post-finish round cleanup DURABLE (tracked bookkeeping), not a best-effort second call', async () => {
+    markGameFinished.mockResolvedValue({ error: null, won: true })
+    const { supabase, recorded } = mockSupabase()
+    await adminEndGame(supabase, { id: 'AAAA', status: 'active', game_type: 'two_truths' })
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ onlyIfActive: false, trackBookkeeping: true })
+    // (only the first, pre-finish close ran here; the finish-bound one is a step of the tracked bookkeeping)
+    expect(recorded.roundUpdates).toBe(1)
   })
 
   it('a lost finish does not close anything a second time', async () => {
@@ -511,5 +536,37 @@ describe('completeHostLeftCleanup — bound to the finish the caller observed', 
     const matched = mockSupabase({ gameRow: row() })
     await completeHostLeftCleanup(matched.supabase, 'G', { session: { startedAt: 'S1', sessionsPlayed: 1 } })
     expect(matched.recorded.deleteBounds).toEqual([FINISHED_AT])
+  })
+})
+
+describe('completeFinishedRoundsCleanup — the finish-bound round close of a Two Truths game', () => {
+  const row = (extra: Record<string, unknown> = {}) => ({
+    status: 'finished',
+    game_type: 'two_truths',
+    finished_at: FINISHED_AT,
+    ...extra,
+  })
+
+  it('closes and reveals the rounds of exactly that finish, bound to it', async () => {
+    const { supabase, recorded } = mockSupabase({ gameRow: row() })
+    expect(await completeFinishedRoundsCleanup(supabase, 'G', FINISHED_AT)).toEqual({ error: null })
+    expect(recorded.roundBounds).toEqual([FINISHED_AT])
+    expect(revealFinishedTtlRounds).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['another finish (a replay)', row({ finished_at: '2031-01-01T00:00:00.000Z' })],
+    ['a game that is live again', row({ status: 'active' })],
+    ['another game type', row({ game_type: 'trivia' })],
+  ])('does nothing for %s', async (_n, gameRow) => {
+    const { supabase, recorded } = mockSupabase({ gameRow })
+    expect(await completeFinishedRoundsCleanup(supabase, 'G', FINISHED_AT)).toEqual({ error: null })
+    expect(recorded.roundUpdates).toBe(0)
+  })
+
+  it('a failing close or reveal is an error (the tracked bookkeeping keeps its marker and retries)', async () => {
+    revealFinishedTtlRounds.mockResolvedValue(false)
+    const { supabase } = mockSupabase({ gameRow: row() })
+    expect((await completeFinishedRoundsCleanup(supabase, 'G', FINISHED_AT)).error).toBeTruthy()
   })
 })
