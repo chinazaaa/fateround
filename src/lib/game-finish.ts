@@ -29,6 +29,10 @@ export type FinishGameResult = {
   cleanupError?: string | null
   /** Only for `trackBookkeeping` finishes that won the flip: how the post-finish bookkeeping ended. */
   bookkeeping?: FinishBookkeepingState
+  /** The `finished_at` this call wrote, present only when it won the flip: binds the session wipe to that finish. */
+  finishedAt?: string
+  /** Only when the flip was lost and the row was re-read: the status the game has now (`undefined` otherwise). */
+  currentStatus?: string | null
 }
 
 export type RoundGuard = { rpc: string; params: Record<string, unknown> }
@@ -49,7 +53,7 @@ export async function runFinishSideEffects(
   // The lease token (`games.finish_bookkeeping.owner`). When given, the shared writers (room points, round facts)
   // write through lease-fenced RPCs, so a step that stalls past its lease cannot write after a takeover.
   leaseOwner?: string
-): Promise<{ ok: boolean; lostLease?: boolean; stepFailed?: boolean; fenced?: boolean }> {
+): Promise<{ ok: boolean; lostLease?: boolean; stepFailed?: boolean; fenced?: boolean; cleanupFailed?: boolean }> {
   // `ok` is false when any step threw. Untracked callers ignore it (every step stays best-effort for
   // them); tracked finishes use it to retry instead of declaring the bookkeeping done.
   let ok = true
@@ -113,7 +117,34 @@ export async function runFinishSideEffects(
     ok = false
     console.error(`resolveKnockoutGroupRoom failed for game ${gameId}`, err)
   }
-  return { ok }
+  // A host-left finish also owes the session-bound cleanup of ITS finish (rounds closed, a Two Truths reveal, chat / message
+  // wipes). It rides on the same durable, leased, retried marker, so it needs no seat, resume token or request: a failure keeps
+  // the marker (the cron sweep retries it) and it is cleared only when the cleanup succeeded or the finish was superseded.
+  // Tracked runners only; a no-op for every finish that is not a host-left one. (Imported lazily: admin-end-game imports this
+  // module.)
+  // The cleanup below is not one of the finish's own steps: when ONLY it fails, the attempt cap (which exists to drop a bookkeeping
+  // that can never succeed) must not be spent on it, so it is reported apart (`cleanupFailed`) and the runner releases the lease.
+  const stepsOk = ok
+  let cleanupFailed = false
+  if (leaseOwner) {
+    if (proceed && !(await proceed())) return { ok: false, lostLease: true, stepFailed: !ok }
+    try {
+      const { completeHostLeftCleanup, completeFinishedRoundsCleanup } = await import('@/lib/admin-end-game')
+      const hostLeft = await completeHostLeftCleanup(supabase, gameId, { finishedAt })
+      // (a Two Truths finish of any other reason owes its round close / reveal the same way)
+      const cleanup = hostLeft.error ? hostLeft : await completeFinishedRoundsCleanup(supabase, gameId, finishedAt)
+      if (cleanup.error) {
+        ok = false
+        cleanupFailed = true
+        console.error(`host-left cleanup failed for game ${gameId}`, cleanup.error)
+      }
+    } catch (err) {
+      ok = false
+      cleanupFailed = true
+      console.error(`host-left cleanup threw for game ${gameId}`, err)
+    }
+  }
+  return { ok, ...(cleanupFailed ? { cleanupFailed: true, stepFailed: !stepsOk } : {}) }
 }
 
 /**
@@ -157,13 +188,19 @@ export type FinishBookkeepingState = 'none' | 'done' | 'held' | 'retry' | 'error
  */
 export async function recoverFinishBookkeeping(
   supabase: SupabaseClient,
-  gameId: string
+  gameId: string,
+  /**
+   * The `finished_at` of the finish the caller OBSERVED: the claim then matches only the marker of exactly that finish
+   * (compared under the games row lock), so a stale caller can never claim the lease of a LATER finish of a replayed game.
+   */
+  expectedFinishedAt?: string | null
 ): Promise<{ state: FinishBookkeepingState; error?: string }> {
   const owner = crypto.randomUUID()
   const { data: claim, error: claimError } = await supabase.rpc('claim_finish_bookkeeping', {
     p_game_id: gameId,
     p_lease_seconds: FINISH_BOOKKEEPING_LEASE_SECONDS,
     p_owner: owner,
+    ...(expectedFinishedAt ? { p_expected_finished_at: expectedFinishedAt } : {}),
   })
   if (claimError) return { state: 'error', error: claimError.message }
   const status = (claim as { status?: string } | null)?.status
@@ -193,6 +230,7 @@ export async function recoverFinishBookkeeping(
   let ok = false
   // A step that already failed before the run was cut short (lost lease / renewal error) is still a failure.
   let stepFailed = false
+  let cleanupOnlyFailed = false
   try {
     const result = await runFinishSideEffects(supabase, gameId, finishedAt, heartbeat, owner)
     // A fenced writer rejected the write: another runner owns the lease now (a step stalled past it).
@@ -200,12 +238,14 @@ export async function recoverFinishBookkeeping(
     if (result.fenced) lostLease = true
     ok = result.ok
     stepFailed = result.stepFailed ?? false
+    cleanupOnlyFailed = Boolean(result.cleanupFailed) && !stepFailed
   } catch (err) {
     console.error(`finish bookkeeping threw for game ${gameId}`, err)
   }
   if (lostLease) return { state: 'held' }
-  if (renewalFailed && !stepFailed) {
-    // No bookkeeping step failed: we just could not prove ownership. Hand the lease back WITHOUT counting an
+  if ((renewalFailed || cleanupOnlyFailed) && !stepFailed) {
+    // No bookkeeping step failed: we could not prove ownership, or only the host-left cleanup failed (it is retried until it works or
+    // the finish is superseded, and never spends the attempt cap). Hand the lease back WITHOUT counting an
     // attempt, so transient renewal errors can never reach the attempt cap and drop the marker unrun.
     const { error } = await supabase.rpc('release_finish_bookkeeping', { p_game_id: gameId, p_owner: owner })
     return error ? { state: 'error', error: error.message } : { state: 'retry' }
@@ -257,6 +297,23 @@ export async function recoverAllFinishBookkeeping(
   return { recovered, pending, failed }
 }
 
+/**
+ * The bookkeeping owed by the request that won a finish: a tracked finish (whose marker the finishing statement wrote)
+ * runs it under the durable lease, any other runs the side effects directly. Exported for finishes committed by a
+ * database function instead of `markGameFinished` (settle_host_leave / end_game_if_host_alone).
+ */
+export async function runPostFinishBookkeeping(
+  supabase: SupabaseClient,
+  gameId: string,
+  finishedAt: string,
+  trackBookkeeping: boolean
+): Promise<FinishBookkeepingState | undefined> {
+  // Bound to the finish this caller committed: a stalled request must never claim the marker of a LATER finish.
+  if (trackBookkeeping) return (await recoverFinishBookkeeping(supabase, gameId, finishedAt)).state
+  await runFinishSideEffects(supabase, gameId, finishedAt)
+  return undefined
+}
+
 export async function markGameFinished(
   supabase: SupabaseClient,
   gameId: string,
@@ -282,8 +339,12 @@ export async function markGameFinished(
     roundGuard,
     onlySessionStartedAt,
     trackBookkeeping = false,
+    onlyIfLive = false,
   }: {
     onlyIfActive?: boolean
+    // Compare-and-set on a LIVE game (waiting or active): the admin kill-switch ends lobbies too, but must not overwrite a finish
+    // (and its bookkeeping marker) that already committed while it waited. A loser leaves the winning finish intact.
+    onlyIfLive?: boolean
     roundGuard?: RoundGuard
     // Bind the finish to the session whose state the caller inspected (requires onlyIfActive,
     // plain-update path only). A stalled request must not finish a NEW session started under
@@ -320,30 +381,28 @@ export async function markGameFinished(
           ? guarded.is('session_started_at', null)
           : guarded.eq('session_started_at', onlySessionStartedAt)
     }
-    // A tracked flip is always a compare-and-set: an unguarded update would overwrite the marker (and
-    // owner) of a finalizer that already finished the game and is mid-bookkeeping, and both would then
-    // run it. It still accepts a waiting game (the admin kill-switch may end one).
+    // A tracked flip is always a compare-and-set: an unguarded update would overwrite the marker (and owner) of a finalizer that
+    // already finished the game and is mid-bookkeeping. It still accepts a waiting game (the admin kill-switch may end one), and
+    // so does every `onlyIfLive` finish (see above).
     result = guarded
       ? await guarded.select('id')
-      : trackBookkeeping
+      : trackBookkeeping || onlyIfLive
         ? await update.in('status', ['waiting', 'active']).select('id')
         : await update
   }
 
-  // With the guard, only the request that actually flipped the row (non-empty data)
-  // won the transition and should award points; losers get an empty set, no error.
-  const won =
-    !(onlyIfActive || roundGuard || trackBookkeeping) || (Array.isArray(result.data) && result.data.length > 0)
+  // Only the request that actually flipped the row (non-empty data) won the transition and should award points; losers get an
+  // empty set, no error.
+  // (A plain unguarded update has no row set to inspect: it always counts as a win.)
+  const compareAndSet = Boolean(roundGuard) || onlyIfActive || trackBookkeeping || onlyIfLive
+  const won = compareAndSet ? Array.isArray(result.data) && result.data.length > 0 : !result.error
 
   let bookkeeping: FinishBookkeepingState | undefined
-  if (!result.error && won) {
-    if (trackBookkeeping) bookkeeping = (await recoverFinishBookkeeping(supabase, gameId)).state
-    else await runFinishSideEffects(supabase, gameId, finishedAt)
-  }
+  if (!result.error && won) bookkeeping = await runPostFinishBookkeeping(supabase, gameId, finishedAt, trackBookkeeping)
 
   // Surfaced so callers can tell a real finish from a lost CAS: `error` is null in
   // both cases, so without this a racer that changed nothing looks like a success and
   // gets counted/stamped as if it had finished the game. Always true when `onlyIfActive`
   // is not set, which keeps every unguarded caller's behaviour unchanged.
-  return { ...result, won, ...(bookkeeping ? { bookkeeping } : {}) }
+  return { ...result, won, ...(bookkeeping ? { bookkeeping } : {}), ...(won && !result.error ? { finishedAt } : {}) }
 }

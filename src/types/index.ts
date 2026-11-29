@@ -1773,6 +1773,16 @@ export interface WordRushSession {
   status: 'active' | 'finished'
   status_message: string | null
   round_finalize?: WordRushRoundFinalize | null
+  /**
+   * Players who left whose seat deletion is still owed (see word_rush_remove_player). Written only by the server, but PUBLICLY
+   * READABLE like the rest of the row (word_rush_sessions allows SELECT to anon / authenticated, and no column grant narrows it).
+   */
+  leavers?: string[] | null
+  /**
+   * The host handoff a departed host's deferred seat deletion settles (player id -> session generation and start time; no user
+   * id). Written only by the server, but PUBLICLY READABLE like the rest of the row (see `leavers`).
+   */
+  leaver_handoffs?: Record<string, { session_started_at: string | null; sessions_played: number | null }> | null
   created_at: string
   updated_at: string
 }

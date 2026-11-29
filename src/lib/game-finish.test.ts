@@ -23,7 +23,33 @@ vi.mock('@/lib/tournament-scoring', () => ({ resolveKnockoutGroupRoom: resolveKn
 const recordFacts = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/trophies/round-facts', () => ({ recordRoundFacts: recordFacts }))
 
-import { markGameFinished, recoverAllFinishBookkeeping, recoverFinishBookkeeping } from './game-finish'
+// A host-left finish's session-bound cleanup rides on the tracked bookkeeping: stubbed here, asserted below.
+const hostLeftCleanup = vi.hoisted(() => ({
+  calls: [] as unknown[][],
+  result: { finished: true, hostEnded: true, error: null } as {
+    finished: boolean
+    hostEnded: boolean
+    error: string | null
+  },
+}))
+const roundsCleanup = vi.hoisted(() => ({ calls: [] as unknown[][], error: null as string | null }))
+vi.mock('@/lib/admin-end-game', () => ({
+  completeHostLeftCleanup: async (...args: unknown[]) => {
+    hostLeftCleanup.calls.push(args.slice(1))
+    return hostLeftCleanup.result
+  },
+  completeFinishedRoundsCleanup: async (...args: unknown[]) => {
+    roundsCleanup.calls.push(args.slice(1))
+    return { error: roundsCleanup.error }
+  },
+}))
+
+import {
+  markGameFinished,
+  recoverAllFinishBookkeeping,
+  recoverFinishBookkeeping,
+  runPostFinishBookkeeping,
+} from './game-finish'
 
 // Minimal Supabase stand-in: the games update builder is chainable and awaitable,
 // resolving to the rows the (optional) CAS `.select()` would return.
@@ -63,6 +89,15 @@ describe('markGameFinished', () => {
     await markGameFinished(supabase, 'GAME', undefined, { onlyIfActive: true, onlySessionStartedAt: 'T1' })
     expect(calls.eqs).toContainEqual(['session_started_at', 'T1'])
     expect(calls.eqs).toContainEqual(['status', 'active'])
+  })
+
+  it('reports the finished_at it wrote only when it won the flip (binds the session wipe to that finish)', async () => {
+    const won = makeSupabase([{ id: 'GAME' }])
+    const lost = makeSupabase([])
+    const a = await markGameFinished(won.supabase, 'GAME', '2026-01-01T00:00:00.000Z', { onlyIfActive: true })
+    const b = await markGameFinished(lost.supabase, 'GAME', '2026-01-01T00:00:00.000Z', { onlyIfActive: true })
+    expect(a.finishedAt).toBe('2026-01-01T00:00:00.000Z')
+    expect(b.finishedAt).toBeUndefined()
   })
 
   it('with a roundGuard, flips via the RPC and only awards when the round still matched', async () => {
@@ -122,6 +157,38 @@ describe('markGameFinished', () => {
   })
 })
 
+describe('runPostFinishBookkeeping (the bookkeeping owed to a finish a database function committed)', () => {
+  it('an untracked finish runs the post-finish side effects for the finished_at it is given', async () => {
+    const { supabase } = makeSupabase([])
+    await runPostFinishBookkeeping(supabase, 'GAME', '2026-01-01T00:00:00.000Z', false)
+    expect(award).toHaveBeenCalledTimes(1)
+    expect(recordFacts).toHaveBeenCalledWith(supabase, 'GAME', '2026-01-01T00:00:00.000Z', undefined)
+  })
+
+  it("a claim for an OBSERVED finish carries its finished_at (the database matches only that finish's marker); an unbound one does not", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: { status: 'none' }, error: null })
+    await recoverFinishBookkeeping({ rpc, from: vi.fn() } as never, 'GAME', '2026-01-01T00:00:00.000Z')
+    expect(rpc).toHaveBeenCalledWith(
+      'claim_finish_bookkeeping',
+      expect.objectContaining({ p_expected_finished_at: '2026-01-01T00:00:00.000Z' })
+    )
+    rpc.mockClear()
+    await recoverFinishBookkeeping({ rpc, from: vi.fn() } as never, 'GAME')
+    expect(rpc.mock.calls[0][1]).not.toHaveProperty('p_expected_finished_at')
+  })
+
+  it('a tracked finish runs it under the durable lease (claims the marker), not directly', async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: null, error: null })
+    await runPostFinishBookkeeping({ rpc, from: vi.fn() } as never, 'GAME', '2026-01-01T00:00:00.000Z', true)
+    // ...bound to the finish the caller committed (never to a later finish's marker).
+    expect(rpc).toHaveBeenCalledWith(
+      'claim_finish_bookkeeping',
+      expect.objectContaining({ p_game_id: 'GAME', p_expected_finished_at: '2026-01-01T00:00:00.000Z' })
+    )
+    expect(award).not.toHaveBeenCalled()
+  })
+})
+
 describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', () => {
   // Captures the games update payload and answers the three lease RPCs.
   function makeTracked(rpcs: Record<string, unknown>, rows: unknown[] = [{ id: 'GAME' }]) {
@@ -149,6 +216,56 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     return { supabase: { from: () => b, rpc } as never, payloads, rpcCalls, inFilters }
   }
 
+  it('a failing round cleanup (the admin end of a Two Truths game) keeps the marker for a retry', async () => {
+    roundsCleanup.error = 'reveal failed'
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const failing = makeTracked({
+        claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 },
+        fail_finish_bookkeeping: 'retry',
+      })
+      expect((await recoverFinishBookkeeping(failing.supabase, 'GAME')).state).toBe('retry')
+      // Only the cleanup failed: the lease is released and no attempt is spent.
+      expect(failing.rpcCalls.map(([fn]) => fn)).toContain('release_finish_bookkeeping')
+      expect(failing.rpcCalls.map(([fn]) => fn)).not.toContain('fail_finish_bookkeeping')
+      expect(failing.rpcCalls.map(([fn]) => fn)).not.toContain('complete_finish_bookkeeping')
+    } finally {
+      log.mockRestore()
+      roundsCleanup.error = null
+    }
+  })
+
+  it('a tracked run also performs the host-left cleanup of ITS finish, and a failing cleanup keeps the marker for a retry', async () => {
+    hostLeftCleanup.calls.length = 0
+    roundsCleanup.calls.length = 0
+    roundsCleanup.error = null
+    hostLeftCleanup.result = { finished: true, hostEnded: true, error: null }
+    const ok = makeTracked({
+      claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 },
+      complete_finish_bookkeeping: 'completed',
+    })
+    expect((await recoverFinishBookkeeping(ok.supabase, 'GAME')).state).toBe('done')
+    expect(hostLeftCleanup.calls).toEqual([['GAME', { finishedAt: '2026-01-01T00:00:00.000Z' }]])
+    expect(roundsCleanup.calls).toEqual([['GAME', '2026-01-01T00:00:00.000Z']])
+
+    hostLeftCleanup.result = { finished: true, hostEnded: true, error: 'reveal failed' }
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const failing = makeTracked({
+        claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 },
+        fail_finish_bookkeeping: 'retry',
+      })
+      expect((await recoverFinishBookkeeping(failing.supabase, 'GAME')).state).toBe('retry')
+      // Only the cleanup failed: the lease is released WITHOUT spending an attempt (the cap is for steps that can never succeed).
+      expect(failing.rpcCalls.map(([fn]) => fn)).toContain('release_finish_bookkeeping')
+      expect(failing.rpcCalls.map(([fn]) => fn)).not.toContain('fail_finish_bookkeeping')
+      expect(failing.rpcCalls.map(([fn]) => fn)).not.toContain('complete_finish_bookkeeping')
+    } finally {
+      log.mockRestore()
+      hostLeftCleanup.result = { finished: true, hostEnded: true, error: null }
+    }
+  })
+
   it('records the marker in the SAME update that flips the game, then runs the bookkeeping under the lease', async () => {
     const { supabase, payloads, rpcCalls } = makeTracked({
       claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 },
@@ -167,7 +284,7 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
       'claim_finish_bookkeeping',
       'complete_finish_bookkeeping',
     ])
-    expect(rpcCalls.filter(([fn]) => fn === 'renew_finish_bookkeeping')).toHaveLength(5) // before every step
+    expect(rpcCalls.filter(([fn]) => fn === 'renew_finish_bookkeeping')).toHaveLength(6) // before every step
     expect(res).toMatchObject({ won: true, bookkeeping: 'done' })
     expect(award).toHaveBeenCalledTimes(1)
   })

@@ -304,12 +304,28 @@ export async function findJoinerParticipant(supabase: SupabaseClient, gameId: st
 export async function deleteJoinerPair(
   supabase: SupabaseClient,
   gameId: string,
-  player: { id: string; name: string }
-): Promise<{ error: string | null }> {
-  // Surface either failure instead of swallowing it — otherwise the caller reports
-  // success while a row lingers, and the player reappears on the next reload.
-  // Delete the participant first (a player row may FK-reference it); bail before
-  // touching players if it fails, so we don't half-remove the pair.
+  player: { id: string; name: string },
+  /** The participant to delete, by id. Without it the seat's name picks it (the seat and its participant may have diverged). */
+  participantId?: string
+): Promise<{ error: string | null; conflict?: boolean }> {
+  // The pair goes in ONE database transaction (delete_joiner_pair): a failed seat delete rolls the participant delete back, so a
+  // retry by participant id still finds it. Surface the failure instead of reporting success while a row lingers.
+  if (participantId) {
+    const { data, error } = await supabase.rpc('delete_joiner_pair', {
+      p_game_id: gameId,
+      p_player_id: player.id,
+      p_participant_id: participantId,
+    })
+    if (error) return { error: error.message }
+    // Refused under the lock (the game started or is gone since the caller's check): never reported as a removal.
+    const status = (data as { status?: string } | null)?.status
+    if (status === 'host_seat') return { error: 'The host seat cannot be removed as a participant', conflict: true }
+    if (status === 'stale_pair') return { error: 'That participant changed — refresh and try again', conflict: true }
+    if (status !== 'deleted')
+      return { error: status === 'game_started' ? 'Game has already started' : 'Game not found' }
+    return { error: null }
+  }
+  // Without a participant id the seat's name picks it (the legacy shape; no caller of the endpoint uses it).
   const { error: participantError } = await supabase
     .from('participants')
     .delete()

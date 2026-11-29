@@ -4,7 +4,9 @@ import { getSupabaseAnon } from '@/lib/supabase-anon'
 import { createParticipantSchema, updateParticipantSchema, deleteParticipantSchema } from '@/lib/validation'
 import { parseJsonBody } from '@/lib/parse-body'
 import { normalizeGender, type ParticipantInput } from '@/lib/participants'
-import { isMostLikelyTo } from '@/lib/game-types'
+import { isMostLikelyTo, isWordRushGame, parseGameType } from '@/lib/game-types'
+import { PARTICIPANT_AMBIGUOUS_MESSAGE } from '@/lib/codewords'
+import { leaveWordRushPlayer } from '@/lib/word-rush-server'
 import { assertHostGame, deleteJoinerPair } from '@/lib/game-admin'
 import { getSupabaseAdmin } from '@/lib/supabase-admin'
 
@@ -193,15 +195,72 @@ export async function DELETE(req: NextRequest) {
   if (!participant) return NextResponse.json({ error: 'Participant not found' }, { status: 404 })
 
   if (auth.game!.participant_mode === 'joiners') {
-    const { data: linkedPlayer } = await supabase
+    // The seat is found by its LINK (participant_id): the names of a seat and its participant can diverge (a rename that
+    // updated one of them only), and a name lookup would then miss the seat and delete just the participant. Only a seat with
+    // no link at all is matched by name.
+    const { data: byLink, error: byLinkError } = await supabase
       .from('players')
       .select('id, name')
       .eq('game_id', auth.id)
-      .eq('name', participant.name)
+      .eq('participant_id', participant.id)
       .maybeSingle()
+    // A failed lookup is NOT "no seat": the participant-only delete below would then leave a seat behind and report success.
+    if (byLinkError) {
+      return NextResponse.json({ error: internalErrorMessage('participants', byLinkError) }, { status: 500 })
+    }
+    const { data: linkedPlayer, error: byNameError } = byLink
+      ? { data: byLink, error: null }
+      : await supabase
+          .from('players')
+          .select('id, name')
+          .eq('game_id', auth.id)
+          .eq('name', participant.name)
+          .is('participant_id', null)
+          .maybeSingle()
+    if (byNameError) {
+      return NextResponse.json({ error: internalErrorMessage('participants', byNameError) }, { status: 500 })
+    }
 
     if (linkedPlayer) {
-      await deleteJoinerPair(getSupabaseAdmin(), auth.id, linkedPlayer)
+      // Word Rush: the seat of a player who is leaving (or has left) belongs to word_rush_remove_player, which decides under the
+      // games row lock whether the seat goes now or waits for what the leave owes, and settles a departed host's handoff in the
+      // transaction that deletes it. A plain delete from here could race that (and a failed read could not tell), so the host's
+      // removal IS a leave: one database function, the participant row goes with the seat.
+      if (isWordRushGame(parseGameType(auth.game!.game_type))) {
+        // The HOST's own seat is not an ordinary participant: its removal is a host leave (host-alone finish / handoff), which this
+        // endpoint does not perform. The host leaves through the leave endpoint; another host is made first.
+        if ((auth.game as { host_player_id?: string | null }).host_player_id === linkedPlayer.id) {
+          return NextResponse.json(
+            { error: 'The host cannot be removed here — hand the game to someone else first' },
+            { status: 409 }
+          )
+        }
+        const left = await leaveWordRushPlayer(getSupabaseAdmin(), auth.id, linkedPlayer.id, { lobbyOnly: true })
+        switch (left.status) {
+          case 'deleted':
+          case 'pending':
+            return NextResponse.json({ success: true, ...(left.status === 'pending' ? { pending: true } : {}) })
+          case 'participant_ambiguous':
+            return NextResponse.json({ error: PARTICIPANT_AMBIGUOUS_MESSAGE }, { status: 409 })
+          case 'game_started':
+            // The same conflict every other game type answers once the game has started (decided in the database, under the lock).
+            return NextResponse.json({ error: 'Game has already started' }, { status: 409 })
+          case 'session_changed':
+          case 'game_finished':
+          case 'host_ended':
+            return NextResponse.json({ error: 'The game has finished' }, { status: 409 })
+          default:
+            return NextResponse.json({ error: left.error }, { status: 500 })
+        }
+      }
+      // The participant the host asked for goes by its id (never by the seat's name, which may have diverged).
+      const pair = await deleteJoinerPair(getSupabaseAdmin(), auth.id, linkedPlayer, participant.id)
+      if (pair.error === 'Game has already started' || pair.conflict) {
+        return NextResponse.json({ error: pair.error }, { status: 409 })
+      }
+      if (pair.error) {
+        return NextResponse.json({ error: internalErrorMessage('participants', pair.error) }, { status: 500 })
+      }
       return NextResponse.json({ success: true })
     }
   }
