@@ -69,6 +69,9 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     // a `waiting` game has no live round: its seat is a lobby seat (the caller removes it through the lobby function)
     if (tables.games.find((g) => g.id === String(args.p_game_id).toUpperCase())?.status === 'waiting')
       return { status: 'waiting' }
+    // a game ended otherwise (Admin End): the result is published, the seat is retained
+    if (tables.games.find((g) => g.id === String(args.p_game_id).toUpperCase())?.status === 'finished')
+      return { status: 'retained' }
     if (!sess) return { status: 'invalid', reason: 'session_missing' }
     if (sess.phase === 'finished' || sess.updated_at !== args.p_expected_updated_at) return { status: 'lost' }
     Object.assign(sess, args.p_session_patch as Row)
@@ -179,6 +182,8 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
   if (session.updated_at !== args.p_expected_updated_at) return { status: 'lost', games_flipped: false }
   // a `waiting` game has no live round: nothing is published for it
   if (game.status === 'waiting') return { status: 'invalid', reason: 'game_waiting', games_flipped: false }
+  // a game ended otherwise (Admin End) keeps the leaver's seat: nothing is applied (a finish WITHOUT a removal still lands)
+  if (args.p_remove_player_id && game.status === 'finished') return { status: 'retained', games_flipped: false }
   Object.assign(session, args.p_session_patch as Row, { phase: 'finished', turn_deadline_at: null })
   session.updated_at = `${String(args.p_expected_updated_at)}+finished`
   for (const w of (uno ? args.p_hand_writes : args.p_state_writes) as Row[]) {
@@ -3856,7 +3861,8 @@ describe('Scrabble moves are atomic and expiry reports a lost claim', () => {
     expect(moves).toHaveLength(1)
     // ONE call carries the bag and the next turn (session patch) AND the new rack (state writes)
     const patch = moves[0].args.p_session_patch as { bag?: string[]; current_turn_index?: number }
-    expect((patch.bag ?? []).includes('Q')).toBe(true)
+    // the drawn E LEFT the bag and the Q went in: exactly nine Es and one Q (a duplicated tile would be ten Es + Q)
+    expect([...(patch.bag ?? [])].sort()).toEqual([...Array.from({ length: 9 }, () => 'E'), 'Q'].sort())
     expect(patch.current_turn_index).toBe(1)
     const rackWrite = (moves[0].args.p_state_writes as { player_id: string; rack?: string[] }[]).find(
       (w) => w.player_id === 'A'
@@ -3865,7 +3871,9 @@ describe('Scrabble moves are atomic and expiry reports a lost claim', () => {
     expect(rec.mutations).toEqual([])
     expect(t.scrabble_sessions[0].current_turn_index).toBe(1)
     expect(t.scrabble_player_state.find((x) => x.player_id === 'A')!.rack).toEqual(['E'])
-    expect((t.scrabble_sessions[0].bag as string[]).includes('Q')).toBe(true)
+    expect([...(t.scrabble_sessions[0].bag as string[])].sort()).toEqual(
+      [...Array.from({ length: 9 }, () => 'E'), 'Q'].sort()
+    )
     // lost claim: neither the bag nor the rack moved
     const bagBefore = JSON.stringify(lost.scrabble_sessions[0].bag)
     expect(await processScrabbleExchange(raceOnce(lost).supabase, 'G', 'A', [0])).toEqual({ skipped: true })
@@ -3956,5 +3964,83 @@ describe('the turn deadline when a UNO player leaves during play', () => {
     expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'C', 'C')).toEqual({ error: null })
     expect(t.uno_sessions[0].turn_deadline_at).not.toBe('2099-01-01T00:00:00.000Z')
     expect(t.uno_sessions[0].turn_deadline_at).toBeTruthy()
+  })
+})
+
+describe('bookkeeping failures are errors, a held lease is a retry', () => {
+  const claimAnswers = (db: ReturnType<typeof makeDb>, lobbyRpc: string, claim: { data: unknown; error: unknown }) => {
+    const real = db.supabase.rpc
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      if (name === lobbyRpc) return Promise.resolve({ data: { status: 'bookkeeping_pending' }, error: null })
+      if (name === 'claim_finish_bookkeeping') return Promise.resolve(claim)
+      return real(name, args)
+    }
+  }
+  it.each([
+    ['uno', 'remove_uno_lobby_seat'],
+    ['scrabble', 'remove_scrabble_lobby_seat'],
+  ])('%s: a database error while claiming is the generic error and the seat stays', async (kind, lobbyRpc) => {
+    const t = kind === 'uno' ? unoTables() : scrabbleTables()
+    t.games[0].status = 'waiting'
+    Object.assign(kind === 'uno' ? t.uno_sessions[0] : t.scrabble_sessions[0], { phase: 'finished' })
+    const db = makeDb(t)
+    claimAnswers(db, lobbyRpc, { data: null, error: { message: 'boom' } })
+    const res =
+      kind === 'uno'
+        ? await removeUnoPlayer(db.supabase, 'G', 'C', 'C')
+        : await removeScrabblePlayer(db.supabase, 'G', 'C', 'C')
+    expect(res).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+    expect(t.players.map((p) => p.id)).toContain('C')
+  })
+})
+
+describe('a game ended otherwise (Admin End) while a leave was pending keeps the seat', () => {
+  it('uno: the three-seat live leave and the two-seat finishing leave are retained', async () => {
+    const live = unoTables()
+    live.games[0].status = 'finished'
+    expect(await removeUnoPlayer(makeDb(live).supabase, 'G', 'C', 'C')).toEqual({ error: null, retained: true })
+    expect(live.players.map((p) => p.id)).toContain('C')
+    const two = unoTables()
+    two.uno_sessions[0].turn_order = ['A', 'C']
+    two.players = two.players.filter((p) => p.id === 'A' || p.id === 'C')
+    two.uno_player_hands = two.uno_player_hands.filter((h) => h.player_id === 'A' || h.player_id === 'C')
+    two.games[0].status = 'finished'
+    expect(await removeUnoPlayer(makeDb(two).supabase, 'G', 'C', 'C')).toEqual({ error: null, retained: true })
+    expect(two.players.map((p) => p.id)).toContain('C')
+  })
+})
+
+describe('No Mercy: a forced draw the deck cannot fund at all ends the round', () => {
+  const setup = (mode: string) => {
+    const t = unoTables()
+    Object.assign(t.games[0], { uno_mode: mode })
+    Object.assign(t.uno_sessions[0], {
+      top_card: { id: 'top', color: 'red', kind: 'number', value: 3 },
+      draw_pile: [],
+      discard_pile: [],
+      draw_penalty: 6,
+      draw_penalty_kind: 'draw6',
+    })
+    t.uno_player_hands[0].cards = [{ id: 'A1', color: 'blue', kind: 'number', value: 9 }]
+    t.uno_player_hands[1].cards = [{ id: 'B1', color: 'red', kind: 'draw6' }]
+    t.uno_player_hands[2].cards = [{ id: 'C1', color: 'blue', kind: 'number', value: 1 }]
+    t.uno_player_hands[3].cards = [{ id: 'D1', color: 'blue', kind: 'number', value: 5 }]
+    return t
+  }
+  it('even though the next player could stack, the unpaid penalty finishes the round by lowest hand', async () => {
+    const t = setup('no_mercy')
+    expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+    expect(t.uno_sessions[0].phase).toBe('finished')
+  })
+})
+
+describe('Team-Up is effective only outside No Mercy when a player leaves', () => {
+  it('a No Mercy room that stores uno_team_mode = true takes the ordinary leave: the seat leaves the rotation, no teammate prompt', async () => {
+    const t = unoTables()
+    Object.assign(t.games[0], { uno_team_mode: true, uno_mode: 'no_mercy' })
+    expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'C', 'C')).toEqual({ error: null })
+    expect(t.uno_sessions[0].turn_order).toEqual(['A', 'B', 'D'])
+    expect(t.uno_sessions[0].phase).toBe('playing')
+    expect(t.uno_sessions[0].team_decider_id ?? null).toBeNull()
   })
 })

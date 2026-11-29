@@ -2432,7 +2432,10 @@ export async function processUnoDraw(
   // penalty cards is playable, so "nobody can play" must be judged on the committed hands).
   const handsAfterPenalty = missed ? updateHand(hands, missed.playerId, missed.hand) : hands
 
-  if (drawn.length === 0) {
+  // A No Mercy FORCED draw that the deck cannot fund at all (zero cards) is the same underfunded penalty as a partial one: the
+  // round ends by lowest hand below, even when the next player could stack (that player never gets the unpaid penalty).
+  const unfundedNoMercyPenalty = penalty > 0 && rules.mode === 'no_mercy' && !hasPlayableCard(hand, session)
+  if (drawn.length === 0 && !unfundedNoMercyPenalty) {
     if (hasPlayableCard(hand, session)) {
       return { error: 'Draw pile is empty — play a card from your hand' }
     }
@@ -3747,6 +3750,8 @@ async function leaveUnoSeat(
   if (outcome.status === 'lost') return 'retry'
   // `waiting`: an old deal under a game that never activated is a lobby, not a live round
   if (outcome.status === 'waiting') return removeUnoLobbySeat(supabase, gameId, playerId)
+  // the game was ended otherwise (Admin End) while this leave was pending: the result is published, the seat is kept
+  if (outcome.status === 'retained') return { error: null, retained: true }
   if (outcome.status !== 'left') {
     return {
       error: internalErrorMessage('uno', `leave_uno_seat rejected the call: ${outcome.reason ?? outcome.status}`),
@@ -3780,14 +3785,15 @@ async function removeUnoPlayerOnce(
   if (session && removedIndex >= 0 && session.phase !== 'finished' && !session.finish_order?.includes(playerId)) {
     const { data: gameRow, error: gameError } = await supabase
       .from('games')
-      .select('timer_seconds, uno_team_mode')
+      .select('timer_seconds, uno_team_mode, uno_mode')
       .eq('id', gameId)
       .maybeSingle()
     // A failed settings read is not "not Team-Up": the ordinary branch would shrink a four-seat Team-Up turn order to
     // three and delete the leaver's rows, bypassing the team path. Stop before choosing a branch.
     if (gameError) return { error: internalErrorMessage('uno', gameError) }
     const timerSeconds = gameRow?.timer_seconds ?? 0
-    const teamMode = gameRow?.uno_team_mode === true
+    // Team-Up is effective only outside No Mercy (initializeUnoGame disables it there; leave_uno_seat applies the same rule)
+    const teamMode = gameRow?.uno_team_mode === true && parseUnoMode(gameRow?.uno_mode) !== 'no_mercy'
     const { data: playerRows } = await supabase.from('players').select('id, name').eq('game_id', gameId)
     const names = new Map<string, string>()
     for (const p of playerRows ?? []) names.set(p.id, p.name)
@@ -3881,6 +3887,7 @@ async function removeUnoPlayerOnce(
           removePlayerId: playerId,
         })
         if (finished.waiting) return removeUnoLobbySeat(supabase, gameId, playerId)
+        if (finished.retained) return { error: null, retained: true }
         if (finished.error) return { error: finished.error }
         if (finished.won) return { error: null }
         return 'retry' // another request finished first: decide the seat again from the locked rows (remove_uno_lobby_seat)
@@ -3975,6 +3982,7 @@ async function removeUnoPlayerOnce(
       const finished = await finishUnoRound(supabase, gameId, session, { patch: update, removePlayerId: playerId })
       // An old deal under a game that never activated (`waiting`) has no live round to finish: the seat is a lobby seat.
       if (finished.waiting) return removeUnoLobbySeat(supabase, gameId, playerId)
+      if (finished.retained) return { error: null, retained: true }
       if (finished.error) return { error: finished.error }
       if (finished.won) return { error: null }
       return 'retry' // another request finished first: decide the seat again from the locked rows (remove_uno_lobby_seat)
@@ -4008,7 +4016,10 @@ async function removeUnoLobbySeat(
   if (outcome.status === 'retained') return { error: null, retained: true }
   // the finished round still owes its bookkeeping, which reads this seat's rows: run it, then decide again
   if (outcome.status === 'bookkeeping_pending') {
-    await recoverOwedBookkeeping(supabase, gameId)
+    const recovered = await recoverOwedBookkeeping(supabase, gameId)
+    // a database failure is an error (the seat is kept); a lease another worker holds, or a completed recovery, retries
+    if (recovered.state === 'error')
+      return { error: internalErrorMessage('uno', recovered.error ?? 'bookkeeping recovery') }
     return 'retry'
   }
   if (outcome.status !== 'removed') {

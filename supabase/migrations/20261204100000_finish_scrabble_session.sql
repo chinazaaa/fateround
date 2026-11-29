@@ -142,6 +142,11 @@ begin
   if v_game.status = 'waiting' then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_waiting', 'games_flipped', false);
   end if;
+  -- A game ended otherwise (Admin End) while this leave was pending: the result is published, the leaver keeps the seat
+  -- (the caller decides it again through the lobby function). A finish WITHOUT a removal still lands on the session.
+  if p_remove_player_id is not null and v_game.status = 'finished' then
+    return jsonb_build_object('status', 'retained', 'games_flipped', false);
+  end if;
 
   -- ---- validation (nothing is written until all of it passes) ----
   if jsonb_typeof(p_session_patch) <> 'object' or jsonb_typeof(p_state_writes) <> 'array' then
@@ -272,6 +277,7 @@ as $$
 declare
   v_id text;
   v_session public.scrabble_sessions%rowtype;
+  v_game_status text;
   v_bad text;
   v_cols text;
   v_elem jsonb;
@@ -281,12 +287,21 @@ begin
   end if;
   v_id := upper(p_game_id);
 
+  -- games first, then the session (the order every function takes): a `waiting` game has no live round, so a move on a
+  -- legacy orphan session is refused instead of being applied to it
+  select status into v_game_status from public.games where id = v_id for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
+  end if;
   select * into v_session from public.scrabble_sessions where game_id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'session_missing');
   end if;
   if v_session.phase = 'finished' or v_session.updated_at <> p_expected_updated_at then
     return jsonb_build_object('status', 'lost');
+  end if;
+  if v_game_status = 'waiting' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_waiting');
   end if;
 
   if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_state_writes) is distinct from 'array' then
@@ -480,7 +495,9 @@ begin
             or (jsonb_typeof(v_elem->'clock_ms_remaining') = 'number' and not public.scrabble_is_int4(v_elem->>'clock_ms_remaining'))))
        or (v_elem ? 'timed_out' and jsonb_typeof(v_elem->'timed_out') <> 'boolean')
        or not exists (
-         select 1 from public.players p where p.id = (v_elem->>'player_id')::uuid and p.game_id = v_id
+         -- a rack is dealt to a SEATED player only: a spectator has no turn
+         select 1 from public.players p
+         where p.id = (v_elem->>'player_id')::uuid and p.game_id = v_id and coalesce(p.spectator, false) = false
        ) then
       return jsonb_build_object('status', 'invalid', 'reason', 'state_row');
     end if;
@@ -509,7 +526,10 @@ begin
      or exists (
        select 1 from jsonb_array_elements(p_state_rows) e
        where case when v_clock_mode = 'chess'
-               then coalesce(v_clock_seconds, 0) > 0 and (e->>'clock_ms_remaining') is distinct from (v_clock_seconds * 1000)::text
+               -- the bank the stored settings RESOLVE to (the app's clamp): a stored value outside the allowed options,
+               -- 0 included, is the 600-second default, and the comparison stays on
+               then (e->>'clock_ms_remaining') is distinct from
+                    ((case when v_clock_seconds in (180, 300, 600, 900, 1200, 1800) then v_clock_seconds else 600 end) * 1000)::text
                else e->'clock_ms_remaining' is not null and jsonb_typeof(e->'clock_ms_remaining') <> 'null' end
      ) then
     return jsonb_build_object('status', 'settings_changed');
@@ -517,6 +537,17 @@ begin
   -- ONE resolved clock mode for validation AND persistence: a deal that omits it must not keep the mode of the old
   -- (finished) session row it replaces.
   p_session_row := jsonb_set(p_session_row, '{clock_mode}', to_jsonb(coalesce(v_clock_mode, 'standard')));
+  -- The turn index is resolved against the NEW rotation on insert AND update: an omitted index starts at seat 0 (it must not
+  -- keep the finished session's index), a supplied one must name a seat of the rotation.
+  if not (p_session_row ? 'current_turn_index') then
+    p_session_row := jsonb_set(p_session_row, '{current_turn_index}', '0'::jsonb);
+  end if;
+  if jsonb_typeof(p_session_row->'current_turn_index') is distinct from 'number'
+     or (p_session_row->>'current_turn_index') !~ '^[0-9]{1,9}$'
+     or (p_session_row->>'current_turn_index')::integer
+        >= coalesce(array_length((jsonb_populate_record(null::public.scrabble_sessions, p_session_row)).turn_order, 1), 0) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
+  end if;
 
   if p_require_full_roster and exists (
     select 1 from public.players p
@@ -672,6 +703,10 @@ begin
   -- the caller through remove_scrabble_lobby_seat; a live-leave patch is never applied to an orphan session.
   if v_game_status = 'waiting' then
     return jsonb_build_object('status', 'waiting');
+  end if;
+  -- A game ended otherwise (Admin End) while this leave was pending: the result is published and the seat is retained.
+  if v_game_status = 'finished' then
+    return jsonb_build_object('status', 'retained');
   end if;
   select * into v_session from public.scrabble_sessions where game_id = v_id for update;
   if not found then

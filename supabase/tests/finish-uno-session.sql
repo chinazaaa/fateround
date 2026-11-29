@@ -254,6 +254,8 @@ declare
   v_v timestamptz := pg_temp.mk('GUB', 12, true);
   v_other timestamptz := pg_temp.mk('GUC', 11, false);
 begin
+  -- player 121 holds NON-EMPTY stats: the rejected duplicate payload would overwrite them with {} if it were applied
+  update public.uno_player_hands set stats = '{"uno_hs_knockouts": 3}'::jsonb where game_id = 'GUB' and player_id = pg_temp.pid(121);
   perform pg_temp.assert_eq('6c null player id', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[{"player_id":null,"cards":[]}]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6c numeric player id', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[{"player_id":5,"cards":[]}]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6c duplicate player id', public.finish_uno_session('GUB', v_v, '{}'::jsonb,
@@ -287,7 +289,7 @@ begin
     (select count(*) from public.players where id = pg_temp.pid(111)), (select spectator from public.players where id = pg_temp.pid(111)))::text, '("[{""id"": ""a1""}]",1,f)');
   perform pg_temp.assert_eq('6c this game''s rows are untouched', ((pg_temp.hand('GUB', 12, 1))::text,
     (select count(*) from public.players where game_id = 'GUB' and spectator = true),
-    (select count(*) from public.uno_player_hands where game_id = 'GUB' and stats <> '{}'::jsonb))::text, '("[{""id"": ""a1""}]",0,0)');
+    (select stats from public.uno_player_hands where game_id = 'GUB' and player_id = pg_temp.pid(121))::text)::text, '("[{""id"": ""a1""}]",0,"{""uno_hs_knockouts"": 3}")');
 end $$;
 
 -- 6d. Round identity: a finish decided about another round is lost; a replayed (waiting) game is never re-finished.
@@ -712,6 +714,39 @@ begin
   perform pg_temp.assert_eq('6n0 nothing removed', ((select count(*) from public.players where game_id = 'GUR'), (select count(*) from public.uno_player_hands where game_id = 'GUR'))::text, '(3,3)');
   update public.games set finish_bookkeeping = null where id = 'GUR';
   perform pg_temp.assert_eq('6n0 once settled the removal proceeds', public.remove_uno_lobby_seat('GUR', pg_temp.pid(471))->>'status', 'removed');
+end $$;
+
+-- 6n3. A game ended otherwise (Admin End) while a leave was pending keeps the seat: the finishing leave and the live leave both
+--      answer without deleting; Team-Up is effective only outside No Mercy.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUQ', 41, false);
+  v_out jsonb;
+begin
+  update public.games set status = 'finished' where id = 'GUQ';
+  v_out := public.finish_uno_session('GUQ', v_v, '{"status_message":"x"}'::jsonb, '[]'::jsonb, null, null, pg_temp.pid(411));
+  perform pg_temp.assert_eq('6n3 finishing leave after Admin End', (v_out->>'status', (select count(*) from public.players where id = pg_temp.pid(411)))::text, '(retained,1)');
+  perform pg_temp.assert_eq('6n3 live leave after Admin End', public.leave_uno_seat('GUQ', pg_temp.pid(411), v_v,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(412), pg_temp.pid(413))))->>'status', 'retained');
+  perform pg_temp.assert_eq('6n3 nothing deleted', ((select count(*) from public.players where game_id = 'GUQ'), (select count(*) from public.uno_player_hands where game_id = 'GUQ'))::text, '(3,3)');
+  -- No Mercy room that stores uno_team_mode = true: an ordinary removal (not a marker) is the valid leave
+  update public.games set status = 'active', uno_mode = 'no_mercy', uno_team_mode = true where id = 'GUQ';
+  perform pg_temp.assert_eq('6n3 no mercy: the seat leaves the rotation', public.leave_uno_seat('GUQ', pg_temp.pid(411), v_v,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(412), pg_temp.pid(413))))->>'status', 'left');
+end $$;
+
+-- 6n4. A spectator-to-seat UPDATE is refused while the round is active; a finished game (Play Again) and a waiting lobby allow it.
+do $$
+begin
+  perform pg_temp.mk('GUP', 42, false);
+  update public.players set spectator = true where id = pg_temp.pid(423);
+  begin
+    update public.players set spectator = false where id = pg_temp.pid(423);
+    raise exception 'FAIL 6n4: a spectator became a seat in an active uno round';
+  exception when sqlstate 'UF409' then null; end;
+  update public.games set status = 'finished' where id = 'GUP';
+  update public.players set spectator = false where id = pg_temp.pid(423);
+  perform pg_temp.assert_eq('6n4 a finished game is not refused', (select spectator from public.players where id = pg_temp.pid(423)), false);
 end $$;
 
 -- 6n1. A live-leave patch is never applied to the orphan session of a `waiting` game: the caller removes the lobby seat.

@@ -437,10 +437,17 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
     }
     const next = (game.sessions_played ?? 1) + 1
     let claimQuery = getSupabaseAdmin().from('games').update({ sessions_played: next }).eq('id', gameId)
+    // The claim names the WHOLE state the request read: the round counter AND the status / start time a start changes (a start
+    // activates a waiting game without touching the counter, so the counter alone would not notice it).
     claimQuery =
       game.sessions_played == null
         ? claimQuery.is('sessions_played', null)
         : claimQuery.eq('sessions_played', game.sessions_played)
+    claimQuery = claimQuery.eq('status', game.status)
+    claimQuery =
+      game.session_started_at == null
+        ? claimQuery.is('session_started_at', null)
+        : claimQuery.eq('session_started_at', game.session_started_at)
     const { data: won, error: claimError } = await claimQuery.select('id').maybeSingle()
     if (claimError)
       return NextResponse.json({ error: internalErrorMessage('games/code/play-again', claimError) }, { status: 500 })
@@ -548,7 +555,10 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
   // poll games); the special-cased games above (trivia / anonymous / secret) are not
   // in the registry. Several of these tables are RLS-locked to anon writes — admin client.
   const clearSession = (SESSION_CLEARERS as Partial<Record<GameType, SessionClearer>>)[gameType]
-  if (clearSession) {
+  // A UNO / Scrabble LOBBY (`waiting`) has no round data to clear: the start replaces any old session itself, atomically. Running
+  // the clearer here could only ever hit a round that a start activated after this request's claim.
+  const lobbyOfAtomicStart = game.status === 'waiting' && (isUnoGame(gameType) || isScrabbleGame(gameType))
+  if (clearSession && !lobbyOfAtomicStart) {
     const { error: clearError, poolUsage: clearedPoolUsage } = await clearSession(getSupabaseAdmin(), gameId)
     if (clearError) return NextResponse.json({ error: clearError }, { status: 500 })
     // Some clearers (e.g. describe_it) carry forward usage state that must survive
@@ -560,11 +570,15 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
 
   // Service role: `players` is RLS read-only for anon (core-gameplay lockdown), so the
   // anon client silently updates 0 rows here — leaving everyone auto-ready. Use admin.
-  const { error: spectatorResetError } = await resetSpectatorsForLobby(
+  const { error: spectatorResetError, conflict: spectatorResetConflict } = await resetSpectatorsForLobby(
     getSupabaseAdmin(),
     gameId,
     hostPlayerId ? [hostPlayerId] : []
   )
+  // the database refuses to turn a spectator into a seat while a round is active (a start won the race): retry
+  if (spectatorResetConflict) {
+    return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
+  }
   if (spectatorResetError) return NextResponse.json({ error: spectatorResetError }, { status: 500 })
 
   // The reset applies only to the round this request CLAIMED (see claimRound): `sessions_played` already holds the claimed value.
@@ -573,6 +587,7 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
     .update(gameUpdate)
     .eq('id', gameId)
     .eq('sessions_played', gameUpdate.sessions_played as number)
+    .eq('status', game.status)
     .select()
     .maybeSingle()
 

@@ -165,6 +165,12 @@ begin
   if v_game.status = 'waiting' then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_waiting', 'games_flipped', false);
   end if;
+  -- A game that was ended otherwise (Admin End) while this leave was pending: the result is published, so the leaver keeps
+  -- the seat. The caller decides the seat again through the lobby function, which retains it. A finish WITHOUT a removal still
+  -- lands on the session (the game row is simply not flipped).
+  if p_remove_player_id is not null and v_game.status = 'finished' then
+    return jsonb_build_object('status', 'retained', 'games_flipped', false);
+  end if;
 
   -- ---- validation (nothing is written until all of it passes) ----
   if jsonb_typeof(p_session_patch) <> 'object' or jsonb_typeof(p_hand_writes) <> 'array' then
@@ -492,7 +498,9 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select uno_team_mode, status into v_team, v_game_status from public.games where id = v_id for update;
+  -- Team-Up is effective only outside No Mercy (initializeUnoGame disables it there): the same rule the app applies
+  select (uno_team_mode and coalesce(uno_mode, 'classic') <> 'no_mercy'), status into v_team, v_game_status
+    from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
@@ -500,6 +508,10 @@ begin
   -- removes it through remove_uno_lobby_seat; a live-leave patch is never applied to an orphan session.
   if v_game_status = 'waiting' then
     return jsonb_build_object('status', 'waiting');
+  end if;
+  -- A game ended otherwise (Admin End) while this leave was pending: the result is published and the seat is retained.
+  if v_game_status = 'finished' then
+    return jsonb_build_object('status', 'retained');
   end if;
   select * into v_session from public.uno_sessions where game_id = v_id for update;
   if not found then
@@ -841,3 +853,33 @@ drop trigger if exists players_seat_only_while_waiting on public.players;
 create trigger players_seat_only_while_waiting
   before insert on public.players
   for each row execute function public.players_seat_only_while_waiting();
+
+-- The same guard for an UPDATE that turns a spectator into a seat (ready / promote / lobby resets): a start that committed
+-- between the route's status check and this update would otherwise leave a seat with no hand / rack and no turn in an ACTIVE
+-- round. (A finished game is not refused: Play Again resets spectators while the game is still `finished`, and no round runs.)
+create or replace function public.players_seat_on_update_only_while_waiting()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_status text;
+begin
+  if coalesce(new.spectator, false) = false and coalesce(old.spectator, true) = true then
+    select status into v_status from public.games where id = new.game_id and game_type in ('uno', 'scrabble') for share;
+    if found and v_status = 'active' then
+      raise exception 'a seat can only be created while the game is waiting' using errcode = 'UF409';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+revoke execute on function public.players_seat_on_update_only_while_waiting() from public, anon, authenticated;
+grant execute on function public.players_seat_on_update_only_while_waiting() to service_role;
+
+drop trigger if exists players_seat_on_update_only_while_waiting on public.players;
+create trigger players_seat_on_update_only_while_waiting
+  before update of spectator on public.players
+  for each row execute function public.players_seat_on_update_only_while_waiting();

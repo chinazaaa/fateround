@@ -338,10 +338,10 @@ declare
 begin
   v_row := jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(171), pg_temp.pid(172)), 'current_turn_index', 0,
     'board', '[]'::jsonb, 'bag', '["Z","Y"]'::jsonb, 'phase', 'playing', 'consecutive_passes', 0, 'status_message', 'dealt', 'clock_mode', 'chess');
-  update public.games set scrabble_clock_mode = 'chess', scrabble_clock_seconds = 9 where id = 'GSG';
+  update public.games set scrabble_clock_mode = 'chess', scrabble_clock_seconds = 300 where id = 'GSG';
   v_states := jsonb_build_array(
-    jsonb_build_object('player_id', pg_temp.pid(171), 'rack', '["A"]'::jsonb, 'score', 0, 'player_order', 0, 'clock_ms_remaining', 9000, 'timed_out', false),
-    jsonb_build_object('player_id', pg_temp.pid(172), 'rack', '["B"]'::jsonb, 'score', 0, 'player_order', 1, 'clock_ms_remaining', 9000, 'timed_out', false));
+    jsonb_build_object('player_id', pg_temp.pid(171), 'rack', '["A"]'::jsonb, 'score', 0, 'player_order', 0, 'clock_ms_remaining', 300000, 'timed_out', false),
+    jsonb_build_object('player_id', pg_temp.pid(172), 'rack', '["B"]'::jsonb, 'score', 0, 'player_order', 1, 'clock_ms_remaining', 300000, 'timed_out', false));
   -- the third seat of the fixture is a spectator here: the deals below cover the two seated players
   update public.players set spectator = true where id = pg_temp.pid(173);
   -- a round in progress is never re-dealt (this is also what serializes two overlapping starts): the game is `active`
@@ -415,7 +415,7 @@ begin
     from public.games where id = 'GSG'), '(active,t,1,1,f)');
   perform pg_temp.assert_eq('6g session republished', ((pg_temp.sess('GSG')).phase, (pg_temp.sess('GSG')).status_message, (pg_temp.sess('GSG')).bag)::text, '(playing,dealt,"[""Z"", ""Y""]")');
   perform pg_temp.assert_eq('6g seats replaced', (select count(*) from public.scrabble_player_state where game_id = 'GSG'), 2::bigint);
-  perform pg_temp.assert_eq('6g new racks', ((pg_temp.st('GSG', 17, 1)).rack, (pg_temp.st('GSG', 17, 1)).score, (pg_temp.st('GSG', 17, 2)).clock_ms_remaining)::text, '("[""A""]",0,9000)');
+  perform pg_temp.assert_eq('6g new racks', ((pg_temp.st('GSG', 17, 1)).rack, (pg_temp.st('GSG', 17, 1)).score, (pg_temp.st('GSG', 17, 2)).clock_ms_remaining)::text, '("[""A""]",0,300000)');
   perform pg_temp.assert_eq('6g other game untouched', (pg_temp.st('GSC', 11, 1)).score, 10);
   perform pg_temp.assert_eq('6g other game session untouched', ((pg_temp.sess('GSC')).phase, (pg_temp.sess('GSC')).status_message)::text, '(playing,playing)');
   -- a second start finds the game no longer `waiting`: refused, nothing is re-dealt, nothing is flipped again
@@ -520,7 +520,8 @@ declare
 begin
   perform pg_temp.assert_eq('6j stale version', public.leave_scrabble_seat('GSL', pg_temp.pid(231), v_v - interval '1 second', '{"status_message":"x"}'::jsonb)->>'status', 'lost');
   perform pg_temp.assert_eq('6j stale: nothing deleted', (select count(*) from public.players where game_id = 'GSL'), 3::bigint);
-  perform pg_temp.assert_eq('6j phase finished', public.leave_scrabble_seat('GSL', pg_temp.pid(231), v_v, '{"phase":"finished"}'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6j phase finished (the rotation drops the leaver, so only the phase guard can reject it)', public.leave_scrabble_seat('GSL', pg_temp.pid(231), v_v,
+    jsonb_build_object('phase', 'finished', 'turn_order', jsonb_build_array(pg_temp.pid(232), pg_temp.pid(233))))->>'reason', 'phase_finished');
   perform pg_temp.assert_eq('6j protected column', public.leave_scrabble_seat('GSL', pg_temp.pid(231), v_v, '{"game_id":"X"}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6j unconvertible value', public.leave_scrabble_seat('GSL', pg_temp.pid(231), v_v, '{"winner_player_id":"not-a-uuid"}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6j 2-d turn_order', public.leave_scrabble_seat('GSL', pg_temp.pid(231), v_v, jsonb_build_object('turn_order', jsonb_build_array(jsonb_build_array(pg_temp.pid(232), pg_temp.pid(233)))))->>'status', 'invalid');
@@ -574,15 +575,15 @@ begin
   perform pg_temp.assert_eq('6k finish: stored', ((pg_temp.st('GSQ', 26, 2)).score, (pg_temp.st('GSQ', 26, 2)).clock_ms_remaining)::text, '(1000000000,1000000000)');
   -- start
   insert into public.games (id, title, host_token, game_type, status, scrabble_clock_mode, scrabble_clock_seconds)
-    values ('GSY', 'range test', 'tok-GSY', 'scrabble', 'waiting', 'chess', 1000000);
+    values ('GSY', 'range test', 'tok-GSY', 'scrabble', 'waiting', 'chess', 600);
   insert into public.players (id, game_id, name) values (pg_temp.pid(291), 'GSY', 'A'), (pg_temp.pid(292), 'GSY', 'B');
   v_w := jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(291), pg_temp.pid(292)), 'phase', 'playing', 'clock_mode', 'chess');
   perform pg_temp.assert_eq('6k start: past range', public.start_scrabble_game('GSY', v_w, jsonb_build_array(
     jsonb_build_object('player_id', pg_temp.pid(291), 'score', 2147483648), jsonb_build_object('player_id', pg_temp.pid(292))))->>'reason', 'state_row');
   perform pg_temp.assert_eq('6k start: nothing written', (select count(*) from public.scrabble_sessions where game_id = 'GSY'), 0::bigint);
-  perform pg_temp.assert_eq('6k start: 1000000000 order and clock fit', public.start_scrabble_game('GSY', v_w, jsonb_build_array(
-    jsonb_build_object('player_id', pg_temp.pid(291), 'player_order', 1000000000, 'clock_ms_remaining', 1000000000, 'score', -3),
-    jsonb_build_object('player_id', pg_temp.pid(292), 'clock_ms_remaining', 1000000000)))->>'status', 'started');
+  perform pg_temp.assert_eq('6k start: a 1000000000 player_order fits', public.start_scrabble_game('GSY', v_w, jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(291), 'player_order', 1000000000, 'clock_ms_remaining', 600000, 'score', -3),
+    jsonb_build_object('player_id', pg_temp.pid(292), 'clock_ms_remaining', 600000)))->>'status', 'started');
 end $$;
 
 -- 6k1. The start persists ONE resolved clock mode: a deal that omits it must not keep the mode of the finished session row it
@@ -660,6 +661,68 @@ begin
   perform pg_temp.assert_eq('6k5 once settled the removal proceeds', public.remove_scrabble_lobby_seat('GSV', pg_temp.pid(461))->>'status', 'removed');
 end $$;
 
+-- 6k6. A move on a `waiting` game's orphan session is refused (nothing applied); a finish with a removal after the game was
+--      ended otherwise keeps the seat; a deal never gives a spectator a rack; the chess bank is the RESOLVED one; the turn
+--      index is resolved against the new rotation.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GSW2', 47);
+  v_w jsonb := jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(471), 'score', 5));
+  v_out jsonb;
+begin
+  update public.games set status = 'waiting' where id = 'GSW2';
+  perform pg_temp.assert_eq('6k6 move on a waiting game', public.apply_scrabble_move('GSW2', v_v, '{"status_message":"m"}'::jsonb, v_w)->>'reason', 'game_waiting');
+  perform pg_temp.assert_eq('6k6 nothing applied', ((pg_temp.sess('GSW2')).updated_at = v_v, (pg_temp.st('GSW2', 47, 1)).score)::text, '(t,10)');
+  -- Admin End won the race with a two-seat leave
+  update public.games set status = 'finished' where id = 'GSW2';
+  v_out := public.finish_scrabble_session('GSW2', v_v, '{"status_message":"x"}'::jsonb, '[]'::jsonb, pg_temp.pid(471));
+  perform pg_temp.assert_eq('6k6 finishing leave after Admin End retains the seat', (v_out->>'status', (select count(*) from public.players where id = pg_temp.pid(471)))::text, '(retained,1)');
+  perform pg_temp.assert_eq('6k6 a leave patch after Admin End retains the seat', public.leave_scrabble_seat('GSW2', pg_temp.pid(471), v_v,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(472), pg_temp.pid(473))))->>'status', 'retained');
+  perform pg_temp.assert_eq('6k6 ...and nothing was deleted', (select count(*) from public.players where game_id = 'GSW2'), 3::bigint);
+end $$;
+
+do $$
+declare
+  v_row jsonb;
+begin
+  insert into public.games (id, title, host_token, game_type, status, scrabble_clock_mode, scrabble_clock_seconds)
+    values ('GSX2', 'deal checks', 'tok-GSX2', 'scrabble', 'waiting', 'chess', 0);
+  insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(481), 'GSX2', 'A', false), (pg_temp.pid(482), 'GSX2', 'B', false), (pg_temp.pid(483), 'GSX2', 'Spec', true);
+  v_row := jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(481), pg_temp.pid(482)), 'phase', 'playing', 'clock_mode', 'chess');
+  -- a stored bank of 0 resolves to the 600-second default: a deal built for another bank is refused
+  perform pg_temp.assert_eq('6k6 stored zero bank, other deal', public.start_scrabble_game('GSX2', v_row, jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(481), 'clock_ms_remaining', 900000), jsonb_build_object('player_id', pg_temp.pid(482), 'clock_ms_remaining', 900000)))->>'status', 'settings_changed');
+  -- a spectator is never dealt a rack or a turn
+  perform pg_temp.assert_eq('6k6 a spectator in the deal', public.start_scrabble_game('GSX2',
+    v_row || jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(481), pg_temp.pid(482), pg_temp.pid(483))), jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(481), 'clock_ms_remaining', 600000), jsonb_build_object('player_id', pg_temp.pid(482), 'clock_ms_remaining', 600000),
+    jsonb_build_object('player_id', pg_temp.pid(483), 'clock_ms_remaining', 600000)))->>'reason', 'state_row');
+  -- the turn index must name a seat of the new rotation
+  perform pg_temp.assert_eq('6k6 turn index outside the rotation', public.start_scrabble_game('GSX2', v_row || '{"current_turn_index":2}'::jsonb, jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(481), 'clock_ms_remaining', 600000), jsonb_build_object('player_id', pg_temp.pid(482), 'clock_ms_remaining', 600000)))->>'reason', 'turn_index');
+  -- a rematch with fewer seats and no index starts at seat 0 (the finished session's index is not kept)
+  insert into public.scrabble_sessions (game_id, turn_order, phase, current_turn_index)
+    values ('GSX2', array[pg_temp.pid(481), pg_temp.pid(482), pg_temp.pid(483)], 'finished', 2);
+  perform pg_temp.assert_eq('6k6 rematch deal', public.start_scrabble_game('GSX2', v_row, jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(481), 'clock_ms_remaining', 600000), jsonb_build_object('player_id', pg_temp.pid(482), 'clock_ms_remaining', 600000)))->>'status', 'started');
+  perform pg_temp.assert_eq('6k6 the index was resolved against the new rotation', (pg_temp.sess('GSX2')).current_turn_index, 0);
+end $$;
+
+-- 6k7. A spectator-to-seat UPDATE is refused while the round is active (a start committed after the route's check).
+do $$
+begin
+  perform pg_temp.mk('GSZ', 49);
+  update public.players set spectator = true where id = pg_temp.pid(493);
+  begin
+    update public.players set spectator = false where id = pg_temp.pid(493);
+    raise exception 'FAIL 6k7: a spectator became a seat in an active scrabble round';
+  exception when sqlstate 'UF409' then null; end;
+  update public.games set status = 'finished' where id = 'GSZ';
+  update public.players set spectator = false where id = pg_temp.pid(493);
+  perform pg_temp.assert_eq('6k7 a finished game (Play Again resets) is not refused', (select spectator from public.players where id = pg_temp.pid(493)), false);
+end $$;
+
 -- 6k2. A JSON null aimed at a NOT NULL column is `invalid` (never a raised error) in every function that writes a patch.
 do $$
 declare
@@ -671,6 +734,7 @@ begin
   perform pg_temp.assert_eq('6k2 leave', public.leave_scrabble_seat('GSN', pg_temp.pid(281), v_v, '{"current_turn_index":null}'::jsonb)->>'reason', 'null_required_column');
   update public.games set status = 'waiting' where id = 'GSN';
   perform pg_temp.assert_eq('6k2 start', public.start_scrabble_game('GSN', '{"phase":"playing","turn_order":[],"current_turn_index":null}'::jsonb, v_w)->>'reason', 'null_required_column');
+  update public.games set status = 'active' where id = 'GSN';
   perform pg_temp.assert_eq('6k2 a null on a NULLABLE column is fine', public.apply_scrabble_move('GSN', v_v, '{"winner_player_id":null}'::jsonb, v_w)->>'status', 'applied');
   perform pg_temp.assert_eq('6k2 nothing else written', (select count(*) from public.players where game_id = 'GSN'), 3::bigint);
 end $$;

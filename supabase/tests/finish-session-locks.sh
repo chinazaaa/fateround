@@ -57,7 +57,13 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 reap() { # pid, description
   for _ in $(seq 1 100); do kill -0 "$1" 2>/dev/null || break; sleep 0.1; done
   kill -0 "$1" 2>/dev/null && fail "worker did not exit: $2"
-  wait "$1" || fail "worker failed: $2"
+  local rc=0
+  wait "$1" || rc=$?
+  # a reaped child's pid may be reused by an unrelated process: it must never be signalled by the exit handler
+  local keep=() w
+  for w in ${WORKERS[@]+"${WORKERS[@]}"}; do [ "$w" = "$1" ] || keep+=("$w"); done
+  WORKERS=(${keep[@]+"${keep[@]}"})
+  [ "$rc" -eq 0 ] || fail "worker failed: $2"
 }
 wait_for() { # description, sql returning t when satisfied
   local out
@@ -288,7 +294,8 @@ open_gate
 wait_for "the live leave answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_F" "case F"
 reap "$W1" "case F first backend"
-[ "$(cat "$OUT_F")" = "lost" ] || fail "case F: expected the live leave to be 'lost', got '$(cat "$OUT_F")'"
+# the finish committed the round AND the games row: the leave is answered `retained` (the game is finished) or `lost` (a stale version)
+case "$(cat "$OUT_F")" in retained|lost) ;; *) fail "case F: expected the live leave to be 'retained' or 'lost', got '$(cat "$OUT_F")'" ;; esac
 [ "$(psqlq -c "select (select count(*) from public.players where game_id = 'FINLF$S') || '/' || (select count(*) from public.scrabble_player_state where game_id = 'FINLF$S')")" = "2/2" ] || fail "case F: the leave deleted rows of the finished round"
 # the published result itself is preserved (the finish committed: game and session finished, P11's score written)
 [ "$(psqlq -c "select (select status from public.games where id = 'FINLF$S') || '/' || (select phase from public.scrabble_sessions where game_id = 'FINLF$S') || '/' || (select score from public.scrabble_player_state where game_id = 'FINLF$S' and player_id = '$P11')")" = "finished/finished/7" ] || fail "case F: the published result (finished game and session, P11 score 7) was not preserved"
@@ -343,7 +350,7 @@ W1=$!
 track $W1
 wait_for "the start holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_H="$TMPD/out_H"
-PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "do \$\$ begin insert into public.players (id, game_id, name, spectator) values ('$P17', 'FINLH$S', 'Late', false); raise notice 'JOIN-INSERTED'; exception when sqlstate 'UF409' then raise notice 'JOIN-REFUSED'; end \$\$" >"$OUT_H" 2>&1 &
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "set client_min_messages = notice; do \$\$ begin insert into public.players (id, game_id, name, spectator) values ('$P17', 'FINLH$S', 'Late', false); raise notice 'JOIN-INSERTED'; exception when sqlstate 'UF409' then raise notice 'JOIN-REFUSED'; end \$\$" >"$OUT_H" 2>&1 &
 W_H=$!
 track $W_H
 wait_for "the join waits on the start" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"

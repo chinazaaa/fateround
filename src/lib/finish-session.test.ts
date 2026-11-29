@@ -68,6 +68,11 @@ describe('callFinishRpc', () => {
     })
   })
 
+  it('retained: a leave that lost to Admin End keeps the seat, no bookkeeping', async () => {
+    expect(await call({ data: { status: 'retained', games_flipped: false } })).toEqual({ won: false, retained: true })
+    expect(recover).not.toHaveBeenCalled()
+  })
+
   it('invalid and rpc errors are internal errors', async () => {
     expect(await call({ data: { status: 'invalid', reason: 'x' } })).toEqual({
       won: false,

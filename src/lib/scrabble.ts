@@ -1256,6 +1256,7 @@ async function removeScrabblePlayerOnce(
       const finished = await finishScrabbleRound(supabase, gameId, session, { patch: update, removePlayerId: playerId })
       // An old deal under a game that never activated (`waiting`) has no live round to finish: the seat is a lobby seat.
       if (finished.waiting) return removeScrabbleLobbySeat(supabase, gameId, playerId)
+      if (finished.retained) return { error: null, retained: true }
       if (finished.error) return { error: finished.error }
       if (finished.won) return { error: null }
       // Another request finished the round first (or the version moved): decide again from the locked rows. A
@@ -1278,6 +1279,8 @@ async function removeScrabblePlayerOnce(
     if (leftOutcome.status === 'lost') return 'retry'
     // `waiting`: an old deal under a game that never activated is a lobby, not a live round
     if (leftOutcome.status === 'waiting') return removeScrabbleLobbySeat(supabase, gameId, playerId)
+    // the game was ended otherwise (Admin End) while this leave was pending: the result is published, the seat is kept
+    if (leftOutcome.status === 'retained') return { error: null, retained: true }
     if (leftOutcome.status !== 'left') {
       return {
         error: internalErrorMessage(
@@ -1317,7 +1320,11 @@ async function removeScrabbleLobbySeat(
   if (outcome.status === 'retained') return { error: null, retained: true }
   // the finished round still owes its bookkeeping, which reads this seat's score row: run it, then decide again
   if (outcome.status === 'bookkeeping_pending') {
-    await recoverOwedBookkeeping(supabase, gameId)
+    const recovered = await recoverOwedBookkeeping(supabase, gameId)
+    // a database failure is an error (the seat is kept); a lease another worker holds, or a completed recovery, retries
+    if (recovered.state === 'error') {
+      return { error: internalErrorMessage('scrabble', recovered.error ?? 'bookkeeping recovery') }
+    }
     return 'retry'
   }
   if (outcome.status !== 'removed') {

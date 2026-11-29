@@ -314,7 +314,7 @@ export async function resetSpectatorsForLobby(
   supabase: SupabaseClient,
   gameId: string,
   exceptPlayerIds: string[] = []
-): Promise<{ error: string | null }> {
+): Promise<{ error: string | null; conflict?: boolean }> {
   const { error: resetError } = await supabase
     .from('players')
     .update({ spectator: true })
@@ -331,5 +331,6 @@ export async function resetSpectatorsForLobby(
     .eq('is_eliminated', false)
     .in('id', exceptPlayerIds)
 
-  return { error: readyError?.message ?? null }
+  // UF409: the database refuses to turn a spectator into a seat while a UNO / Scrabble round is active (a start won the race)
+  return { error: readyError?.message ?? null, conflict: readyError?.code === 'UF409' ? true : undefined }
 }

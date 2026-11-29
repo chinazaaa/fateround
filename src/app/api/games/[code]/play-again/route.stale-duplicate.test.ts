@@ -36,7 +36,7 @@ vi.mock('@/lib/finish-session', async (importOriginal) => ({
 }))
 
 let game: Record<string, unknown>
-let stored: { sessions_played: number; finish_bookkeeping: unknown }
+let stored: { sessions_played: number; finish_bookkeeping: unknown; status: string; session_started_at: string | null }
 /** every write, in order: `games:<json payload>@<sessions_played filter>` or `<table>:delete` */
 const log: string[] = []
 let failRoundsDelete = false
@@ -50,7 +50,11 @@ const supabase = makeSupabaseStub({
       const wants = ctx.filters['sessions_played']
       const payload = ctx.payload as Record<string, unknown>
       log.push(`games:update ${JSON.stringify(Object.keys(payload).sort())}@${String(wants)}`)
+      // the claim / reset must name the WHOLE state read: the round counter AND the status / start time a start changes
       if (wants !== stored.sessions_played) return { data: null, error: null }
+      if ('status' in ctx.filters && ctx.filters['status'] !== stored.status) return { data: null, error: null }
+      if ('session_started_at' in ctx.filters && ctx.filters['session_started_at'] !== stored.session_started_at)
+        return { data: null, error: null }
       if (typeof payload.sessions_played === 'number') stored.sessions_played = payload.sessions_played
       return { data: { ...game, ...payload }, error: null }
     }
@@ -82,7 +86,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   game = gameRow({ status: 'finished', game_type: 'uno', sessions_played: 1 })
-  stored = { sessions_played: 1, finish_bookkeeping: null }
+  stored = { sessions_played: 1, finish_bookkeeping: null, status: 'finished', session_started_at: null }
   log.length = 0
   failRoundsDelete = false
   bookkeepingReads = 0
@@ -161,5 +165,24 @@ describe('POST /api/games/[code]/play-again — claiming the round before destro
     bookkeepingReads = 0
     failBookkeepingRead = null
     expect((await post()).status).toBe(409)
+  })
+
+  it('a start that activated the game after this request read it (the counter did not move) loses the claim: nothing is cleared', async () => {
+    // the request read `waiting`; start_uno_game then activated the round WITHOUT touching sessions_played
+    game = gameRow({ status: 'waiting', game_type: 'uno', sessions_played: 1, session_started_at: null })
+    stored.status = 'active'
+    stored.session_started_at = '2026-01-01T00:00:00.000Z'
+    const res = await post()
+    expect(res.status).toBe(409)
+    expect(log.filter((l) => !l.startsWith('games:update'))).toEqual([])
+    expect(clearUnoSessionData).not.toHaveBeenCalled()
+  })
+
+  it('a UNO lobby (waiting) has no round data to clear: the per-game clearer does not run, the reset still happens', async () => {
+    game = gameRow({ status: 'waiting', game_type: 'uno', sessions_played: 1, session_started_at: null })
+    stored.status = 'waiting'
+    const res = await post()
+    expect(res.status).toBe(200)
+    expect(clearUnoSessionData).not.toHaveBeenCalled()
   })
 })

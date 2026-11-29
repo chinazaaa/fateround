@@ -21,6 +21,8 @@ export type FinishResult = {
   roundMismatch?: boolean
   /** The game is still `waiting` (an old deal that never activated): there is no live round to finish. */
   waiting?: boolean
+  /** The game was ended otherwise while a leave was pending: the result is published and the leaver KEEPS the seat. */
+  retained?: boolean
 }
 
 /**
@@ -64,6 +66,7 @@ export async function callFinishRpc(
   // `round`: the finish was decided about another round (a rematch); distinct from a stale version.
   if (outcome.status === 'lost')
     return outcome.reason === 'round' ? { won: false, roundMismatch: true } : { won: false }
+  if (outcome.status === 'retained') return { won: false, retained: true }
   if (outcome.status !== 'finished' && outcome.status !== 'already_finished') {
     return {
       won: false,

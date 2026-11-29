@@ -72,6 +72,10 @@ export async function POST(req: NextRequest) {
     .select()
     .single()
 
+  // the database refuses to turn a spectator into a seat while a UNO / Scrabble round is active (a start won the race)
+  if (updateError?.code === 'UF409') {
+    return NextResponse.json({ error: 'The game just started — please try again.' }, { status: 409 })
+  }
   if (updateError || !updated) {
     return NextResponse.json({ error: updateError?.message ?? 'Failed to update player' }, { status: 500 })
   }

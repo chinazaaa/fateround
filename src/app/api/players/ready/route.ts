@@ -62,6 +62,10 @@ export async function POST(req: NextRequest) {
     .eq('id', auth.player.id)
     .eq('game_id', gameCode)
 
+  // the database refuses to turn a spectator into a seat while a UNO / Scrabble round is active (a start won the race)
+  if (error?.code === 'UF409') {
+    return NextResponse.json({ error: 'The game just started — please try again.' }, { status: 409 })
+  }
   if (error) return NextResponse.json({ error: internalErrorMessage('players/ready', error) }, { status: 500 })
 
   return NextResponse.json({ success: true })
