@@ -600,6 +600,12 @@ begin
   -- ONE resolved clock mode for validation AND persistence: a deal that omits it must not keep the mode of the old
   -- (finished) session row it replaces.
   p_session_row := jsonb_set(p_session_row, '{clock_mode}', to_jsonb(coalesce(v_clock_mode, 'standard')));
+  -- a deal that does not carry a board starts on the EMPTY 15 x 15 grid (the same grid emptyScrabbleBoard() builds): `[]` would
+  -- make the first word placement read a row that does not exist
+  if not (p_session_row ? 'board') then
+    p_session_row := jsonb_set(p_session_row, '{board}',
+      (select jsonb_agg((select jsonb_agg('null'::jsonb) from generate_series(1, 15))) from generate_series(1, 15)));
+  end if;
   -- The turn index is resolved against the NEW rotation on insert AND update: an omitted index starts at seat 0 (it must not
   -- keep the finished session's index), a supplied one must name a seat of the rotation.
   if not (p_session_row ? 'current_turn_index') then

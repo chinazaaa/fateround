@@ -1448,8 +1448,9 @@ function mergeHandWrites(writes: UnoHandWrite[]): UnoHandWrite[] {
 }
 
 /**
- * The session claim of a move. Without `writes` it is the plain compare-and-swap UPDATE. With the move's hand /
- * stats / spectator writes it is ONE database transaction (apply_uno_move): the new session version and the hands it
+ * The session claim of a move. EVERY move goes through apply_uno_move, with or without `writes`: a session-only move (a pass,
+ * the UNO call) keeps the version claim AND the active-game check (a game ended otherwise answers `lost`). With the move's hand /
+ * stats / spectator writes the claim and those writes are ONE database transaction: the new session version and the hands it
  * describes become visible together, so a finish, a leave or the next player's move can never act on a version whose
  * hand writes are still pending, and a lost claim writes no hand at all.
  */
@@ -3326,7 +3327,7 @@ export async function processUnoChallenge(
         draw_pile: drawResult.drawPile,
         discard_pile: drawResult.discardPile,
         current_turn_index: session.current_turn_index,
-        status_message: `Challenge won — ${playerName(playerNames, wd4PlayerId)} was hiding a ${prevLabel} card! ${playerName(playerNames, wd4PlayerId)} draws ${penalty}. ${playerName(playerNames, playerId)}'s turn${colorHint}`,
+        status_message: `Challenge won — ${playerName(playerNames, wd4PlayerId)} was hiding a ${prevLabel} card! ${playerName(playerNames, wd4PlayerId)} draws ${drawResult.drawnCount}. ${playerName(playerNames, playerId)}'s turn${colorHint}`,
       }),
       timerSeconds,
       session.updated_at,

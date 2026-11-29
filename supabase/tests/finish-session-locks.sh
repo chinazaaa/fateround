@@ -18,6 +18,15 @@
 set -euo pipefail
 
 DB="${DB:-postgresql://postgres:postgres@127.0.0.1:54322/postgres}"
+# The wrappers below bound every call with PGCONNECT_TIMEOUT / PGOPTIONS (statement and lock timeouts). A connection string that carries its
+# own `options` or `connect_timeout` would silently override them (a held fixture lock could then hang the startup cleanup), so such a
+# string is refused before any fixture is created.
+case "$DB" in
+  *options=* | *connect_timeout=*)
+    echo "FAIL: DB must not set 'options' or 'connect_timeout' (the test installs its own deadlines)" >&2
+    exit 1
+    ;;
+esac
 # Every run gets its OWN application names, advisory-lock gate, fixture game ids and player ids, and its cleanup only
 # touches those: a second run against the same database never terminates the first run's sessions or deletes its rows.
 RUN="$(printf '%04x' $((RANDOM % 65536)))"

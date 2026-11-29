@@ -77,7 +77,13 @@ as $fn$
     (case p_table
       when 'scrabble_sessions' then
         (not (p_payload ? 'bag') or jsonb_typeof(p_payload->'bag') = 'array')
-        and (not (p_payload ? 'board') or jsonb_typeof(p_payload->'board') = 'array')
+        -- a board is the full 15 x 15 grid (an empty or ragged one makes the next placement read a row / cell that is not there)
+        and (not (p_payload ? 'board') or case when jsonb_typeof(p_payload->'board') = 'array' then
+              jsonb_array_length(p_payload->'board') = 15
+              and not exists (
+                select 1 from jsonb_array_elements(p_payload->'board') r
+                where case when jsonb_typeof(r) = 'array' then jsonb_array_length(r) <> 15 else true end)
+            else false end)
         and (not (p_payload ? 'last_move') or jsonb_typeof(p_payload->'last_move') in ('object', 'null'))
       when 'uno_sessions' then
         (not (p_payload ? 'draw_pile') or jsonb_typeof(p_payload->'draw_pile') = 'array')

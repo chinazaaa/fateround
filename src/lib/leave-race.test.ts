@@ -1007,6 +1007,20 @@ describe('removeUnoPlayer — Wild Draw Four challenge', () => {
     expect(t.uno_sessions[0].phase).toBe('playing')
   })
 
+  it('a won challenge reports the cards the bluffer ACTUALLY draws when the deck runs short', async () => {
+    const t = wd4Tables([{ id: 'A1', color: 'red', value: '5' }])
+    t.uno_sessions[0].draw_pile = [
+      { id: 'p0', color: 'blue', value: '1' },
+      { id: 'p1', color: 'blue', value: '2' },
+    ]
+    const before = handCount(t, 'A')
+    expect((await processUnoChallenge(makeDb(t).supabase, 'G', 'B', true)).error).toBeUndefined()
+    const drawn = handCount(t, 'A') - before
+    expect(drawn).toBe(2)
+    expect(String(t.uno_sessions[0].status_message)).toContain('draws 2.')
+    expect(String(t.uno_sessions[0].status_message)).not.toContain('draws 4')
+  })
+
   it('Team-Up: the +4 player leaving also drops the challenge', async () => {
     const t = wd4Tables([{ id: 'A1', color: 'red', value: '5' }])
     t.games[0].uno_team_mode = true

@@ -36,6 +36,10 @@ begin
   return (select updated_at from public.scrabble_sessions where game_id = gid);
 end $$;
 
+-- the empty 15 x 15 board (what emptyScrabbleBoard() builds)
+create function pg_temp.grid() returns jsonb language sql as $$
+  select jsonb_agg((select jsonb_agg('null'::jsonb) from generate_series(1, 15))) from generate_series(1, 15) $$;
+
 create function pg_temp.sid(gid text, n int, k int) returns uuid language sql as $$
   select id from public.scrabble_player_state where game_id = gid and player_id = pg_temp.pid(n * 10 + k) $$;
 
@@ -413,6 +417,9 @@ declare
   v_v timestamptz := pg_temp.mk('GZJ1', 71);
 begin
   perform pg_temp.assert_eq('6e7 move: numeric bag', public.apply_scrabble_move('GZJ1', v_v, '{"bag":42}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6e7 move: an empty board is unusable', public.apply_scrabble_move('GZJ1', v_v, '{"board":[]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6e7 move: a ragged board is unusable', public.apply_scrabble_move('GZJ1', v_v, jsonb_build_object('board', pg_temp.grid() || '[[]]'::jsonb), '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6e7 move: a short row is unusable', public.apply_scrabble_move('GZJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{3}', '[null]'::jsonb)), '[]'::jsonb)->>'reason', 'json_shape');
   perform pg_temp.assert_eq('6e7 move: object board', public.apply_scrabble_move('GZJ1', v_v, '{"board":{"a":1}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
   perform pg_temp.assert_eq('6e7 move: array last_move', public.apply_scrabble_move('GZJ1', v_v, '{"last_move":[1]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
   perform pg_temp.assert_eq('6e7 finish: string bag', public.finish_scrabble_session('GZJ1', v_v, '{"bag":"x"}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
@@ -423,7 +430,7 @@ begin
     jsonb_build_object('bag', 7, 'phase', 'playing', 'turn_order', jsonb_build_array(pg_temp.pid(811), pg_temp.pid(812))),
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(811)), jsonb_build_object('player_id', pg_temp.pid(812))))->>'reason', 'json_shape');
   perform pg_temp.assert_eq('6e7 nothing written', (pg_temp.sess('GZJ1')).updated_at = v_v, true);
-  perform pg_temp.assert_eq('6e7 arrays and null last_move are valid', public.apply_scrabble_move('GZJ1', v_v, '{"bag":[],"board":[],"last_move":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6e7 arrays and null last_move are valid', public.apply_scrabble_move('GZJ1', v_v, jsonb_build_object('bag', '[]'::jsonb, 'board', pg_temp.grid(), 'last_move', null), '[]'::jsonb)->>'status', 'applied');
 end $$;
 
 -- 6f. A game that was already ended otherwise keeps its finished_at: the finish still lands on the session, flips nothing.
@@ -497,7 +504,7 @@ declare
   v_out jsonb;
 begin
   v_row := jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(171), pg_temp.pid(172)), 'current_turn_index', 0,
-    'board', '[]'::jsonb, 'bag', '["Z","Y"]'::jsonb, 'phase', 'playing', 'consecutive_passes', 0, 'status_message', 'dealt', 'clock_mode', 'chess');
+    'board', pg_temp.grid(), 'bag', '["Z","Y"]'::jsonb, 'phase', 'playing', 'consecutive_passes', 0, 'status_message', 'dealt', 'clock_mode', 'chess');
   update public.games set scrabble_clock_mode = 'chess', scrabble_clock_seconds = 300 where id = 'GSG';
   v_states := jsonb_build_array(
     jsonb_build_object('player_id', pg_temp.pid(171), 'rack', '["A"]'::jsonb, 'score', 0, 'player_order', 0, 'clock_ms_remaining', 300000, 'timed_out', false),
@@ -773,8 +780,8 @@ begin
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(431)), jsonb_build_object('player_id', pg_temp.pid(432))))->>'status', 'started');
   perform pg_temp.assert_eq('6k1 the persisted clock mode is the resolved one', (pg_temp.sess('GSR')).clock_mode, 'standard');
   -- a SPARSE rematch deal keeps nothing of the finished round: board, bag, result and counters are the fresh-start defaults
-  perform pg_temp.assert_eq('6k1 sparse rematch resets the round', ((pg_temp.sess('GSR')).board, (pg_temp.sess('GSR')).bag, (pg_temp.sess('GSR')).winner_player_id is null,
-    (pg_temp.sess('GSR')).is_tie, (pg_temp.sess('GSR')).consecutive_passes, (pg_temp.sess('GSR')).last_move is null)::text, '([],[],t,f,0,t)');
+  perform pg_temp.assert_eq('6k1 sparse rematch resets the round', ((pg_temp.sess('GSR')).board = pg_temp.grid(), (pg_temp.sess('GSR')).bag, (pg_temp.sess('GSR')).winner_player_id is null,
+    (pg_temp.sess('GSR')).is_tie, (pg_temp.sess('GSR')).consecutive_passes, (pg_temp.sess('GSR')).last_move is null)::text, '(t,[],t,f,0,t)');
   -- leave of a waiting game
   update public.games set status = 'waiting' where id = 'GSR';
   v_v := (pg_temp.sess('GSR')).updated_at;
