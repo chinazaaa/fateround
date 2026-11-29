@@ -8,6 +8,7 @@ const finish = vi.hoisted(() => ({
   bookkeeping: 'none' as string,
   /** The state a bookkeeping recovery reports (an unbound one: the recheck of the reset guard). */
   recovery: 'none' as string,
+  recoveryCalls: 0,
 }))
 vi.mock('@/lib/game-finish', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/game-finish')>()),
@@ -18,7 +19,10 @@ vi.mock('@/lib/game-finish', async (importOriginal) => ({
   // The claim of a deferred host-left finish: recorded with the finish it is bound to.
   recoverFinishBookkeeping: async (_s: unknown, gameId: string, expectedFinishedAt?: string) => {
     if (expectedFinishedAt) deferred.bookkeeping.push([gameId, expectedFinishedAt])
-    return { state: expectedFinishedAt ? 'none' : finish.recovery }
+    if (expectedFinishedAt) return { state: 'none' }
+    // the first unbound check (before any leave is completed) sees nothing owed; the recheck AFTER the completion sees `recovery`
+    finish.recoveryCalls += 1
+    return { state: finish.recoveryCalls === 1 ? 'none' : finish.recovery }
   },
 }))
 // What a deferred host-left finish owes besides the bookkeeping: the session-bound cleanup.
@@ -402,6 +406,22 @@ describe('leaveWordRushPlayer', () => {
       data: args.p_stage === 'leave' ? leave : del,
     })
 
+  it('a session that replaced the one the leave was recorded in is left alone: nothing is reconciled or deleted', async () => {
+    const f = fake(baseSession({ roster: ['a', 'd'], leavers: ['b'] }), {
+      rpc: answerFor({ status: 'left', session_id: 'S-OLD' }),
+      seatsPresent: ['b'],
+    })
+    expect(await leaveWordRushPlayer(f.client, 'GAME', 'b')).toEqual({ status: 'session_changed' })
+    // only the leave stage ran: no delete stage against the new session
+    expect(f.rpcCalls.map((c) => c.args.p_stage)).toEqual(['leave'])
+  })
+
+  it('a pass that captured no leavers reconciles nothing and deletes nothing', async () => {
+    const f = fake(baseSession({ roster: ['a', 'd'], leavers: [] }))
+    expect(await completeWordRushLeaves(f.client, 'GAME')).toEqual({ statuses: {}, hostEnded: {} })
+    expect(f.rpcCalls).toEqual([])
+  })
+
   it('stage `leave` names the game and player; a host leave carries the session generation and the bookkeeping flag', async () => {
     const f = fake(baseSession({ leavers: [] }), { rpc: answerFor({ status: 'left' }) })
     await leaveWordRushPlayer(f.client, 'GAME', 'b', {
@@ -515,15 +535,33 @@ describe('ensureWordRushGameFinalized completes the recorded leaves before Play 
     expect((await ensureWordRushGameFinalized(f.client, 'GAME')).error).toMatch(/could not be removed/)
   })
 
+  it('the control: when the recheck after the completion finds the bookkeeping done, the reset is allowed', async () => {
+    finish.recovery = 'done'
+    finish.recoveryCalls = 0
+    try {
+      const f = fake(baseSession({ roster: ['a', 'd'], leavers: ['b'] }), {
+        rpc: () => ({ data: { status: 'deleted' } }),
+      })
+      expect(await ensureWordRushGameFinalized(f.client, 'GAME')).toEqual({})
+      expect(finish.recoveryCalls).toBe(2)
+    } finally {
+      finish.recovery = 'none'
+    }
+  })
+
   it.each(['held', 'retry', 'error'])(
     'refuses while the finish a completed leave wrote still has its bookkeeping %s (a live runner may be reading the rows)',
     async (state) => {
       finish.recovery = state
+      finish.recoveryCalls = 0
       try {
         const f = fake(baseSession({ roster: ['a', 'd'], leavers: ['b'] }), {
           rpc: () => ({ data: { status: 'deleted' } }),
         })
         expect((await ensureWordRushGameFinalized(f.client, 'GAME')).error).toMatch(/still being finalized/)
+        // the leave was COMPLETED first (the guard did not exit at its first check), then the recheck refused the reset
+        expect(f.rpcCalls.map((c) => c.args.p_stage)).toEqual(['delete'])
+        expect(finish.recoveryCalls).toBe(2)
       } finally {
         finish.recovery = 'none'
       }

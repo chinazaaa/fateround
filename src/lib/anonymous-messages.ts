@@ -223,7 +223,8 @@ async function finishAndClearSession(
   supabase: SupabaseClient,
   gameId: string,
   onlyIfActive: boolean,
-  onlySessionStartedAt?: string | null
+  onlySessionStartedAt?: string | null,
+  onlyIfLive = false
 ): Promise<FinishGameResult> {
   const { markGameFinished } = await import('@/lib/game-finish')
   const {
@@ -233,6 +234,7 @@ async function finishAndClearSession(
   } = await markGameFinished(supabase, gameId, undefined, {
     onlyIfActive,
     ...(onlySessionStartedAt !== undefined ? { onlySessionStartedAt } : {}),
+    ...(onlyIfLive ? { onlyIfLive } : {}),
   })
   if (gameError) return { error: internalErrorMessage('anonymous-messages', gameError), won: false }
 
@@ -285,22 +287,25 @@ export async function finishAnonymousRoomSession(
   {
     onlyIfActive = false,
     onlySessionStartedAt,
+    onlyIfLive = false,
   }: {
     onlyIfActive?: boolean
+    /** A compare-and-set on a live (waiting or active) game: the admin end, which must not overwrite an earlier finish. */
+    onlyIfLive?: boolean
     /** Finish only the session that started at this time (requires onlyIfActive): a restarted room is left alone. */
     onlySessionStartedAt?: string | null
   } = {}
 ): Promise<FinishGameResult> {
-  return finishAndClearSession(supabase, gameId, onlyIfActive, onlySessionStartedAt)
+  return finishAndClearSession(supabase, gameId, onlyIfActive, onlySessionStartedAt, onlyIfLive)
 }
 
 /** Close a secret message board and wipe inbox data (same retention as anonymous rooms). */
 export async function finishSecretMessageBoard(
   supabase: SupabaseClient,
   gameId: string,
-  { onlyIfActive = false }: { onlyIfActive?: boolean } = {}
+  { onlyIfActive = false, onlyIfLive = false }: { onlyIfActive?: boolean; onlyIfLive?: boolean } = {}
 ): Promise<FinishGameResult> {
-  return finishAndClearSession(supabase, gameId, onlyIfActive)
+  return finishAndClearSession(supabase, gameId, onlyIfActive, undefined, onlyIfLive)
 }
 
 /** Clear inbox and reopen a secret message board. */

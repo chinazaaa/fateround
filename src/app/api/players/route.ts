@@ -2086,7 +2086,11 @@ async function endGameIfHostAlone(
       return { result: 'finished', ...(finished_at && generation_matches !== false ? { finishedAt: finished_at } : {}) }
     }
     // Finished for another reason (read under the lock): the host's seat belongs to a result and must not be removed.
-    return { result: (data as { game_status?: string }).game_status === 'finished' ? 'closed' : 'continue' }
+    if ((data as { game_status?: string }).game_status === 'finished') {
+      // Finished for another reason: the finish read under the lock still binds the finished-game handling that follows.
+      return { result: 'closed', ...(finished_at && generation_matches !== false ? { finishedAt: finished_at } : {}) }
+    }
+    return { result: 'continue' }
   }
   return { result: 'error' }
 }
@@ -2383,7 +2387,7 @@ async function removePlayer(
     // "not deleted" answer clears this. A later failure (the team reconcile, or the delete's own error) must not hide an
     // unresolved handoff, and nothing may imply a retry works unless the seat is known to remain.
     ctx.seatMayBeRemoved = true
-    const { error, gameFinished, hostEnded, sessionChanged } = await removeCodewordsPlayer(
+    const { error, gameFinished, hostEnded, sessionChanged, handoffSettled } = await removeCodewordsPlayer(
       getSupabaseAdmin(),
       id,
       playerId,
@@ -2395,6 +2399,8 @@ async function removePlayer(
       ctx.handoff = null
       return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
     }
+    // The handoff committed in the transaction that deleted the seat: settling it again would only add a way to fail.
+    if (handoffSettled) ctx.handoff = null
     const hostEndedError = hostEnded ? await completeHostEndedByRemoval(ctx.handoff, id, hostEnded.finishedAt) : null
     // The game finished after this request read it: the seat belongs to a result and was NOT deleted (a definite answer).
     if (!error && gameFinished) {
@@ -2547,9 +2553,17 @@ async function removePlayer(
               trackBookkeeping: true,
             },
           }
-        : {}
+        : // A host-token request removes ANOTHER player: refused by the database once the game has started (decided under the
+          // games row lock). A self-leave (resume token) stays allowed during play.
+          hostToken
+          ? { lobbyOnly: true }
+          : {}
     )
     if (outcome.status === 'error') return NextResponse.json({ error: outcome.error }, { status: 500 })
+    if (outcome.status === 'game_started') {
+      ctx.seatMayBeRemoved = false
+      return NextResponse.json({ error: 'Game has already started' }, { status: 409 })
+    }
     // A departing host's handoff was recorded WITH the leave and is settled by the database in the transaction that deletes
     // the seat, whenever that happens (now, or later by a runner): this request must not settle it earlier or a second time.
     if ((outcome.status === 'deleted' || outcome.status === 'pending') && outcome.durableHandoff) ctx.handoff = null
@@ -2593,6 +2607,8 @@ async function removePlayer(
       ctx.handoff = null
       return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
     }
+    // The handoff committed in the transaction that deleted the seat (and answered with its result): not settled a second time.
+    if (removal.handoffSettled) ctx.handoff = null
     const hostEndedError = removal.hostEnded
       ? await completeHostEndedByRemoval(ctx.handoff, id, removal.hostEnded.finishedAt)
       : null

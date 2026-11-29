@@ -41,7 +41,16 @@ function localInitializer(id: ts.Identifier): ts.Expression | undefined {
   const declares = (statement: ts.Statement): ts.Expression | undefined | null => {
     if (!ts.isVariableStatement(statement) || statement.getStart() >= id.getStart()) return null
     for (const d of statement.declarationList.declarations) {
-      if (ts.isIdentifier(d.name) && d.name.text === id.text) return d.initializer
+      if (ts.isIdentifier(d.name) && d.name.text === id.text) {
+        // A MUTABLE builder may be reassigned to another table before the update, so its initializer proves nothing: the audit
+        // fails loudly instead of guessing (use a `const` builder).
+        if (!(statement.declarationList.flags & ts.NodeFlags.Const) && d.initializer) {
+          throw new Error(
+            `cannot determine the table of the mutable query builder '${id.text}' (declared with let/var)`
+          )
+        }
+        return d.initializer
+      }
     }
     return null
   }
@@ -221,6 +230,20 @@ describe('the scanner itself (self-checks on synthetic sources, through the same
     expect(
       scan("async function f() { const rows = supabase.from('games'); await rows.update(p).eq('id', x) }")
     ).toHaveLength(0)
+  })
+
+  it('a MUTABLE (let) query builder is not guessed from its initializer: the audit fails explicitly', () => {
+    expect(() =>
+      scan(
+        "async function f() { let rows = supabase.from('games'); rows = supabase.from('word_rush_sessions'); await rows.update(p).eq('game_id', gameId) }"
+      )
+    ).toThrow(/mutable query builder 'rows'/)
+    // ...while a const builder (the controls above) is still followed
+    expect(
+      scan(
+        "async function f() { const rows = supabase.from('word_rush_sessions'); await rows.update(p).eq('id', session.id) }"
+      )
+    ).toHaveLength(1)
   })
 
   it("a same-named builder in two functions resolves to each function's OWN declaration", () => {

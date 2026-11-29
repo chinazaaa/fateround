@@ -1217,7 +1217,12 @@ export async function reconcileWordRushRound(
       return {}
     }
 
-    const teamRows = await loadTeamRows(supabase, gameId)
+    let teamRows: Awaited<ReturnType<typeof loadTeamRows>>
+    try {
+      teamRows = await loadTeamRows(supabase, gameId)
+    } catch (err) {
+      return internalFailure('word-rush:reconcile-round:teams', err)
+    }
     const playable = new Set(wordRushPlayableTeams(teamRoster(teamRows), session.num_teams, session.prompt_mode))
     // The active team can no longer field a turn, or only one team remains: end this turn now (endTeamTurn skips the dead
     // team / finishes the game) rather than letting it run out the clock.
@@ -1254,10 +1259,16 @@ export async function completeWordRushLeaves(
   supabase: SupabaseClient,
   gameId: string,
   /** The player whose own request is running this: a host-alone finish of THEIR seat is reported to that request, which owes its work. */
-  opts: { ownPlayerId?: string } = {}
+  opts: {
+    ownPlayerId?: string
+    /** The session the leave was RECORDED in (the leave stage's answer): a different current session is left to its own runner. */
+    expectedSessionId?: string
+  } = {}
 ): Promise<{
   error?: string
   internal?: boolean
+  /** The current session is not the one the leave was recorded in: nothing was reconciled or deleted. */
+  sessionChanged?: true
   statuses: Record<string, WordRushLeaveStatus>
   /** player id -> the `finished_at` of the host-alone finish the delete stage wrote instead of deleting that host's seat */
   hostEnded: Record<string, string>
@@ -1272,6 +1283,13 @@ export async function completeWordRushLeaves(
   if (error) return { ...internalFailure('word-rush:complete-leaves:read', error), statuses, hostEnded }
   const captured = data as { id?: string; leavers?: string[] | null } | null
   const leavers = [...(captured?.leavers ?? [])]
+  // A Play Again replaced the session the leave was recorded in: the new session's round decision and effects are not this
+  // request's to run (and its own leavers belong to the runners that recorded them).
+  if (opts.expectedSessionId && captured?.id !== opts.expectedSessionId) {
+    return { sessionChanged: true, statuses, hostEnded }
+  }
+  // Nothing recorded in this pass: nothing to decide or delete (reconciling an open round here would be new work, not a leave's).
+  if (leavers.length === 0) return { statuses, hostEnded }
   // Everything below is bound to THIS session: the round decision, and (under the database lock) each seat deletion. A replay
   // that replaced it while this runner was paused leaves the new session's record to the runner that reconciles it.
   const sessionId = captured?.id
@@ -1373,7 +1391,7 @@ export async function leaveWordRushPlayer(
       : {}),
   })
   if (error) return { status: 'error', ...internalFailure('word-rush:leave', error) }
-  const answer = data as { status?: string; finished_at?: string } | null
+  const answer = data as { status?: string; finished_at?: string; session_id?: string } | null
   switch (answer?.status) {
     case 'host_ended':
       return answer.finished_at ? { status: 'host_ended', finishedAt: answer.finished_at } : { status: 'game_finished' }
@@ -1396,7 +1414,10 @@ export async function leaveWordRushPlayer(
     default:
       return { status: 'error', error: 'Could not finish leaving the game — try again', internal: true }
   }
-  const completed = await completeWordRushLeaves(supabase, gameId, { ownPlayerId: playerId })
+  const completed = await completeWordRushLeaves(supabase, gameId, {
+    ownPlayerId: playerId,
+    ...(answer.session_id ? { expectedSessionId: answer.session_id } : {}),
+  })
   const mine = completed.statuses[playerId]
   const durable = opts.hostLeave ? { durableHandoff: true as const } : {}
   // The caller's OWN definitive outcome comes first: a later seat's failure in the same batch does not undo it.
@@ -1416,6 +1437,8 @@ export async function leaveWordRushPlayer(
       .maybeSingle()
     if (seatError) return { status: 'pending', ...durable }
     if (!seat) return { status: 'deleted', ...durable }
+    // The session the leave was recorded in is gone and the seat is in the NEW session: nothing of this leave applies there.
+    if (completed.sessionChanged) return { status: 'session_changed' }
     // The seat is there: kept for a finished result when the completion ran clean and did not list it; still owed (unresolved)
     // when the completion itself failed.
     return completed.error ? { status: 'pending', ...durable } : { status: 'game_finished' }
@@ -1451,7 +1474,14 @@ export async function assignWordRushLateJoinTeam(
   gameId: string,
   playerId: string
 ): Promise<{ error?: string }> {
-  const rows = await loadTeamRows(supabase, gameId)
+  // A failed membership read (the seats or the recorded leavers) is a structured error: the join route deletes the seat it just
+  // inserted when this returns one, and a throw would skip that and the route's JSON error answer.
+  let rows: Awaited<ReturnType<typeof loadTeamRows>>
+  try {
+    rows = await loadTeamRows(supabase, gameId)
+  } catch (err) {
+    return internalFailure('word-rush:late-join-teams', err)
+  }
   if (rows.some((r) => r.player_id === playerId)) return {}
 
   const { data: game } = await supabase

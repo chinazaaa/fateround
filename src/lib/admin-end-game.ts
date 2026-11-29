@@ -246,13 +246,13 @@ export async function adminEndGame(
   const roundsError = (await finishGameRounds(supabase, gameId, gameType, now)).error
   if (roundsError) return { error: `${roundsError} — game left endable; retry.`, won: false }
   if (isAnonymousMessagesGame(gameType)) {
-    return finishAnonymousRoomSession(supabase, gameId, { onlyIfActive })
+    return finishAnonymousRoomSession(supabase, gameId, { onlyIfActive, onlyIfLive: true })
   }
   if (isSecretMessageGame(gameType)) {
-    return finishSecretMessageBoard(supabase, gameId, { onlyIfActive })
+    return finishSecretMessageBoard(supabase, gameId, { onlyIfActive, onlyIfLive: true })
   }
   if (isCodewordsGame(gameType)) {
-    return finishCodewordsGame(supabase, gameId, { onlyIfActive })
+    return finishCodewordsGame(supabase, gameId, { onlyIfActive, onlyIfLive: true })
   }
 
   // Word Rush's Play Again deletes the rows the post-finish bookkeeping reads, so its bookkeeping is made

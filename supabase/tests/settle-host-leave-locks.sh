@@ -132,11 +132,12 @@ SQL
 start_gate
 PGAPPNAME="$APP-join" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
   begin;
-  insert into public.players (id, game_id, name) values ('$JOINER', '$GA', 'Joiner');
+  select 1 from public.games where id = '$GA' for key share;
   select pg_advisory_xact_lock($GATE);
+  insert into public.players (id, game_id, name) values ('$JOINER', '$GA', 'Joiner');
   commit;" >/dev/null 2>&1 &
 JOIN_PID=$!
-wait_for "join holds its uncommitted insert" "select exists (select 1 from pg_stat_activity where application_name = '$APP-join' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "join holds its KEY SHARE (FOR UPDATE conflicts with it, FOR NO KEY UPDATE would not)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-join' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_A="$OUT_DIR/out_a"
 PGAPPNAME="$APP-end" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.end_game_if_host_alone('$GA', '$HOST', null, 1, false)->>'status'" >"$OUT_A" 2>&1 &
 END_PID=$!
@@ -546,7 +547,7 @@ reap "$FINL_PID" "finish (case L)"
 JOINL_RC=0
 wait "$JOINL_PID" || JOINL_RC=$?
 [ "$JOINL_RC" -ne 0 ] || fail "case L: the join succeeded (exit 0) into a game its host ended"
-grep -q "ERROR:.*game_finished:" "$OUT_L" || fail "case L: the join was not refused by the trigger (got $(cat "$OUT_L"))"
+grep -Eq "ERROR:[[:space:]]+game_finished:" "$OUT_L" || fail "case L: the join was not refused by the trigger (got $(cat "$OUT_L"))"
 [ "$(psqlq -c "select count(*) from public.players where game_id = '$GL'")" = "0" ] || fail "case L: a seat was inserted into the finished game"
 
 # ---- Case P: a session writer that does not take the games row (the application's round claims) vs a leave -------------

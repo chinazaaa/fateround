@@ -307,7 +307,7 @@ export async function deleteJoinerPair(
   player: { id: string; name: string },
   /** The participant to delete, by id. Without it the seat's name picks it (the seat and its participant may have diverged). */
   participantId?: string
-): Promise<{ error: string | null }> {
+): Promise<{ error: string | null; conflict?: boolean }> {
   // The pair goes in ONE database transaction (delete_joiner_pair): a failed seat delete rolls the participant delete back, so a
   // retry by participant id still finds it. Surface the failure instead of reporting success while a row lingers.
   if (participantId) {
@@ -319,6 +319,8 @@ export async function deleteJoinerPair(
     if (error) return { error: error.message }
     // Refused under the lock (the game started or is gone since the caller's check): never reported as a removal.
     const status = (data as { status?: string } | null)?.status
+    if (status === 'host_seat') return { error: 'The host seat cannot be removed as a participant', conflict: true }
+    if (status === 'stale_pair') return { error: 'That participant changed — refresh and try again', conflict: true }
     if (status !== 'deleted')
       return { error: status === 'game_started' ? 'Game has already started' : 'Game not found' }
     return { error: null }

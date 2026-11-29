@@ -571,12 +571,17 @@ export function setCodewordsHostMode(gameCode: string, mode: CodewordsHostMode) 
 export async function finishCodewordsGame(
   supabase: SupabaseClient,
   gameId: string,
-  { onlyIfActive = false, onlySessionStartedAt }: { onlyIfActive?: boolean; onlySessionStartedAt?: string | null } = {}
+  {
+    onlyIfActive = false,
+    onlySessionStartedAt,
+    onlyIfLive = false,
+  }: { onlyIfActive?: boolean; onlySessionStartedAt?: string | null; onlyIfLive?: boolean } = {}
 ): Promise<FinishGameResult> {
   const finishedAt = new Date().toISOString()
   const { error: gameError, won } = await markGameFinished(supabase, gameId, finishedAt, {
     onlyIfActive,
     onlySessionStartedAt,
+    ...(onlyIfLive ? { onlyIfLive } : {}),
   })
   if (gameError) return { error: internalErrorMessage('codewords', gameError), won: false }
 
@@ -709,6 +714,8 @@ export async function removePlayerIfGameOpen(
   participantAmbiguous?: true
   /** A host leave of another generation (a Play Again installed a new one): nothing was changed, retry against the current one. */
   sessionChanged?: true
+  /** The host handoff COMMITTED with the seat deletion (the same transaction): the caller must not settle it again. */
+  handoffSettled?: true
 }> {
   const { data, error } = await supabase.rpc('remove_player_if_game_open', {
     p_game_id: gameId,
@@ -723,7 +730,7 @@ export async function removePlayerIfGameOpen(
       : {}),
   })
   if (error) return { error: internalErrorMessage('players', error), gameFinished: false }
-  const answer = data as { status?: string; finished_at?: string } | null
+  const answer = data as { status?: string; finished_at?: string; handoff_settled?: boolean } | null
   const status = answer?.status
   // Two participants share the seat's name and the seat has no linked participant: nothing was deleted (the seat stays too).
   if (status === 'participant_ambiguous') {
@@ -738,6 +745,7 @@ export async function removePlayerIfGameOpen(
     error: null,
     // `host_ended`: the game was finished instead of removing the host's seat, so nothing was deleted either.
     gameFinished: status === 'game_finished' || status === 'host_ended',
+    ...(status === 'deleted' && answer?.handoff_settled === true ? { handoffSettled: true as const } : {}),
     ...(status === 'host_ended' && answer?.finished_at ? { hostEnded: { finishedAt: answer.finished_at } } : {}),
   }
 }
@@ -756,6 +764,7 @@ export async function removeCodewordsPlayer(
   hostEnded?: { finishedAt: string }
   /** The leave was refused as stale (another generation / the host changed): nothing was removed. */
   sessionChanged?: true
+  handoffSettled?: true
 }> {
   return removePlayerIfGameOpen(supabase, gameId, playerId, undefined, hostLeave)
 }

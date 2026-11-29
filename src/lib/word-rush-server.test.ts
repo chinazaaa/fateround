@@ -5,6 +5,7 @@ vi.mock('server-only', () => ({}))
 
 import { markGameFinished, recoverAllFinishBookkeeping, recoverFinishBookkeeping } from './game-finish'
 import { normalizeWordRushWord, wordRushIndividualGuessPointsAt } from './word-rush'
+import { assignWordRushLateJoinTeam } from './word-rush-server'
 import {
   clearWordRushSessionData,
   processWordRushEndRoundEarly,
@@ -843,5 +844,27 @@ describe('processWordRushPrompt claims the prompt for the setter it checked', ()
   it('a refused claim on a prompt that was already set keeps the existing message', async () => {
     const { c } = client(false, { phase: 'playing' })
     expect(await processWordRushPrompt(c, GAME, 'a', 'c', 't')).toEqual({ error: 'Prompt already set' })
+  })
+})
+
+describe('assignWordRushLateJoinTeam', () => {
+  it('a failed membership read is a structured error (the join route deletes the seat it inserted), never a throw', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const failing = {
+        from: () => {
+          const q: Record<string, unknown> = {}
+          for (const m of ['select', 'eq', 'order', 'not']) q[m] = () => q
+          q.maybeSingle = () => Promise.resolve({ data: null, error: { message: 'read failed' } })
+          q.then = (res: (v: unknown) => unknown) =>
+            Promise.resolve({ data: null, error: { message: 'read failed' } }).then(res)
+          return q
+        },
+      } as unknown as SupabaseClient
+      const result = await assignWordRushLateJoinTeam(failing, GAME, 'p1')
+      expect(result.error).toBeTruthy()
+    } finally {
+      log.mockRestore()
+    }
   })
 })

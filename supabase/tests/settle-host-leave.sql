@@ -927,12 +927,17 @@ insert into public.players (id, game_id, name, joined_at, is_bot, spectator) val
 insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, roster, leavers)
   values ('19191919-0000-4000-8000-000000001999', 'STY', 'individual', 'automatic', 1, 3, 60, 'playing', array[pg_temp.late('STY'), pg_temp.early('STY')], array['00000000-0000-0000-0000-000000000a02'::uuid]);
 select pg_temp.assert_eq('12 the successor is found and locked (a spectator and a recorded leaver are skipped)', public.lock_host_successor('STY', pg_temp.late('STY')), pg_temp.early('STY'));
+-- (the departing host is made ineligible too for this check, so only the bot, the spectator and the recorded leaver remain)
+update public.players set spectator = true where id = pg_temp.late('STY');
+select pg_temp.assert_eq('12 with Early excluded only a bot, a spectator and a recorded leaver remain: none is a successor', (select count(*) from (select public.lock_host_successor('STY', pg_temp.early('STY')) as r) q where r is not null), 0::bigint);
+update public.players set spectator = false where id = pg_temp.late('STY');
 delete from public.word_rush_sessions where game_id = 'STY';
 delete from public.players where id in ('00000000-0000-0000-0000-000000000a01', '00000000-0000-0000-0000-000000000a02');
-select pg_temp.assert_eq('12 the host leaves', public.remove_player_if_game_open('STY', pg_temp.late('STY'), p_host_leave => true, p_sessions_played => (pg_temp.g('STY')).sessions_played)->>'status', 'deleted');
+create temp table y_host as select public.remove_player_if_game_open('STY', pg_temp.late('STY'), p_host_leave => true, p_sessions_played => (pg_temp.g('STY')).sessions_played) as r;
+select pg_temp.assert_eq('12 the host leaves', (select r->>'status' from y_host), 'deleted');
+select pg_temp.assert_eq('12 ...and the answer carries the handoff that committed with the seat deletion', (select (r->>'handoff_settled')::boolean::text || ':' || (r->'handoff'->>'status') from y_host), 'true:nominated');
 select pg_temp.assert_eq('12 ...and the successor is nominated by that very call', (pg_temp.g('STY')).pending_host_player_id, pg_temp.early('STY'));
 select pg_temp.assert_eq('12 the helper takes FOR NO KEY UPDATE', pg_get_functiondef('public.lock_host_successor(text, uuid)'::regprocedure) ~* 'for no key update;', true);
-select pg_temp.assert_eq('12 with Early excluded only a bot, a spectator and a recorded leaver remain: none is a successor', (select count(*) from (select public.lock_host_successor('STY', pg_temp.early('STY')) as r) q where r is not null), 0::bigint);
 
 -- 3. A recorded host handoff keeps the generation it was recorded for: a leave of ANOTHER generation never replaces it.
 select pg_temp.remk('STU', 'active');
@@ -1125,5 +1130,38 @@ select pg_temp.assert_eq('22 ...nothing was stored and the prompt did not move',
 update public.games set status = 'active', finished_at = null where id = 'STE';
 select pg_temp.assert_eq('22 the same answer in an ACTIVE game is recorded',
   public.word_rush_record_team_answer('STE', '19191919-0000-4000-8000-000000001e01', pg_temp.late('STE'), 0, 0, 1, 1, 'a', 'z', 'abcz', 'playing', 'b', 'y', array['b-y'], 'got it'), 'recorded');
+
+-- 23. delete_joiner_pair never deletes the CURRENT host's seat (a claim may have made the nominee host after the caller's check),
+-- and never a seat that was relinked to ANOTHER participant; an unlinked (name-fallback) seat stays removable.
+select pg_temp.remk('STF', 'waiting');
+create temp table pf as select gen_random_uuid() as p1, gen_random_uuid() as p2;
+insert into public.participants (id, game_id, name) select p1, 'STF', 'One' from pf union all select p2, 'STF', 'Two' from pf;
+update public.games set host_player_id = pg_temp.late('STF') where id = 'STF';
+update public.players set participant_id = (select p1 from pf) where id = pg_temp.late('STF');
+select pg_temp.assert_eq('23 the current host seat is refused', public.delete_joiner_pair('STF', pg_temp.late('STF'), (select p1 from pf))->>'status', 'host_seat');
+select pg_temp.assert_eq('23 ...nothing was deleted', (select count(*) from public.players where id = pg_temp.late('STF')) + (select count(*) from public.participants where id = (select p1 from pf)), 2::bigint);
+update public.players set participant_id = (select p2 from pf) where id = pg_temp.early('STF');
+select pg_temp.assert_eq('23 a seat relinked to ANOTHER participant is a stale pair', public.delete_joiner_pair('STF', pg_temp.early('STF'), (select p1 from pf))->>'status', 'stale_pair');
+select pg_temp.assert_eq('23 ...the seat and both participants stay', (select count(*) from public.players where id = pg_temp.early('STF')) + (select count(*) from public.participants where game_id = 'STF'), 3::bigint);
+update public.players set participant_id = null where id = pg_temp.early('STF');
+select pg_temp.assert_eq('23 an unlinked seat is removable by the requested participant', public.delete_joiner_pair('STF', pg_temp.early('STF'), (select p2 from pf))->>'status', 'deleted');
+
+-- 24. A nominee who leaves while a CURRENT host is still seated just cancels the transfer (the host is never nominated to themselves);
+-- a hostless room still gets a replacement.
+select pg_temp.remk('STG', 'active');
+update public.games set host_player_id = pg_temp.early('STG'), pending_host_player_id = pg_temp.late('STG'), pending_host_nominated_at = now() where id = 'STG';
+delete from public.players where id = pg_temp.late('STG');
+select pg_temp.assert_eq('24 the cancelled transfer is cleared, the seated host is not re-nominated', coalesce((pg_temp.g('STG')).pending_host_player_id::text, '') || ':' || (pg_temp.g('STG')).host_player_id::text, ':' || pg_temp.early('STG')::text);
+select pg_temp.remk('STG', 'active');
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.late('STG'), pending_host_nominated_at = now() where id = 'STG';
+delete from public.players where id = pg_temp.late('STG');
+select pg_temp.assert_eq('24 a hostless room: the next eligible player is nominated', (pg_temp.g('STG')).pending_host_player_id, pg_temp.early('STG'));
+
+-- 25. end_game_if_host_alone names the finish it read when the game finished for another reason.
+select pg_temp.remk('STH', 'active');
+update public.games set host_player_id = pg_temp.late('STH'), status = 'finished', finished_at = '2030-03-03T00:00:00Z', result_reason = 'admin_ended' where id = 'STH';
+select pg_temp.assert_eq('25 another-reason finish: continue, with its finished_at and generation',
+  (select (r->>'status') || ':' || (r->>'finished_at')::timestamptz::text || ':' || (r->>'generation_matches') from (select public.end_game_if_host_alone('STH', pg_temp.late('STH'), null, (pg_temp.g('STH')).sessions_played, true) r) q),
+  'continue:2030-03-03 00:00:00+00:true');
 
 rollback;

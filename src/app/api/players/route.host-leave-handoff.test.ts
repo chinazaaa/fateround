@@ -59,10 +59,30 @@ vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
     wordRush.calls.push({ playerId, opts })
     wordRush.onLeave?.()
     // A host leave of ANOTHER generation changes nothing (the database rejects it before touching anything).
-    const hostLeave = (opts as { hostLeave?: { sessionsPlayed: number | null } } | undefined)?.hostLeave
+    const hostLeave = (
+      opts as { hostLeave?: { sessionsPlayed: number | null; sessionStartedAt: string | null } } | undefined
+    )?.hostLeave
     if (hostLeave && tables.games[0].sessions_played !== hostLeave.sessionsPlayed) return { status: 'session_changed' }
     // A `deleted` outcome means the database deleted the seat.
-    if (wordRush.outcome.status === 'deleted') deletePlayers([playerId])
+    if (wordRush.outcome.status === 'deleted') {
+      const g = tables.games[0]
+      const wasHost = g.host_player_id === playerId
+      deletePlayers([playerId])
+      // A durable host leave: the database settles the handoff in the transaction that deletes the seat.
+      if (hostLeave && wasHost && wordRush.outcome.durableHandoff) {
+        settleModel(
+          {
+            p_game_id: g.id as string,
+            p_outgoing_player_id: playerId,
+            p_outgoing_host_user_id: (g.host_user_id as string | null) ?? null,
+            p_session_started_at: hostLeave.sessionStartedAt as string | null,
+            p_sessions_played: hostLeave.sessionsPlayed,
+            p_track_bookkeeping: true,
+          },
+          true
+        )
+      }
+    }
     return wordRush.outcome
   },
 }))
@@ -294,6 +314,17 @@ const FINISHED_AT = '2026-05-05T05:05:05.000Z'
  */
 /** Settlements made INSIDE the guarded removal's own transaction (kept apart from the route's later settle_host_leave calls). */
 let inTxnSettles: SettleArgs[] = []
+/**
+ * Whether the removal's answer carries the settlement that committed with the seat deletion (the real function always does for
+ * a nominated / settled handoff). Off by default: most tests here exercise the route's OWN settlement (the paths whose first
+ * answer was lost, or that did not settle); the tests that pin the in-transaction answer turn it on.
+ */
+let answerWithHandoff = false
+/** A player recorded as a leaver of the game's Word Rush session: seated, but never a successor or a reason to continue. */
+const recordedLeaver = (gameId: string, playerId: unknown) =>
+  ((tables.word_rush_sessions ?? []).find((x) => x.game_id === gameId)?.leavers as unknown[] | undefined)?.includes(
+    playerId
+  ) ?? false
 function settleModel(a: SettleArgs, inTxn = false) {
   const g = tables.games.find((x) => x.id === a.p_game_id.toUpperCase())
   if (!g) return { status: 'game_missing' }
@@ -333,7 +364,12 @@ function settleModel(a: SettleArgs, inTxn = false) {
   const nominee =
     g.pending_host_player_id &&
     players.some(
-      (p) => p.id === g.pending_host_player_id && p.game_id === g.id && p.is_bot === false && p.spectator === false
+      (p) =>
+        p.id === g.pending_host_player_id &&
+        p.game_id === g.id &&
+        p.is_bot === false &&
+        p.spectator === false &&
+        !recordedLeaver(g.id as string, p.id)
     )
   const other = g.host_player_id && g.host_player_id !== out && players.some((p) => p.id === g.host_player_id)
   if (nominee || other) {
@@ -342,7 +378,9 @@ function settleModel(a: SettleArgs, inTxn = false) {
   }
   const replayed = g.sessions_played !== a.p_sessions_played
   const successor = players
-    .filter((p) => p.game_id === g.id && !p.is_bot && !p.spectator && p.id !== out)
+    .filter(
+      (p) => p.game_id === g.id && !p.is_bot && !p.spectator && p.id !== out && !recordedLeaver(g.id as string, p.id)
+    )
     .sort((x, y) => (x.joined_at as number) - (y.joined_at as number) || String(x.id).localeCompare(String(y.id)))[0]
   if (successor) {
     Object.assign(g, {
@@ -387,14 +425,29 @@ function endModel(a: {
           finished_at: g.finished_at,
           generation_matches: g.sessions_played === a.p_sessions_played,
         }
-      : { status: 'continue', game_status: g.status }
+      : {
+          status: 'continue',
+          game_status: g.status,
+          finished_at: g.finished_at,
+          generation_matches: g.sessions_played === a.p_sessions_played,
+        }
   }
   const eligible = tables.players.some(
-    (p) => p.game_id === g.id && !p.is_bot && !p.spectator && p.id !== a.p_outgoing_player_id
+    (p) =>
+      p.game_id === g.id &&
+      !p.is_bot &&
+      !p.spectator &&
+      p.id !== a.p_outgoing_player_id &&
+      !recordedLeaver(g.id as string, p.id)
   )
   // A pending nominee blocks the end only while it is ELIGIBLE (same rule as settle_host_leave).
   const nomineeEligible = tables.players.some(
-    (p) => p.id === g.pending_host_player_id && p.game_id === g.id && !p.is_bot && !p.spectator
+    (p) =>
+      p.id === g.pending_host_player_id &&
+      p.game_id === g.id &&
+      !p.is_bot &&
+      !p.spectator &&
+      !recordedLeaver(g.id as string, p.id)
   )
   if (
     (g.status !== 'waiting' && g.status !== 'active') ||
@@ -425,6 +478,7 @@ let wipeCalls: Array<{ p_game_id: string; p_finished_at: string; p_kind: string 
  */
 async function rpc(name: string, args: Record<string, unknown>) {
   if (name === 'remove_player_if_game_open') {
+    let inTxnResult: unknown = null
     const hook = beforeSeatDelete
     beforeSeatDelete = null
     hook?.()
@@ -448,6 +502,15 @@ async function rpc(name: string, args: Record<string, unknown>) {
       return deleteCommitsButErrors
         ? { data: null, error: { message: 'response lost' } }
         : { data: { status: 'game_finished' }, error: null }
+    }
+    // The locked row decides who the host IS: an ordinary (non-host-leave) removal of the CURRENT host seat is refused (the SQL
+    // answers session_changed and deletes nothing), however the seat became the host's after the caller read the game.
+    if (
+      !(a as { p_host_leave?: boolean }).p_host_leave &&
+      g.host_player_id === a.p_player_id &&
+      (g.status === 'waiting' || g.status === 'active')
+    ) {
+      return { data: { status: 'session_changed' }, error: null }
     }
     // The host leaving ALONE: finished under the lock that would delete the seat; the seat is kept.
     if (
@@ -494,7 +557,7 @@ async function rpc(name: string, args: Record<string, unknown>) {
       deletePlayers([seat.id as string])
       // A same-generation HOST leave hands over IN the transaction that deleted the seat (before anything else can commit).
       if (hostLeave && wasHost && g.sessions_played === (a.p_sessions_played ?? null)) {
-        settleModel(
+        inTxnResult = settleModel(
           {
             p_game_id: g.id as string,
             p_outgoing_player_id: seat.id as string,
@@ -509,6 +572,11 @@ async function rpc(name: string, args: Record<string, unknown>) {
       afterPlayerDelete?.()
     }
     if (deleteCommitsButErrors) return { data: null, error: { message: 'response lost' } }
+    // The real function answers with the settlement that committed WITH the seat deletion (nominated / settled only).
+    const settledStatus = (inTxnResult as { status?: string } | null)?.status
+    if (answerWithHandoff && (settledStatus === 'nominated' || settledStatus === 'settled')) {
+      return { data: { status: 'deleted', handoff_settled: true, handoff: inTxnResult }, error: null }
+    }
     return { data: { status: 'deleted' }, error: null }
   }
   if (name === 'word_rush_remove_player') {
@@ -673,6 +741,7 @@ beforeEach(() => {
   endCommitThenLose = 0
   endArgs = []
   inTxnSettles = []
+  answerWithHandoff = false
   keepSeat = false
   failPlayerDelete = false
   afterPlayerDelete = null
@@ -1071,6 +1140,29 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
 })
 
 describe('DELETE /api/players: the handoff commits WITH the guarded seat deletion', () => {
+  it('the handoff the removal answered with is used: the route makes NO second settlement and the nominee is committed', async () => {
+    answerWithHandoff = true
+    setup('trivia')
+    expect((await leave()).status).toBe(200)
+    expect(inTxnSettles).toHaveLength(1)
+    expect(settleCalls).toHaveLength(0)
+    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
+    expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+  })
+
+  it('without the handoff in the answer (a lost response, an older database function) the route settles itself', async () => {
+    setup('trivia')
+    expect((await leave()).status).toBe(200)
+    expect(settleCalls).toHaveLength(1)
+  })
+
+  it('a failing second settlement can no longer turn a committed handoff into an unresolved 500 (it is never attempted)', async () => {
+    answerWithHandoff = true
+    settleFailBudget = 5
+    setup('trivia')
+    expect((await leave()).status).toBe(200)
+  })
+
   it('the successor is already nominated when the seat deletion commits (not only by the later settlement)', async () => {
     setup('trivia')
     let nomineeAtCommit: unknown = 'unset'
@@ -1080,6 +1172,21 @@ describe('DELETE /api/players: the handoff commits WITH the guarded seat deletio
     expect((await leave()).status).toBe(200)
     expect(nomineeAtCommit).toBe(OTHER_PID)
     expect(inTxnSettles).toHaveLength(1)
+  })
+
+  it('a request captured as an ORDINARY leave cannot remove a player who became host before the seat delete', async () => {
+    setup('trivia')
+    // OTHER leaves with their own token; a claim made them the host after the route read the game.
+    beforeSeatDelete = () => Object.assign(tables.games[0], { host_player_id: OTHER_PID, pending_host_player_id: null })
+    const res = await DELETE(
+      new NextRequest('https://x.test/api/players', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ gameCode: 'abcd', playerId: OTHER_PID, resumeToken: 'ZZZZ9999' }),
+      })
+    )
+    expect(res.status).toBe(409)
+    expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
   })
 
   it('a Codewords host leave of another generation is a 409: the seat stays and no team reconcile runs as if they had left', async () => {
@@ -1100,6 +1207,37 @@ describe('DELETE /api/players: the handoff commits WITH the guarded seat deletio
     wordRushDeleteAnswer = { status: 'deleted' }
     await leave()
     expect(removeWordRushArgs[0]).toMatchObject({ p_finished_at: 'WR-FINISH-2' })
+  })
+
+  it('a finish by ANOTHER reason that lands between the route read and the locked host-alone check binds the completion (no stale 409)', async () => {
+    setup('word_rush')
+    tables.word_rush_sessions = [{ id: 'WR-S1', game_id: 'ABCD', leavers: [HOST_PID] }]
+    // The route read an active game; the locked check (an admin finish landed in between) sees a finished one with no host_ended.
+    beforeEndCheck = () =>
+      Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended', finished_at: 'WR-ADMIN-F' })
+    wordRushDeleteAnswer = { status: 'deleted' }
+    const res = await leave()
+    expect(res.status).not.toBe(409)
+    expect(removeWordRushArgs[0]).toMatchObject({ p_finished_at: 'WR-ADMIN-F' })
+  })
+
+  it('a seated player who has RECORDED a leave is no successor: the host leaving with only such a player seated ends the game; a seated player without a record keeps it going', async () => {
+    setup('word_rush')
+    tables.word_rush_sessions = [{ id: 'WR-S1', game_id: 'ABCD', leavers: [OTHER_PID] }]
+    const alone = endModel({
+      p_game_id: 'ABCD',
+      p_outgoing_player_id: HOST_PID,
+      p_session_started_at: 'S1',
+      p_sessions_played: 1,
+    })
+    expect(alone.status).toBe('finished')
+    // the control: the same roster with NO recorded leave continues
+    setup('word_rush')
+    tables.word_rush_sessions = [{ id: 'WR-S1', game_id: 'ABCD', leavers: [] }]
+    expect(
+      endModel({ p_game_id: 'ABCD', p_outgoing_player_id: HOST_PID, p_session_started_at: 'S1', p_sessions_played: 1 })
+        .status
+    ).toBe('continue')
   })
 
   it('a Word Rush host leave of another generation is rejected: 409, nothing settled', async () => {
@@ -1750,7 +1888,7 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
     // The seat belongs to a result now: not deleted, no handoff written.
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     expect(tables.games[0].pending_host_player_id).toBeNull()
-    expect(endCalls).toEqual([{ status: 'continue', game_status: 'finished' }])
+    expect(endCalls).toEqual([expect.objectContaining({ status: 'continue', game_status: 'finished' })])
   })
 
   it('a Codewords host whose game finishes AFTER the end check but before the delete keeps the seat (the delete itself is conditional)', async () => {
@@ -1933,8 +2071,9 @@ describe('DELETE /api/players: the lost response of a delete that the SQL guards
 })
 
 describe('DELETE /api/players: a Word Rush leave is ONE durable database step, never compensated', () => {
-  it('deleted (lobby / no durable record): the seat is gone and the generic handoff follows', async () => {
+  it('deleted (lobby, durable handoff): the seat is gone and the database settles the handoff with no extra call', async () => {
     setup('word_rush')
+    wordRush.outcome = { status: 'deleted', durableHandoff: true }
     const res = await leave()
     expect(res.status).toBe(200)
     expect(wordRush.calls).toHaveLength(1)
@@ -1951,7 +2090,10 @@ describe('DELETE /api/players: a Word Rush leave is ONE durable database step, n
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
     // The generic removal function is not used for Word Rush.
     expect(removeArgs).toEqual([])
-    expect(settleCalls).toHaveLength(1)
+    // settled inside the deleting transaction (the committed nominee), never a second time from the route
+    expect(inTxnSettles).toHaveLength(1)
+    expect(settleCalls).toHaveLength(0)
+    expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
   })
 
   it('the leave carries the generation and session start CAPTURED before the roster change, not a later read', async () => {
@@ -1971,6 +2113,37 @@ describe('DELETE /api/players: a Word Rush leave is ONE durable database step, n
     expect(tables.games[0].sessions_played).toBe(2)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     expect(settleCalls).toHaveLength(0)
+  })
+
+  it('a host-token removal of ANOTHER player is lobby-only (the database decides); a started game answers 409 and keeps the seat', async () => {
+    setup('word_rush', { host_token: 'HT-1' })
+    const kick = () =>
+      DELETE(
+        new NextRequest('https://x.test/api/players', {
+          method: 'DELETE',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ gameCode: 'abcd', playerId: OTHER_PID, hostToken: 'HT-1' }),
+        })
+      )
+    wordRush.outcome = { status: 'game_started' }
+    const res = await kick()
+    expect(res.status).toBe(409)
+    expect(((await res.json()) as { error: string }).error).toBe('Game has already started')
+    expect(wordRush.calls).toEqual([{ playerId: OTHER_PID, opts: { lobbyOnly: true } }])
+    expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
+  })
+
+  it('a self-leave with the resume token during play is NOT lobby-only', async () => {
+    setup('word_rush')
+    const res = await DELETE(
+      new NextRequest('https://x.test/api/players', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ gameCode: 'abcd', playerId: OTHER_PID, resumeToken: 'ZZZZ9999' }),
+      })
+    )
+    expect(res.status).toBe(200)
+    expect(wordRush.calls[0].opts).toEqual({})
   })
 
   it('a durable handoff (recorded with the leave, settled by the database in the deleting transaction) is NOT settled by this request', async () => {
@@ -2122,6 +2295,9 @@ describe('DELETE /api/players: a Rummy seat delete that reported an error after 
     const res = await leave()
     expect(res.status).toBe(200)
     expect(settleCalls).toHaveLength(1)
+    // the settlement observed the host seat ABSENT, and the successor is the committed nominee
+    expect(settleCalls[0].seatExisted).toBe(false)
+    expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
   })
 
   it('the seat is still THERE (rejected): the error stands and the leave can be repeated', async () => {

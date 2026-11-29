@@ -255,7 +255,7 @@ export async function DELETE(req: NextRequest) {
       }
       // The participant the host asked for goes by its id (never by the seat's name, which may have diverged).
       const pair = await deleteJoinerPair(getSupabaseAdmin(), auth.id, linkedPlayer, participant.id)
-      if (pair.error === 'Game has already started') {
+      if (pair.error === 'Game has already started' || pair.conflict) {
         return NextResponse.json({ error: pair.error }, { status: 409 })
       }
       if (pair.error) {

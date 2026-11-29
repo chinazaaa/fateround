@@ -243,7 +243,9 @@ begin
         'generation_matches', v_game.sessions_played is not distinct from p_sessions_played);
     end if;
     -- Finished for another reason: the caller must not remove the host's seat from a finished result.
-    return jsonb_build_object('status', 'continue', 'game_status', v_game.status);
+    -- (the finish it read is returned too, so the caller can bind its finished-game handling to exactly that finish)
+    return jsonb_build_object('status', 'continue', 'game_status', v_game.status, 'finished_at', v_game.finished_at,
+      'generation_matches', v_game.sessions_played is not distinct from p_sessions_played);
   end if;
 
   if v_game.status not in ('waiting', 'active')
@@ -415,6 +417,16 @@ begin
   if exists (
        select 1 from public.games
        where id = old.game_id and pending_host_player_id = old.id and status in ('waiting', 'active')) then
+    -- A CURRENT host who is still seated needs no successor: the cancelled nomination is simply cleared (nominating the host
+    -- would open a transfer to the player who already is host). A replacement is chosen only when the room is hostless.
+    if exists (select 1 from public.games g join public.players h on h.id = g.host_player_id and h.game_id = g.id
+               where g.id = old.game_id and g.host_player_id is distinct from old.id) then
+      v_successor := null;
+      update public.games
+        set pending_host_player_id = null, pending_host_nominated_at = null
+        where id = old.game_id and pending_host_player_id = old.id and status in ('waiting', 'active');
+      return old;
+    end if;
     v_successor := public.lock_host_successor(old.game_id, old.id);
     update public.games
       set pending_host_player_id = v_successor,
@@ -442,14 +454,28 @@ set search_path = public, pg_temp
 as $$
 declare
   v_status text;
+  v_host uuid;
+  v_link uuid;
+  v_seat_found boolean;
 begin
-  select status into v_status from public.games where id = upper(p_game_id) for no key update;
+  select status, host_player_id into v_status, v_host from public.games where id = upper(p_game_id) for no key update;
   if not found then
     return jsonb_build_object('status', 'game_missing');
   end if;
   -- Only a LOBBY removes a joiner this way: a game that started since the caller's check keeps its seat.
   if v_status <> 'waiting' then
     return jsonb_build_object('status', 'game_started');
+  end if;
+  -- The seat of the CURRENT host is never deleted here (a nominee's claim may have made them host after the caller's authority
+  -- check): deleting it without a settlement leaves a lobby with no host, while the host token still belongs to the deleted seat.
+  if v_host = p_player_id then
+    return jsonb_build_object('status', 'host_seat');
+  end if;
+  -- The seat must still be the one linked to the requested participant (a claim may have relinked it to another participant
+  -- since the caller read it). A seat with NO link is the name-fallback seat and stays removable.
+  select participant_id, true into v_link, v_seat_found from public.players where id = p_player_id and game_id = upper(p_game_id);
+  if v_seat_found and v_link is not null and v_link <> p_participant_id then
+    return jsonb_build_object('status', 'stale_pair');
   end if;
   delete from public.players where id = p_player_id and game_id = upper(p_game_id);
   delete from public.participants where id = p_participant_id and game_id = upper(p_game_id);
@@ -525,6 +551,7 @@ declare
   v_name_ids uuid[];
   v_deleted integer;
   v_now timestamptz;
+  v_settled jsonb;
 begin
   if p_game_id is null or p_player_id is null then
     raise exception 'remove_player_if_game_open: game id and player id are required';
@@ -611,8 +638,13 @@ begin
   -- own settlement afterwards finds a nominee in place and only releases what is left.
   if p_host_leave and v_deleted > 0 and v_game.host_player_id = p_player_id
      and v_game.sessions_played is not distinct from p_sessions_played then
-    perform public.settle_host_leave(v_game.id, p_player_id, v_game.host_user_id, v_game.session_started_at,
-                                     v_game.sessions_played, coalesce(p_track_bookkeeping, true));
+    v_settled := public.settle_host_leave(v_game.id, p_player_id, v_game.host_user_id, v_game.session_started_at,
+                                          v_game.sessions_played, coalesce(p_track_bookkeeping, true));
+    -- The handoff COMMITTED with the seat deletion: the answer says so, and the caller uses it instead of settling again.
+    -- (Any other settlement answer is left to the caller's own settlement.)
+    if v_settled ->> 'status' in ('nominated', 'settled') then
+      return jsonb_build_object('status', 'deleted', 'handoff_settled', true, 'handoff', v_settled);
+    end if;
   end if;
   return jsonb_build_object('status', 'deleted');
 end;

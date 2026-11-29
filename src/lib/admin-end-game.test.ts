@@ -252,6 +252,19 @@ describe('adminEndGame — finish outcome propagation', () => {
 })
 
 describe('adminEndGame — delegating finishers carry the outcome too', () => {
+  // Every finish path reachable from the admin end is a compare-and-set on a LIVE game: an admin who read the room before a host
+  // leave finished it must not overwrite that finish (and its bookkeeping marker) or run the side effects as a second winner.
+  it.each(['codewords', 'anonymous_messages', 'secret_message', 'trivia', 'word_rush'])(
+    'a %s admin end passes the live-game guard to its finish',
+    async (game_type) => {
+      markGameFinished.mockResolvedValue({ error: null, won: false })
+      const { supabase } = mockSupabase()
+      await adminEndGame(supabase, { id: 'AAAA', status: 'waiting', game_type })
+      expect(markGameFinished).toHaveBeenCalledTimes(1)
+      expect(markGameFinished.mock.calls[0][3]).toMatchObject({ onlyIfLive: true })
+    }
+  )
+
   // Codewords does not go through the generic tail: it delegates to
   // finishCodewordsGame, which has its own return. The signal has to survive that hop.
   it('propagates a lost CAS out through finishCodewordsGame', async () => {
