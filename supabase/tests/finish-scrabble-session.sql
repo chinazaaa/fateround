@@ -633,12 +633,16 @@ declare
   v_out jsonb;
 begin
   update public.games set status = 'waiting' where id = 'GSR';
-  update public.scrabble_sessions set phase = 'finished', clock_mode = 'chess' where game_id = 'GSR';
+  update public.scrabble_sessions set phase = 'finished', clock_mode = 'chess', board = '[{"x":1}]'::jsonb, bag = '["Z"]'::jsonb,
+    winner_player_id = pg_temp.pid(431), is_tie = true, consecutive_passes = 3, last_move = '{"m":1}'::jsonb where game_id = 'GSR';
   update public.players set spectator = true where id = pg_temp.pid(433);
   perform pg_temp.assert_eq('6k1 rematch deal without a clock mode', public.start_scrabble_game('GSR',
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(431), pg_temp.pid(432)), 'phase', 'playing'),
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(431)), jsonb_build_object('player_id', pg_temp.pid(432))))->>'status', 'started');
   perform pg_temp.assert_eq('6k1 the persisted clock mode is the resolved one', (pg_temp.sess('GSR')).clock_mode, 'standard');
+  -- a SPARSE rematch deal keeps nothing of the finished round: board, bag, result and counters are the fresh-start defaults
+  perform pg_temp.assert_eq('6k1 sparse rematch resets the round', ((pg_temp.sess('GSR')).board, (pg_temp.sess('GSR')).bag, (pg_temp.sess('GSR')).winner_player_id is null,
+    (pg_temp.sess('GSR')).is_tie, (pg_temp.sess('GSR')).consecutive_passes, (pg_temp.sess('GSR')).last_move is null)::text, '([],[],t,f,0,t)');
   -- leave of a waiting game
   update public.games set status = 'waiting' where id = 'GSR';
   v_v := (pg_temp.sess('GSR')).updated_at;

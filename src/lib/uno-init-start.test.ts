@@ -134,6 +134,33 @@ describe('initializeUnoGame — one transactional start', () => {
     expect(result.conflict).toBeFalsy()
   })
 
+  it('a bookkeeping recovery that fails with a database error is an internal error, not a retryable conflict', async () => {
+    const calls: string[] = []
+    const supabase = {
+      from: () => {
+        const chain: Record<string, unknown> = {
+          select: () => chain,
+          eq: () => chain,
+          maybeSingle: () =>
+            Promise.resolve({ data: { timer_seconds: 0, uno_team_mode: false, uno_mode: 'classic' }, error: null }),
+          then: (resolve: (v: unknown) => unknown) => resolve({ data: [{ id: 'A', name: 'A' }], error: null }),
+        }
+        return chain
+      },
+      rpc: async (name: string) => {
+        calls.push(name)
+        if (name === 'claim_finish_bookkeeping') return { data: null, error: { message: 'db down' } }
+        return { data: { status: 'bookkeeping_pending' }, error: null }
+      },
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result = await initializeUnoGame(supabase as any, 'G', ['A', 'B'])
+    expect(result.error).toBe(INTERNAL_ERROR_MESSAGE)
+    expect(result.conflict).toBeFalsy()
+    // the start is NOT retried after the failed recovery
+    expect(calls).toEqual(['start_uno_game', 'claim_finish_bookkeeping'])
+  })
+
   it('a database failure is the generic error', async () => {
     const { supabase } = makeMock({ outcome: { rpcError: 'boom' } })
     expect((await initializeUnoGame(supabase, 'G', ['A', 'B'])).error).toBe(INTERNAL_ERROR_MESSAGE)
@@ -168,15 +195,25 @@ describe('initializeUnoGame — one transactional start', () => {
       },
       rpc: async (name: string) => {
         calls.push(name)
-        if (name === 'claim_finish_bookkeeping') {
+        // the lease is claimed and the job runs; the marker clears only when its COMPLETION is observed
+        if (name === 'claim_finish_bookkeeping')
+          return { data: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }, error: null }
+        if (name === 'renew_finish_bookkeeping') return { data: 'renewed', error: null }
+        if (name === 'complete_finish_bookkeeping') {
           owed = false
-          return { data: { status: 'none' }, error: null }
+          return { data: 'completed', error: null }
         }
         return { data: { status: owed ? 'bookkeeping_pending' : 'started' }, error: null }
       },
     }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     expect(await initializeUnoGame(supabase as any, 'G', ['A', 'B'])).toEqual({})
-    expect(calls).toEqual(['start_uno_game', 'claim_finish_bookkeeping', 'start_uno_game'])
+    // the second start happens AFTER the claimed job completed
+    expect(calls.filter((c) => c !== 'renew_finish_bookkeeping')).toEqual([
+      'start_uno_game',
+      'claim_finish_bookkeeping',
+      'complete_finish_bookkeeping',
+      'start_uno_game',
+    ])
   })
 })

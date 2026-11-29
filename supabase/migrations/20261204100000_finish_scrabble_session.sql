@@ -428,7 +428,6 @@ declare
   v_timer integer;
   v_now timestamptz;
   v_session public.scrabble_sessions%rowtype;
-  v_exists boolean;
   v_bad text;
   v_cols text;
   v_elem jsonb;
@@ -456,7 +455,6 @@ begin
     return jsonb_build_object('status', 'not_waiting');
   end if;
   select * into v_session from public.scrabble_sessions where game_id = v_id for update;
-  v_exists := found;
 
   -- The previous round's post-finish bookkeeping reads its player states by game id: a new deal would replace them under it.
   if v_pending is not null then
@@ -545,9 +543,6 @@ begin
   -- ONE resolved clock mode for validation AND persistence: a deal that omits it must not keep the mode of the old
   -- (finished) session row it replaces.
   p_session_row := jsonb_set(p_session_row, '{clock_mode}', to_jsonb(coalesce(v_clock_mode, 'standard')));
-  -- every start clears the previous round's result and counters, whether or not the sparse deal names them (an existing session
-  -- row is UPDATED with only the supplied columns)
-  p_session_row := jsonb_build_object('winner_player_id', null, 'is_tie', false, 'consecutive_passes', 0, 'last_move', null) || p_session_row;
   -- The turn index is resolved against the NEW rotation on insert AND update: an omitted index starts at seat 0 (it must not
   -- keep the finished session's index), a supplied one must name a seat of the rotation.
   if not (p_session_row ? 'current_turn_index') then
@@ -582,17 +577,14 @@ begin
     from jsonb_array_elements(p_state_rows) e;
 
   select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_row) as k;
-  if v_exists then
-    execute format(
-      'update public.scrabble_sessions s set (%1$s) = (select %1$s from jsonb_populate_record(null::public.scrabble_sessions, $1)) where s.game_id = $2',
-      v_cols
-    ) using p_session_row, v_id;
-  else
-    execute format(
-      'insert into public.scrabble_sessions (game_id, %1$s) select $2, %1$s from jsonb_populate_record(null::public.scrabble_sessions, $1)',
-      v_cols
-    ) using p_session_row, v_id;
-  end if;
+  -- The previous deal's session row goes and a FRESH one is inserted (as start_uno_game does): every column the deal does not name
+  -- takes its table default (an empty board and bag, no winner, no tie, no passes, no last move), so no field of the finished
+  -- round can survive a sparse rematch deal. The old row is locked first (the order apply_scrabble_move takes, above), the games lock is held.
+  delete from public.scrabble_sessions where game_id = v_id;
+  execute format(
+    'insert into public.scrabble_sessions (game_id, %1$s) select $2, %1$s from jsonb_populate_record(null::public.scrabble_sessions, $1)',
+    v_cols
+  ) using p_session_row, v_id;
 
   -- The activation is part of the same transaction (and bound to this very deal, which holds the games lock).
   -- ONE timestamp for the activation (taken NOW, not at the transaction start): time spent waiting for the games lock

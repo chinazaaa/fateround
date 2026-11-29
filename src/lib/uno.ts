@@ -3457,13 +3457,14 @@ export async function processUnoCall(
   // The call and its stats credit are ONE version-checked move (apply_uno_move): the counters are read here and written
   // WITH the claim, so a move that lands in between (a Jump-In that committed new counters) changes the version, this call
   // loses (skipped) instead of restoring an older counter object over the move's.
-  const { data: handRow, error: statsReadError } = await supabase
+  // Only the stats CREDIT depends on this read (best-effort): a failed read leaves handRow empty, which writes no stats (so it
+  // can never overwrite a concurrent move's counters) and still lets the call itself be claimed.
+  const { data: handRow } = await supabase
     .from('uno_player_hands')
     .select('stats')
     .eq('game_id', gameId)
     .eq('player_id', playerId)
     .maybeSingle()
-  if (statsReadError) return { error: internalErrorMessage('uno', statsReadError) }
   const prev = ((handRow?.stats as UnoRoundStats | null) ?? {}) as UnoRoundStats
   const persisted = await persistSession(
     supabase,
@@ -3943,7 +3944,7 @@ async function removeUnoPlayerOnce(
     const finishing = activeRemaining.length < 2
     if (finishing) {
       // First to empty wins (finish_order[0]); if nobody finished, the lone survivor wins.
-      const winnerPlayerId = finishOrder[0] ?? activeRemaining[0] ?? turnOrder[0] ?? null
+      const winnerPlayerId = finishOrder[0] ?? activeRemaining[0] ?? null
       const winnerName = winnerPlayerId ? (names.get(winnerPlayerId) ?? 'Winner') : null
       update.phase = 'finished'
       update.winner_player_id = winnerPlayerId

@@ -755,6 +755,16 @@ describe('expiry and call outcomes are not mislabelled', () => {
     expect(t.uno_sessions[0].current_turn_index).toBe(1)
   })
 
+  it('processUnoCall: a failed stats read does not block the call (only the credit is skipped)', async () => {
+    const t = unoTables()
+    t.uno_sessions[0].uno_pending_player = 'A'
+    const db = makeDb(t, { failSelect: (tb) => tb === 'uno_player_hands' })
+    expect(await processUnoCall(db.supabase, 'G', 'A')).toEqual({})
+    expect(t.uno_sessions[0].uno_called).toBe(true)
+    // no stats were written (nothing to overwrite a concurrent move's counters with)
+    expect(t.uno_player_hands[0].stats ?? {}).toEqual({})
+  })
+
   it('processUnoCall reports skipped when the CAS loses, an error when the write fails, success otherwise', async () => {
     const mk = () => {
       const t = unoTables()
@@ -1400,6 +1410,15 @@ describe('the turn passes in the DIRECTION of play, skipping seats that are out,
 })
 
 describe('an old deal under a game that never activated (waiting) is a lobby, not a live round', () => {
+  it('the last standing seat leaving a round of knocked-out seats records no winner (never turn_order[0])', async () => {
+    const t = unoTables()
+    // B, C and D were knocked out and stay in turn_order; A is the lone survivor and leaves
+    t.uno_sessions[0].eliminated_player_ids = ['B', 'C', 'D']
+    expect(await removeUnoPlayer(makeDb(t).supabase, 'G', 'A', 'A')).toEqual({ error: null })
+    expect(t.uno_sessions[0].phase).toBe('finished')
+    expect(t.uno_sessions[0].winner_player_id ?? null).toBeNull()
+  })
+
   it('a two-seat Uno leave removes the seat and publishes no winner', async () => {
     const t = unoTables()
     t.games[0].status = 'waiting'
@@ -1465,9 +1484,18 @@ describe('a reopened-lobby leave while the finished round still owes its bookkee
     let pending = true
     db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
       names.push(name)
-      if (name === 'claim_finish_bookkeeping') {
-        if (canComplete) pending = false
-        return Promise.resolve({ data: { status: canComplete ? 'none' : 'held' }, error: null })
+      // the lease is claimed and the job runs; the marker clears only when the fake observes its COMPLETION
+      if (name === 'claim_finish_bookkeeping')
+        return Promise.resolve({
+          data: canComplete
+            ? { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }
+            : { status: 'held' },
+          error: null,
+        })
+      if (name === 'renew_finish_bookkeeping') return Promise.resolve({ data: 'renewed', error: null })
+      if (name === 'complete_finish_bookkeeping') {
+        pending = false
+        return Promise.resolve({ data: 'completed', error: null })
       }
       if (name === lobbyRpc && pending) return Promise.resolve({ data: { status: 'bookkeeping_pending' }, error: null })
       return real(name, args)
@@ -1482,7 +1510,13 @@ describe('a reopened-lobby leave while the finished round still owes its bookkee
     const db = makeDb(t)
     const names = owed(db, 'remove_uno_lobby_seat', true)
     expect(await removeUnoPlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
-    expect(names).toEqual(['remove_uno_lobby_seat', 'claim_finish_bookkeeping', 'remove_uno_lobby_seat'])
+    // the job really ran (claimed, heartbeats, completed) BEFORE the leave was decided again
+    expect(names.filter((n) => n !== 'renew_finish_bookkeeping')).toEqual([
+      'remove_uno_lobby_seat',
+      'claim_finish_bookkeeping',
+      'complete_finish_bookkeeping',
+      'remove_uno_lobby_seat',
+    ])
     expect(t.players.map((p) => p.id)).not.toContain('C')
   })
 
@@ -1504,7 +1538,13 @@ describe('a reopened-lobby leave while the finished round still owes its bookkee
     const db = makeDb(t)
     const names = owed(db, 'remove_scrabble_lobby_seat', true)
     expect(await removeScrabblePlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
-    expect(names).toEqual(['remove_scrabble_lobby_seat', 'claim_finish_bookkeeping', 'remove_scrabble_lobby_seat'])
+    // the job really ran (claimed, heartbeats, completed) BEFORE the leave was decided again
+    expect(names.filter((n) => n !== 'renew_finish_bookkeeping')).toEqual([
+      'remove_scrabble_lobby_seat',
+      'claim_finish_bookkeeping',
+      'complete_finish_bookkeeping',
+      'remove_scrabble_lobby_seat',
+    ])
     expect(t.players.map((p) => p.id)).not.toContain('C')
   })
 
@@ -1931,11 +1971,17 @@ describe('finish write outcomes are three-state (landed / lost / failed)', () =>
 
   it('finishExpiredUnoGame reports a failed finish write as an error, not a lost race', async () => {
     const t = unoTables()
-    const res = await finishExpiredUnoGame(
-      makeDb(t, { failUpdates: (tb) => tb === 'uno_sessions', failRpc: (n) => n === 'finish_uno_session' }).supabase,
-      expiredGame
-    )
-    expect(res).toEqual({ won: false, error: INTERNAL_ERROR_MESSAGE })
+    t.games[0].game_duration_seconds = 60 // the snapshot's limit, so the same request lands when the failure is removed
+    // ONLY the transactional finish fails: a regression that wrote the session directly would not return this error
+    const db = makeDb(t, { failRpc: (n) => n === 'finish_uno_session' })
+    const rec = recordWrites(db)
+    expect(await finishExpiredUnoGame(db.supabase, expiredGame)).toEqual({ won: false, error: INTERNAL_ERROR_MESSAGE })
+    expect(rec.rpcs.filter((c) => c.name === 'finish_uno_session')).toHaveLength(1)
+    expect(rec.mutations).toEqual([])
+    expect(t.uno_sessions[0].phase).toBe('playing')
+    // and the same request succeeds once the failure is gone
+    expect(await finishExpiredUnoGame(makeDb(t).supabase, expiredGame)).toEqual({ won: true })
+    expect(t.uno_sessions[0].phase).toBe('finished')
   })
 
   it('finishExpiredUnoGame reports a failed session read as an error', async () => {

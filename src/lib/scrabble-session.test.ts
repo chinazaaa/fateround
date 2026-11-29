@@ -145,6 +145,8 @@ function makeChessSupabase(init: {
   }
   const { session, states, players } = init
   let bump = 0
+  const rpcCalls: { name: string; args: Record<string, unknown> }[] = []
+  const direct = { stateUpdates: 0 }
 
   function builder(table: string) {
     let op: 'select' | 'update' | 'insert' | 'delete' = 'select'
@@ -175,6 +177,7 @@ function makeChessSupabase(init: {
         return { data: [{ game_id: 'G' }], error: null }
       }
       if (op === 'update' && table === 'scrabble_player_state') {
+        direct.stateUpdates += 1
         const st = states.find((s) => s.id === filters.id)
         if (st) Object.assign(st, payload as Row)
         return { data: [{}], error: null }
@@ -193,6 +196,7 @@ function makeChessSupabase(init: {
 
   // finish_scrabble_session: the whole finish (session, player states, games flip) in one step.
   const rpc = (name: string, args: Record<string, unknown>) => {
+    rpcCalls.push({ name, args })
     if (name === 'apply_scrabble_move') {
       if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)
         return Promise.resolve({ data: { status: 'lost' }, error: null })
@@ -226,7 +230,7 @@ function makeChessSupabase(init: {
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { supabase: { from: (t: string) => builder(t), rpc } as any, session, states, games }
+  return { supabase: { from: (t: string) => builder(t), rpc } as any, session, states, games, rpcCalls, direct }
 }
 
 function chessSession(overrides: Row): Row {
@@ -295,7 +299,7 @@ describe('processScrabbleExpireTurn — chess-clock flag-out', () => {
   })
 
   it('ends the game when the last clock expires — highest score wins', async () => {
-    const { supabase, session, games, states } = makeChessSupabase({
+    const { supabase, session, games, states, rpcCalls, direct } = makeChessSupabase({
       clockSeconds: 300,
       players: [
         { id: 'A', name: 'Alice' },
@@ -329,6 +333,11 @@ describe('processScrabbleExpireTurn — chess-clock flag-out', () => {
 
     await processScrabbleExpireTurn(supabase, 'G')
 
+    // the LAST player's flag-out travels IN the finish call: no separate player-state update before or after it
+    const finish = rpcCalls.find((c) => c.name === 'finish_scrabble_session')
+    const bobWrite = (finish?.args.p_state_writes as Row[]).find((w) => w.player_id === 'B')
+    expect(bobWrite).toMatchObject({ timed_out: true, clock_ms_remaining: 0 })
+    expect(direct.stateUpdates).toBe(0)
     expect(session.phase).toBe('finished')
     expect(session.winner_player_id).toBe('A') // 40 > 12, empty racks so no penalty swing
     expect(games.status).toBe('finished')

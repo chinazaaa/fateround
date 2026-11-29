@@ -94,7 +94,10 @@ export async function callStartRpc(
 ): Promise<{ data: unknown; error: { message: string } | null }> {
   const first = await supabase.rpc(rpc, args)
   if ((first.data as { status?: string } | null)?.status !== 'bookkeeping_pending') return first
-  await recoverFinishBookkeeping(supabase, gameId)
+  const recovered = await recoverFinishBookkeeping(supabase, gameId)
+  // A database failure is not a retryable conflict: hand it back so the start route answers 500 (and logs it).
+  if (recovered.state === 'error')
+    return { data: null, error: { message: recovered.error ?? 'bookkeeping recovery failed' } }
   return supabase.rpc(rpc, args)
 }
 
