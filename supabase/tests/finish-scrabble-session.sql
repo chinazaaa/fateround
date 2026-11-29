@@ -364,7 +364,48 @@ begin
   perform pg_temp.assert_eq('6e5 nothing written', (pg_temp.sess('GZV1')).updated_at = v_v, true);
   update public.games set status = 'finished', finished_at = '2026-03-01T00:00:00Z' where id = 'GZV1';
   v_out := public.finish_scrabble_session('GZV1', v_v, '{}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6e5 stored publication time', ((v_out->>'games_flipped')::boolean, (v_out->>'finished_at')::timestamptz)::text, '(f,"2026-03-01 00:00:00+00")');
+  perform pg_temp.assert_eq('6e5 no flip', (v_out->>'games_flipped')::boolean, false);
+  perform pg_temp.assert_eq('6e5 stored publication time', (v_out->>'finished_at')::timestamptz, timestamptz '2026-03-01T00:00:00Z');
+end $$;
+
+-- 6e6. The next turn's clock starts under the locks at the moment the move publishes (standard deadline / chess turn start).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZW1', 69);
+  v_w timestamptz := pg_temp.mk('GZW2', 70);
+begin
+  update public.games set timer_seconds = 30 where id in ('GZW1', 'GZW2');
+  perform pg_temp.assert_eq('6e6 standard move', public.apply_scrabble_move('GZW1', v_v,
+    jsonb_build_object('status_message', 'x', 'turn_deadline_at', now() - interval '1 hour'), '[]'::jsonb, true)->>'status', 'applied');
+  perform pg_temp.assert_eq('6e6 standard: deadline starts at publication', ((pg_temp.sess('GZW1')).turn_deadline_at > now() + interval '29 seconds',
+    (pg_temp.sess('GZW1')).turn_started_at is null)::text, '(t,t)');
+  update public.scrabble_sessions set clock_mode = 'chess' where game_id = 'GZW1';
+  perform public.apply_scrabble_move('GZW1', (pg_temp.sess('GZW1')).updated_at, '{}'::jsonb, '[]'::jsonb, true);
+  perform pg_temp.assert_eq('6e6 chess: the turn starts at publication, no deadline', ((pg_temp.sess('GZW1')).turn_started_at >= now(),
+    (pg_temp.sess('GZW1')).turn_deadline_at is null)::text, '(t,t)');
+  perform pg_temp.assert_eq('6e6 leave restarts the clock', public.leave_scrabble_seat('GZW2', pg_temp.pid(702), v_w,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(701), pg_temp.pid(703))), true)->>'status', 'left');
+  perform pg_temp.assert_eq('6e6 leave: deadline starts at publication', (pg_temp.sess('GZW2')).turn_deadline_at > now() + interval '29 seconds', true);
+end $$;
+
+-- 6e7. A jsonb column keeps its shape: a mistyped bag / board / last_move is `invalid` in the finish, the move and the leave, and the
+--      start; omitted values and arrays (also empty) stay valid.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZJ1', 71);
+begin
+  perform pg_temp.assert_eq('6e7 move: numeric bag', public.apply_scrabble_move('GZJ1', v_v, '{"bag":42}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6e7 move: object board', public.apply_scrabble_move('GZJ1', v_v, '{"board":{"a":1}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6e7 move: array last_move', public.apply_scrabble_move('GZJ1', v_v, '{"last_move":[1]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6e7 finish: string bag', public.finish_scrabble_session('GZJ1', v_v, '{"bag":"x"}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6e7 leave: numeric bag', public.leave_scrabble_seat('GZJ1', pg_temp.pid(712), v_v, '{"bag":1,"turn_order":[]}'::jsonb)->>'reason', 'json_shape');
+  insert into public.games (id, title, host_token, game_type, status) values ('GZJ2', 'j', 'tok-GZJ2', 'scrabble', 'waiting');
+  insert into public.players (id, game_id, name) values (pg_temp.pid(811), 'GZJ2', 'A'), (pg_temp.pid(812), 'GZJ2', 'B');
+  perform pg_temp.assert_eq('6e7 start: numeric bag', public.start_scrabble_game('GZJ2',
+    jsonb_build_object('bag', 7, 'phase', 'playing', 'turn_order', jsonb_build_array(pg_temp.pid(811), pg_temp.pid(812))),
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(811)), jsonb_build_object('player_id', pg_temp.pid(812))))->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6e7 nothing written', (pg_temp.sess('GZJ1')).updated_at = v_v, true);
+  perform pg_temp.assert_eq('6e7 arrays and null last_move are valid', public.apply_scrabble_move('GZJ1', v_v, '{"bag":[],"board":[],"last_move":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
 end $$;
 
 -- 6f. A game that was already ended otherwise keeps its finished_at: the finish still lands on the session, flips nothing.
@@ -425,9 +466,9 @@ select pg_temp.assert_eq('priv authenticated', has_function_privilege('authentic
 select pg_temp.assert_eq('priv public', has_function_privilege('public', 'public.finish_scrabble_session(text, timestamptz, jsonb, jsonb, uuid, jsonb)', 'execute'), false);
 select pg_temp.assert_eq('priv service_role', has_function_privilege('service_role', 'public.finish_scrabble_session(text, timestamptz, jsonb, jsonb, uuid, jsonb)', 'execute'), true);
 
-select pg_temp.assert_eq('priv move anon', has_function_privilege('anon', 'public.apply_scrabble_move(text, timestamptz, jsonb, jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv move authenticated', has_function_privilege('authenticated', 'public.apply_scrabble_move(text, timestamptz, jsonb, jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv move service_role', has_function_privilege('service_role', 'public.apply_scrabble_move(text, timestamptz, jsonb, jsonb)', 'execute'), true);
+select pg_temp.assert_eq('priv move anon', has_function_privilege('anon', 'public.apply_scrabble_move(text, timestamptz, jsonb, jsonb, boolean)', 'execute'), false);
+select pg_temp.assert_eq('priv move authenticated', has_function_privilege('authenticated', 'public.apply_scrabble_move(text, timestamptz, jsonb, jsonb, boolean)', 'execute'), false);
+select pg_temp.assert_eq('priv move service_role', has_function_privilege('service_role', 'public.apply_scrabble_move(text, timestamptz, jsonb, jsonb, boolean)', 'execute'), true);
 
 -- 6g. start_scrabble_game: one transaction under the games lock.
 do $$
@@ -649,9 +690,9 @@ begin
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
 end $$;
 
-select pg_temp.assert_eq('priv leave anon', has_function_privilege('anon', 'public.leave_scrabble_seat(text, uuid, timestamptz, jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv leave authenticated', has_function_privilege('authenticated', 'public.leave_scrabble_seat(text, uuid, timestamptz, jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv leave service_role', has_function_privilege('service_role', 'public.leave_scrabble_seat(text, uuid, timestamptz, jsonb)', 'execute'), true);
+select pg_temp.assert_eq('priv leave anon', has_function_privilege('anon', 'public.leave_scrabble_seat(text, uuid, timestamptz, jsonb, boolean)', 'execute'), false);
+select pg_temp.assert_eq('priv leave authenticated', has_function_privilege('authenticated', 'public.leave_scrabble_seat(text, uuid, timestamptz, jsonb, boolean)', 'execute'), false);
+select pg_temp.assert_eq('priv leave service_role', has_function_privilege('service_role', 'public.leave_scrabble_seat(text, uuid, timestamptz, jsonb, boolean)', 'execute'), true);
 
 -- 6k. State integers are validated against the database type's full signed 32-bit range (not a nine-digit text length),
 --     in all three RPCs; negative scores and explicit null clocks stay valid.

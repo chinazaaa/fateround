@@ -65,6 +65,33 @@ $fn$;
 revoke execute on function public.session_payload_nulls_required_column(text, jsonb) from public, anon, authenticated;
 grant execute on function public.session_payload_nulls_required_column(text, jsonb) to service_role;
 
+-- A jsonb column holds ONE shape (an array of tiles / cards, an object): a number or a string stored there converts fine and only
+-- breaks the next move that spreads it. The functions reject a mistyped value as `invalid` before writing.
+create or replace function public.session_json_shapes_ok(p_table text, p_payload jsonb)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $fn$
+  select case when jsonb_typeof(p_payload) is distinct from 'object' then true else
+    (case p_table
+      when 'scrabble_sessions' then
+        (not (p_payload ? 'bag') or jsonb_typeof(p_payload->'bag') = 'array')
+        and (not (p_payload ? 'board') or jsonb_typeof(p_payload->'board') = 'array')
+        and (not (p_payload ? 'last_move') or jsonb_typeof(p_payload->'last_move') in ('object', 'null'))
+      when 'uno_sessions' then
+        (not (p_payload ? 'draw_pile') or jsonb_typeof(p_payload->'draw_pile') = 'array')
+        and (not (p_payload ? 'discard_pile') or jsonb_typeof(p_payload->'discard_pile') = 'array')
+        and (not (p_payload ? 'left_player_ids') or jsonb_typeof(p_payload->'left_player_ids') = 'array')
+        and (not (p_payload ? 'last_play_cards') or jsonb_typeof(p_payload->'last_play_cards') in ('array', 'null'))
+        and (not (p_payload ? 'top_card') or jsonb_typeof(p_payload->'top_card') in ('object', 'null'))
+      else true end)
+  end
+$fn$;
+
+revoke execute on function public.session_json_shapes_ok(text, jsonb) from public, anon, authenticated;
+grant execute on function public.session_json_shapes_ok(text, jsonb) to service_role;
+
 create or replace function public.finish_uno_session(
   p_game_id text,
   p_expected_updated_at timestamptz,
@@ -204,6 +231,9 @@ begin
   end if;
   if public.session_payload_nulls_required_column('uno_sessions', p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column', 'games_flipped', false);
+  end if;
+  if not public.session_json_shapes_ok('uno_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape', 'games_flipped', false);
   end if;
   -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
   begin
@@ -345,13 +375,15 @@ create or replace function public.apply_uno_move(
   p_session_patch jsonb,
   p_hand_writes jsonb,
   p_spectator_ids uuid[] default null
-)
+,
+  p_restart_turn_timer boolean default false)
 returns jsonb
 language plpgsql
 security definer
 set search_path = public, pg_temp
 as $$
 declare
+  v_timer integer;
   v_id text;
   v_session public.uno_sessions%rowtype;
   v_game_status text;
@@ -367,7 +399,7 @@ begin
   -- games first, then the session (the order every function takes). A move is applied only to an ACTIVE game: a game that was
   -- ended otherwise (Admin End) with a still-`playing` session has published its result, and a `waiting` game has no live
   -- round (a legacy orphan session).
-  select status into v_game_status from public.games where id = v_id for update;
+  select status, timer_seconds into v_game_status, v_timer from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
@@ -400,6 +432,9 @@ begin
   end if;
   if public.session_payload_nulls_required_column('uno_sessions', p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  if not public.session_json_shapes_ok('uno_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape');
   end if;
   -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
   begin
@@ -453,6 +488,14 @@ begin
     update public.uno_sessions set updated_at = updated_at where game_id = v_id;
   end if;
 
+  -- The NEXT turn's deadline starts HERE, under the locks, at the moment the move publishes: a deadline the caller computed before
+  -- waiting for the games lock could already be (partly) spent when the move becomes visible.
+  if coalesce(p_restart_turn_timer, false) then
+    update public.uno_sessions
+      set turn_deadline_at = case when coalesce(v_timer, 0) > 0 then clock_timestamp() + make_interval(secs => v_timer) end
+      where game_id = v_id;
+  end if;
+
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     if v_elem ? 'cards' then
       update public.uno_player_hands
@@ -480,8 +523,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[]) from public, anon, authenticated;
-grant execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[]) to service_role;
+revoke execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean) from public, anon, authenticated;
+grant execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean) to service_role;
 
 -- A Team-Up leave commits the departure (membership in left_player_ids) BEFORE it deletes the leaver's rows. If that
 -- cleanup failed, a repeat leave on the finished round completes it here, in ONE transaction that checks, under the
@@ -552,13 +595,15 @@ create or replace function public.leave_uno_seat(
   p_player_id uuid,
   p_expected_updated_at timestamptz,
   p_session_patch jsonb
-)
+,
+  p_restart_turn_timer boolean default false)
 returns jsonb
 language plpgsql
 security definer
 set search_path = public, pg_temp
 as $$
 declare
+  v_timer integer;
   v_id text;
   v_session public.uno_sessions%rowtype;
   v_next public.uno_sessions%rowtype;
@@ -573,7 +618,7 @@ begin
   v_id := upper(p_game_id);
 
   -- Team-Up is effective only outside No Mercy (initializeUnoGame disables it there): the same rule the app applies
-  select (uno_team_mode and coalesce(uno_mode, 'classic') <> 'no_mercy'), status into v_team, v_game_status
+  select (uno_team_mode and coalesce(uno_mode, 'classic') <> 'no_mercy'), status, timer_seconds into v_team, v_game_status, v_timer
     from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
@@ -610,6 +655,9 @@ begin
   end if;
   if public.session_payload_nulls_required_column('uno_sessions', p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  if not public.session_json_shapes_ok('uno_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape');
   end if;
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
@@ -663,14 +711,22 @@ begin
     update public.uno_sessions set updated_at = updated_at where game_id = v_id;
   end if;
 
+  -- The NEXT turn's deadline starts HERE, under the locks, at the moment the move publishes: a deadline the caller computed before
+  -- waiting for the games lock could already be (partly) spent when the move becomes visible.
+  if coalesce(p_restart_turn_timer, false) then
+    update public.uno_sessions
+      set turn_deadline_at = case when coalesce(v_timer, 0) > 0 then clock_timestamp() + make_interval(secs => v_timer) end
+      where game_id = v_id;
+  end if;
+
   delete from public.uno_player_hands where game_id = v_id and player_id = p_player_id;
   delete from public.players where id = p_player_id and game_id = v_id;
   return jsonb_build_object('status', 'left');
 end;
 $$;
 
-revoke execute on function public.leave_uno_seat(text, uuid, timestamptz, jsonb) from public, anon, authenticated;
-grant execute on function public.leave_uno_seat(text, uuid, timestamptz, jsonb) to service_role;
+revoke execute on function public.leave_uno_seat(text, uuid, timestamptz, jsonb, boolean) from public, anon, authenticated;
+grant execute on function public.leave_uno_seat(text, uuid, timestamptz, jsonb, boolean) to service_role;
 
 -- A leave that is NOT a live-round leave (no session yet, a spectator, a seat that is not in the turn order, a reopened
 -- lobby): the rows go, and a reopened lobby's stale turn_order entry with them, in ONE transaction under the games lock.
@@ -809,6 +865,9 @@ begin
   end if;
   if public.session_payload_nulls_required_column('uno_sessions', p_session_row) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  if not public.session_json_shapes_ok('uno_sessions', p_session_row) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape');
   end if;
   begin
     perform jsonb_populate_record(null::public.uno_sessions, p_session_row);

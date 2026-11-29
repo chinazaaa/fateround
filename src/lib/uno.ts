@@ -1461,8 +1461,14 @@ async function persistSession(
   expectedUpdatedAt: string,
   writes?: UnoMoveWrites
 ): Promise<{ won: boolean; error?: string }> {
-  const turnDeadline = patch.phase === 'finished' ? null : (patch.turn_deadline_at ?? unoTurnDeadline(timerSeconds))
-  const deadline = writes?.keepDeadline ? {} : { turn_deadline_at: turnDeadline }
+  // The NEXT turn's deadline is stamped by the database under its locks, at the moment the move publishes (apply_uno_move
+  // `p_restart_turn_timer`): a deadline computed here would already be partly spent after a wait for the games lock. An untimed
+  // room, a finishing patch and a kept deadline (the UNO call) send no restart.
+  const { turn_deadline_at: _callerDeadline, ...patchWithoutDeadline } = patch
+  void _callerDeadline
+  const restartTurnTimer = !writes?.keepDeadline && patch.phase !== 'finished' && timerSeconds > 0
+  const deadline = writes?.keepDeadline || restartTurnTimer ? {} : { turn_deadline_at: null }
+  patch = patchWithoutDeadline
   // EVERY move (also one without hand or spectator writes: a pass, a UNO call) goes through the locked function, so the active-game
   // check (a game ended otherwise by Admin End answers `lost`) applies to all of them, not only to moves that write hands.
   const { data, error } = await supabase.rpc('apply_uno_move', {
@@ -1471,6 +1477,7 @@ async function persistSession(
     p_session_patch: { ...patch, ...deadline },
     p_hand_writes: mergeHandWrites(writes?.hands ?? []),
     p_spectator_ids: writes?.spectatorIds?.length ? writes.spectatorIds : null,
+    p_restart_turn_timer: restartTurnTimer,
   })
   if (error) return { won: false, error: internalErrorMessage('uno', error) }
   const outcome = data as { status?: string; reason?: string } | null
@@ -1841,6 +1848,8 @@ export async function processUnoPlay(
     // would have played in between are skipped. Everything below keys off current_turn_index.
     const jumpIndex = (session.turn_order ?? []).indexOf(playerId)
     if (jumpIndex < 0) return { error: 'You are not in this game' }
+    // a Team-Up leaver stays in turn_order (seat parity) with a legacy hand row until its cleanup runs: that seat is NOT playing
+    if (unoLeftPlayerIds(session).includes(playerId)) return { error: 'You are not in this game' }
     session.current_turn_index = jumpIndex
   } else {
     if (currentPlayerId(session) !== playerId) return { error: 'Not your turn' }
@@ -3773,13 +3782,17 @@ async function leaveUnoSeat(
   expectedUpdatedAt: string,
   patch: Record<string, unknown>
 ): Promise<{ error: string | null; retained?: boolean } | 'retry'> {
-  const { updated_at: _updatedAt, ...sessionPatch } = patch
+  const { updated_at: _updatedAt, turn_deadline_at: patchDeadline, ...sessionPatch } = patch
   void _updatedAt
+  // a non-null deadline means "the turn moved on": the database starts it under its locks when the leave publishes
+  const restartTurnTimer = typeof patchDeadline === 'string'
   const { data, error } = await supabase.rpc('leave_uno_seat', {
     p_game_id: gameId,
     p_player_id: playerId,
     p_expected_updated_at: expectedUpdatedAt,
-    p_session_patch: sessionPatch,
+    p_session_patch:
+      restartTurnTimer || patchDeadline === undefined ? sessionPatch : { ...sessionPatch, turn_deadline_at: null },
+    p_restart_turn_timer: restartTurnTimer,
   })
   if (error) return { error: internalErrorMessage('uno', error) }
   const outcome = (data ?? {}) as { status?: string; reason?: string }

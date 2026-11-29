@@ -176,6 +176,9 @@ begin
   if public.session_payload_nulls_required_column('scrabble_sessions', p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column', 'games_flipped', false);
   end if;
+  if not public.session_json_shapes_ok('scrabble_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape', 'games_flipped', false);
+  end if;
   -- a clock mode the session constraint would reject is `invalid`, never a raised error
   if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
@@ -287,13 +290,15 @@ create or replace function public.apply_scrabble_move(
   p_expected_updated_at timestamptz,
   p_session_patch jsonb,
   p_state_writes jsonb
-)
+,
+  p_start_turn_clock boolean default false)
 returns jsonb
 language plpgsql
 security definer
 set search_path = public, pg_temp
 as $$
 declare
+  v_timer integer;
   v_id text;
   v_session public.scrabble_sessions%rowtype;
   v_game_status text;
@@ -308,7 +313,7 @@ begin
 
   -- games first, then the session (the order every function takes): a `waiting` game has no live round, so a move on a
   -- legacy orphan session is refused instead of being applied to it
-  select status into v_game_status from public.games where id = v_id for update;
+  select status, timer_seconds into v_game_status, v_timer from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
@@ -342,6 +347,9 @@ begin
   end if;
   if public.session_payload_nulls_required_column('scrabble_sessions', p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  if not public.session_json_shapes_ok('scrabble_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape');
   end if;
   -- a clock mode the session constraint would reject is `invalid`, never a raised error
   if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
@@ -404,6 +412,17 @@ begin
     update public.scrabble_sessions set updated_at = updated_at where game_id = v_id;
   end if;
 
+  -- The NEXT turn's clock starts HERE, under the locks, at the moment the move publishes (as start_scrabble_game does): a deadline or
+  -- chess turn start the caller computed before waiting for the games lock could already be (partly) spent when the move becomes
+  -- visible. The mover's own elapsed time is the caller's separate calculation.
+  if coalesce(p_start_turn_clock, false) then
+    update public.scrabble_sessions
+      set turn_deadline_at = case when clock_mode is distinct from 'chess' and coalesce(v_timer, 0) > 0
+                                  then clock_timestamp() + make_interval(secs => v_timer) end,
+          turn_started_at = case when clock_mode = 'chess' then clock_timestamp() end
+      where game_id = v_id;
+  end if;
+
   for v_elem in select * from jsonb_array_elements(p_state_writes) loop
     update public.scrabble_player_state
       set score = coalesce((v_elem->>'score')::integer, score),
@@ -418,8 +437,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.apply_scrabble_move(text, timestamptz, jsonb, jsonb) from public, anon, authenticated;
-grant execute on function public.apply_scrabble_move(text, timestamptz, jsonb, jsonb) to service_role;
+revoke execute on function public.apply_scrabble_move(text, timestamptz, jsonb, jsonb, boolean) from public, anon, authenticated;
+grant execute on function public.apply_scrabble_move(text, timestamptz, jsonb, jsonb, boolean) to service_role;
 
 -- STARTING a round (a first start or a rematch) is ONE transaction under the games row lock: the previous racks and the
 -- session are replaced AND the games row is flipped to `active` together. There is no half-started room: a failed start
@@ -502,6 +521,9 @@ begin
   end if;
   if public.session_payload_nulls_required_column('scrabble_sessions', p_session_row) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  if not public.session_json_shapes_ok('scrabble_sessions', p_session_row) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape');
   end if;
   begin
     perform jsonb_populate_record(null::public.scrabble_sessions, p_session_row);
@@ -718,13 +740,15 @@ create or replace function public.leave_scrabble_seat(
   p_player_id uuid,
   p_expected_updated_at timestamptz,
   p_session_patch jsonb
-)
+,
+  p_start_turn_clock boolean default false)
 returns jsonb
 language plpgsql
 security definer
 set search_path = public, pg_temp
 as $$
 declare
+  v_timer integer;
   v_id text;
   v_session public.scrabble_sessions%rowtype;
   v_next public.scrabble_sessions%rowtype;
@@ -737,7 +761,7 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status into v_game_status from public.games where id = v_id for update;
+  select status, timer_seconds into v_game_status, v_timer from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
@@ -773,6 +797,9 @@ begin
   end if;
   if public.session_payload_nulls_required_column('scrabble_sessions', p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  if not public.session_json_shapes_ok('scrabble_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape');
   end if;
   -- a clock mode the session constraint would reject is `invalid`, never a raised error
   if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
@@ -812,14 +839,25 @@ begin
     update public.scrabble_sessions set updated_at = updated_at where game_id = v_id;
   end if;
 
+  -- The NEXT turn's clock starts HERE, under the locks, at the moment the move publishes (as start_scrabble_game does): a deadline or
+  -- chess turn start the caller computed before waiting for the games lock could already be (partly) spent when the move becomes
+  -- visible. The mover's own elapsed time is the caller's separate calculation.
+  if coalesce(p_start_turn_clock, false) then
+    update public.scrabble_sessions
+      set turn_deadline_at = case when clock_mode is distinct from 'chess' and coalesce(v_timer, 0) > 0
+                                  then clock_timestamp() + make_interval(secs => v_timer) end,
+          turn_started_at = case when clock_mode = 'chess' then clock_timestamp() end
+      where game_id = v_id;
+  end if;
+
   delete from public.scrabble_player_state where game_id = v_id and player_id = p_player_id;
   delete from public.players where id = p_player_id and game_id = v_id;
   return jsonb_build_object('status', 'left');
 end;
 $$;
 
-revoke execute on function public.leave_scrabble_seat(text, uuid, timestamptz, jsonb) from public, anon, authenticated;
-grant execute on function public.leave_scrabble_seat(text, uuid, timestamptz, jsonb) to service_role;
+revoke execute on function public.leave_scrabble_seat(text, uuid, timestamptz, jsonb, boolean) from public, anon, authenticated;
+grant execute on function public.leave_scrabble_seat(text, uuid, timestamptz, jsonb, boolean) to service_role;
 
 -- Play Again retires a session an Admin End left `playing` (and a stale clearer must never touch a NEWER round). The retirement
 -- is bound, under the games lock every start also takes, to the exact round the Play Again claim covers: the games row must still

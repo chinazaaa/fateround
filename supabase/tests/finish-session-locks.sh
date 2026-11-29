@@ -33,7 +33,9 @@ psqlq() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_tim
 # most 120s), and their LOCAL pids are tracked so the exit handler can stop and reap them even when no backend of theirs
 # ever shows up in pg_stat_activity. `exec` makes the background pid the psql process itself.
 WORKERS=()
-psqlw() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=150000 -c lock_timeout=150000" exec psql "$DB" -X -q "$@"; }
+# The worker name is set IN the session (before the case SQL): an `application_name` carried by the connection URI in $DB would
+# otherwise win over PGAPPNAME and the polls could never find the worker.
+psqlw() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=150000 -c lock_timeout=150000" exec psql "$DB" -X -q -c "set application_name = '${PGAPPNAME:-psqlw}'" "$@"; }
 track() { WORKERS+=("$1"); }
 
 cleanup() {

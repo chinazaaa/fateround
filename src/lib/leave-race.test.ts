@@ -43,6 +43,24 @@ type Tables = Record<string, Row[]>
  * finished -> only the games flip; stale version -> lost; otherwise the whole payload at once) so the app's
  * mapping of the outcomes is exercised.
  */
+/** The next turn's timing the database stamps under its locks when a move / leave asks for it (p_restart_turn_timer / p_start_turn_clock). */
+function stampTurnClock(tables: Tables, gameId: string, sess: Row, args: Record<string, unknown>) {
+  const game = tables.games.find((g) => g.id === gameId)
+  const timer = Number(game?.timer_seconds ?? 0)
+  const now = Date.now()
+  if (args.p_restart_turn_timer === true)
+    sess.turn_deadline_at = timer > 0 ? new Date(now + timer * 1000).toISOString() : null
+  if (args.p_start_turn_clock === true) {
+    if (sess.clock_mode === 'chess') {
+      sess.turn_started_at = new Date(now).toISOString()
+      sess.turn_deadline_at = null
+    } else {
+      sess.turn_deadline_at = timer > 0 ? new Date(now + timer * 1000).toISOString() : null
+      sess.turn_started_at = null
+    }
+  }
+}
+
 function finishRpc(tables: Tables, name: string, args: Record<string, unknown>): unknown {
   if (name === 'claim_finish_bookkeeping') return { status: 'none' }
   if (name === 'remove_scrabble_lobby_seat') {
@@ -75,6 +93,7 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     if (!sess) return { status: 'invalid', reason: 'session_missing' }
     if (sess.phase === 'finished' || sess.updated_at !== args.p_expected_updated_at) return { status: 'lost' }
     Object.assign(sess, args.p_session_patch as Row)
+    stampTurnClock(tables, String(args.p_game_id).toUpperCase(), sess, args)
     sess.updated_at = `${String(args.p_expected_updated_at)}+leave`
     const pid = args.p_player_id as string
     tables[isUno ? 'uno_player_hands' : 'scrabble_player_state'] = tables[
@@ -134,6 +153,7 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     if (moveGame?.status === 'waiting') return { status: 'invalid', reason: 'game_waiting' }
     if (moveGame && moveGame.status !== 'active') return { status: 'lost' }
     Object.assign(sess, args.p_session_patch as Row)
+    stampTurnClock(tables, String(args.p_game_id).toUpperCase(), sess, args)
     sess.updated_at = `${String(args.p_expected_updated_at)}+move`
     const rowsTable = isUno ? 'uno_player_hands' : 'scrabble_player_state'
     for (const w of (isUno ? args.p_hand_writes : args.p_state_writes) as Row[]) {
@@ -575,15 +595,14 @@ describe('processUnoExpireTurn — settlement of the delegated result', () => {
 
   it('settlement still converts a stale validation error to a conflict when the version moves AFTER the delegate loaded', async () => {
     const t = expiredTables()
-    let hands = 0
     let reads = 0
     const db = makeDb(t, {
       afterSessionRead: (table) => {
-        // the card the expiry picked is gone (no version bump) so the delegate fails validation ...
-        if (table === 'uno_player_hands' && ++hands === 1)
-          t.uno_player_hands[0].cards = [{ id: 'zzz', color: 'red', value: '5' }]
-        // ... and the version moves only after the DELEGATE's load (read #2), so the settlement reread sees a new token
-        if (table === 'uno_sessions' && ++reads === 2) t.uno_sessions[0].updated_at = '2026-01-01T00:00:05.000Z'
+        // a competing move commits the hand AND the version together right after the DELEGATE's session copy (read #2): the delegate
+        // still passes its version check, reads the new hand and fails validation; the settlement reread sees the new token
+        if (table !== 'uno_sessions' || ++reads !== 2) return
+        t.uno_player_hands[0].cards = [{ id: 'zzz', color: 'red', value: '5' }]
+        t.uno_sessions[0].updated_at = '2026-01-01T00:00:05.000Z'
       },
     })
     expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true, conflict: true })
@@ -2140,6 +2159,17 @@ describe('finish write outcomes are three-state (landed / lost / failed)', () =>
     await processUnoPlay(db.supabase, 'G', 'A', 'A1')
     const finish = rec.rpcs.find((c) => c.name === 'finish_uno_session')
     expect(finish?.args.p_round).toMatchObject({ game_duration_seconds: 60 })
+    expect(t.uno_sessions[0].phase).toBe('finished') // the unchanged 60-second round expires: the success control
+    // a host extension that lands after the decision (the stored limit becomes 120 s) makes the expiry lost: the round goes on
+    const extended = expiredRound()
+    const extDb = makeDb(extended)
+    const realRpc = extDb.supabase.rpc.bind(extDb.supabase)
+    extDb.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      if (name === 'finish_uno_session') extended.games[0].game_duration_seconds = 120
+      return realRpc(name, args)
+    }
+    expect(await processUnoPlay(extDb.supabase, 'G', 'A', 'A1')).toEqual({ skipped: true })
+    expect(extended.uno_sessions[0].phase).toBe('playing')
   })
 
   it('a move or finish whose session vanished after the read (Play Again cleared it) is a lost claim, never a server error', async () => {
@@ -3277,6 +3307,23 @@ describe('every Uno finish site is one finish_uno_session call', () => {
     expect(t.uno_sessions[0].phase).toBe('playing')
   })
 
+  it('a marked Team-Up leaver (still in turn_order, legacy hand row) cannot jump in', async () => {
+    const mk = (marked: boolean) => {
+      const t = going({ uno_jump_in: true })
+      Object.assign(t.uno_sessions[0], { current_turn_index: 1, left_player_ids: marked ? ['A'] : [] })
+      t.uno_player_hands[0].cards = [num('A1', 'red', 3), num('A2', 'blue', 9)]
+      return t
+    }
+    const marked = mk(true)
+    expect((await processUnoPlay(makeDb(marked).supabase, 'G', 'A', 'A1', false, { jumpIn: true })).error).toBe(
+      'You are not in this game'
+    )
+    expect(marked.uno_player_hands[0].cards).toHaveLength(2)
+    // control: the same jump-in by a seated player is accepted
+    const seated = mk(false)
+    expect(await processUnoPlay(makeDb(seated).supabase, 'G', 'A', 'A1', false, { jumpIn: true })).toEqual({})
+  })
+
   it('a multi-play that empties the hand finishes the round atomically', async () => {
     const t = going({ uno_multi_play_mode: 'same_color' })
     t.uno_player_hands[0].cards = [num('A1', 'red', 5), num('A2', 'red', 7)]
@@ -3700,6 +3747,52 @@ describe('round identity and mover writes around a finish', () => {
     Object.assign(active.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
     expect(await processScrabblePass(makeDb(active).supabase, 'G', 'A')).toEqual({})
     expect(active.scrabble_sessions[0].current_turn_index).not.toBe(turn)
+  })
+
+  it('the next turn clock is started by the database when the move commits, never sent from a time computed before the lock wait', async () => {
+    const t = scrabbleTables()
+    t.games[0].timer_seconds = 30
+    Object.assign(t.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({})
+    const move = rec.rpcs.find((c) => c.name === 'apply_scrabble_move')!
+    expect(move.args.p_start_turn_clock).toBe(true)
+    // the patch carries NO caller-computed timing: the function stamps it under the lock
+    expect(move.args.p_session_patch).not.toHaveProperty('turn_deadline_at')
+    expect(move.args.p_session_patch).not.toHaveProperty('turn_started_at')
+    // a chess clock is the same: the turn start is the database's
+    const chess = scrabbleTables()
+    Object.assign(chess.scrabble_sessions[0], { clock_mode: 'chess', bag: ['E', 'E', 'E'] })
+    const chessDb = makeDb(chess)
+    const chessRec = recordWrites(chessDb)
+    await processScrabblePass(chessDb.supabase, 'G', 'A')
+    const chessMove = chessRec.rpcs.find((c) => c.name === 'apply_scrabble_move')
+    if (chessMove) {
+      expect(chessMove.args.p_start_turn_clock).toBe(true)
+      expect(chessMove.args.p_session_patch).not.toHaveProperty('turn_started_at')
+    }
+  })
+
+  it('an UNO move asks the database to restart the turn timer; an explicit null deadline or a kept deadline is left alone', async () => {
+    const t = unoTables()
+    t.games[0].timer_seconds = 30
+    Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' })
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoPass(db.supabase, 'G', 'A')).toEqual({})
+    const move = rec.rpcs.find((c) => c.name === 'apply_uno_move')!
+    expect(move.args.p_restart_turn_timer).toBe(true)
+    expect(move.args.p_session_patch).not.toHaveProperty('turn_deadline_at')
+    // the UNO call keeps the running deadline: no restart, no deadline in the patch
+    const call = unoTables()
+    call.uno_sessions[0].uno_pending_player = 'A'
+    const callDb = makeDb(call)
+    const callRec = recordWrites(callDb)
+    expect(await processUnoCall(callDb.supabase, 'G', 'A')).toEqual({})
+    const callMove = callRec.rpcs.find((c) => c.name === 'apply_uno_move')!
+    expect(callMove.args.p_restart_turn_timer).toBeFalsy()
+    expect(callMove.args.p_session_patch).not.toHaveProperty('turn_deadline_at')
   })
 
   it('an exchange that ends the round ranks the NEW rack and writes it with the finish', async () => {
@@ -4241,6 +4334,19 @@ describe('Scrabble moves are atomic and expiry reports a lost claim', () => {
     expect(empty.error).toBe(INTERNAL_ERROR_MESSAGE)
     expect(t.scrabble_sessions[0].phase).toBe('playing')
     expect(t.games[0].status).toBe('active')
+    // an OBSOLETE pass (the round was finished and its seats left while the states were read) is skipped, not an error
+    const stale = standard()
+    Object.assign(stale.scrabble_sessions[0], { consecutive_passes: 5 })
+    let reads = 0
+    const staleDb = makeDb(stale, {
+      afterSessionRead: (tb) => {
+        if (tb !== 'scrabble_sessions' || ++reads !== 1) return
+        stale.scrabble_sessions[0].phase = 'finished'
+        stale.scrabble_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+        stale.scrabble_player_state = []
+      },
+    })
+    expect(await processScrabblePass(staleDb.supabase, 'G', 'A')).toEqual({ skipped: true })
   })
 })
 

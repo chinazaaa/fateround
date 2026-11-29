@@ -450,9 +450,9 @@ select pg_temp.assert_eq('priv authenticated', has_function_privilege('authentic
 select pg_temp.assert_eq('priv public', has_function_privilege('public', 'public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], uuid, jsonb)', 'execute'), false);
 select pg_temp.assert_eq('priv service_role', has_function_privilege('service_role', 'public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], uuid, jsonb)', 'execute'), true);
 
-select pg_temp.assert_eq('priv move anon', has_function_privilege('anon', 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[])', 'execute'), false);
-select pg_temp.assert_eq('priv move authenticated', has_function_privilege('authenticated', 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[])', 'execute'), false);
-select pg_temp.assert_eq('priv move service_role', has_function_privilege('service_role', 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[])', 'execute'), true);
+select pg_temp.assert_eq('priv move anon', has_function_privilege('anon', 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean)', 'execute'), false);
+select pg_temp.assert_eq('priv move authenticated', has_function_privilege('authenticated', 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean)', 'execute'), false);
+select pg_temp.assert_eq('priv move service_role', has_function_privilege('service_role', 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean)', 'execute'), true);
 
 -- 6h. complete_uno_departure: finishes a COMMITTED (marked) departure whose rows are still there, nothing else.
 do $$
@@ -1015,16 +1015,61 @@ begin
   -- a game already published by Admin End: the bare finalization reports the stored time and flips nothing
   update public.games set status = 'finished', finished_at = '2026-03-01T00:00:00Z' where id = 'GXV1';
   v_out := public.finish_uno_session('GXV1', v_v, '{}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6v stored publication time', ((v_out->>'games_flipped')::boolean, (v_out->>'finished_at')::timestamptz)::text, '(f,"2026-03-01 00:00:00+00")');
+  perform pg_temp.assert_eq('6v no flip', (v_out->>'games_flipped')::boolean, false);
+  perform pg_temp.assert_eq('6v stored publication time', (v_out->>'finished_at')::timestamptz, timestamptz '2026-03-01T00:00:00Z');
+end $$;
+
+-- 6w. The next turn's deadline starts under the locks at the moment the move publishes (not from a caller-computed time).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXW1', 77, false);
+  v_w timestamptz := pg_temp.mk('GXW2', 78, false);
+begin
+  update public.games set timer_seconds = 30 where id = 'GXW1';
+  update public.games set timer_seconds = 30 where id = 'GXW2';
+  -- a deadline the caller computed long ago is never what is published when the restart is requested
+  perform pg_temp.assert_eq('6w move restarts the timer', public.apply_uno_move('GXW1', v_v,
+    jsonb_build_object('status_message', 'x', 'turn_deadline_at', now() - interval '1 hour'), '[]'::jsonb, null, true)->>'status', 'applied');
+  perform pg_temp.assert_eq('6w deadline starts at publication', (pg_temp.sess('GXW1')).turn_deadline_at > now() + interval '29 seconds', true);
+  perform pg_temp.assert_eq('6w untimed room: no deadline', public.apply_uno_move('GXW1', (pg_temp.sess('GXW1')).updated_at, '{}'::jsonb, '[]'::jsonb, null, false)->>'status', 'applied');
+  perform pg_temp.assert_eq('6w without the flag the deadline is left alone', (pg_temp.sess('GXW1')).turn_deadline_at > now() + interval '29 seconds', true);
+  update public.games set timer_seconds = 0 where id = 'GXW1';
+  perform public.apply_uno_move('GXW1', (pg_temp.sess('GXW1')).updated_at, '{}'::jsonb, '[]'::jsonb, null, true);
+  perform pg_temp.assert_eq('6w timer 0: no deadline', (pg_temp.sess('GXW1')).turn_deadline_at is null, true);
+  -- a leave hands the turn on with a fresh deadline too
+  perform pg_temp.assert_eq('6w leave restarts the timer', public.leave_uno_seat('GXW2', pg_temp.pid(782), v_w,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(781), pg_temp.pid(783))), true)->>'status', 'left');
+  perform pg_temp.assert_eq('6w leave: deadline starts at publication', (pg_temp.sess('GXW2')).turn_deadline_at > now() + interval '29 seconds', true);
+end $$;
+
+-- 6x. A jsonb column keeps its shape in the finish, the move, the leave and the start.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXJ1', 79, false);
+begin
+  perform pg_temp.assert_eq('6x move: numeric draw_pile', public.apply_uno_move('GXJ1', v_v, '{"draw_pile":3}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6x move: string discard_pile', public.apply_uno_move('GXJ1', v_v, '{"discard_pile":"x"}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6x move: array top_card', public.apply_uno_move('GXJ1', v_v, '{"top_card":[]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6x move: object left_player_ids', public.apply_uno_move('GXJ1', v_v, '{"left_player_ids":{}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6x finish: numeric draw_pile', public.finish_uno_session('GXJ1', v_v, '{"draw_pile":3}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6x leave: numeric draw_pile', public.leave_uno_seat('GXJ1', pg_temp.pid(792), v_v, '{"draw_pile":3,"turn_order":[]}'::jsonb)->>'reason', 'json_shape');
+  insert into public.games (id, title, host_token, game_type, status) values ('GXJ2', 'j', 'tok-GXJ2', 'uno', 'waiting');
+  insert into public.players (id, game_id, name) values (pg_temp.pid(801), 'GXJ2', 'A'), (pg_temp.pid(802), 'GXJ2', 'B');
+  perform pg_temp.assert_eq('6x start: numeric draw_pile', public.start_uno_game('GXJ2',
+    jsonb_build_object('draw_pile', 3, 'phase', 'playing', 'turn_order', jsonb_build_array(pg_temp.pid(801), pg_temp.pid(802))),
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(801), 'cards', '[]'::jsonb, 'player_order', 0),
+                      jsonb_build_object('player_id', pg_temp.pid(802), 'cards', '[]'::jsonb, 'player_order', 1)))->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6x nothing written', (pg_temp.sess('GXJ1')).updated_at = v_v, true);
+  perform pg_temp.assert_eq('6x arrays and null top_card are valid', public.apply_uno_move('GXJ1', v_v, '{"draw_pile":[],"discard_pile":[],"top_card":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
 end $$;
 
 select pg_temp.assert_eq('priv departure anon', has_function_privilege('anon', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv departure authenticated', has_function_privilege('authenticated', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv departure service_role', has_function_privilege('service_role', 'public.complete_uno_departure(text, uuid)', 'execute'), true);
 
-select pg_temp.assert_eq('priv leave anon', has_function_privilege('anon', 'public.leave_uno_seat(text, uuid, timestamptz, jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv leave authenticated', has_function_privilege('authenticated', 'public.leave_uno_seat(text, uuid, timestamptz, jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv leave service_role', has_function_privilege('service_role', 'public.leave_uno_seat(text, uuid, timestamptz, jsonb)', 'execute'), true);
+select pg_temp.assert_eq('priv leave anon', has_function_privilege('anon', 'public.leave_uno_seat(text, uuid, timestamptz, jsonb, boolean)', 'execute'), false);
+select pg_temp.assert_eq('priv leave authenticated', has_function_privilege('authenticated', 'public.leave_uno_seat(text, uuid, timestamptz, jsonb, boolean)', 'execute'), false);
+select pg_temp.assert_eq('priv leave service_role', has_function_privilege('service_role', 'public.leave_uno_seat(text, uuid, timestamptz, jsonb, boolean)', 'execute'), true);
 select pg_temp.assert_eq('priv lobby anon', has_function_privilege('anon', 'public.remove_uno_lobby_seat(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv lobby authenticated', has_function_privilege('authenticated', 'public.remove_uno_lobby_seat(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv start anon', has_function_privilege('anon', 'public.start_uno_game(text, jsonb, jsonb, text, boolean)', 'execute'), false);

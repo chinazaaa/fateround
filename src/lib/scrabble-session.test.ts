@@ -206,6 +206,13 @@ function makeChessSupabase(init: {
       )
         return Promise.resolve({ data: { status: 'lost' }, error: null })
       Object.assign(session, args.p_session_patch as Row)
+      // the database starts the next turn's clock when the move commits
+      if (args.p_start_turn_clock === true) {
+        if (session.clock_mode === 'chess') {
+          session.turn_started_at = new Date().toISOString()
+          session.turn_deadline_at = null
+        } else session.turn_deadline_at = null
+      }
       session.updated_at = `u${++bump}`
       for (const w of args.p_state_writes as Row[]) {
         const st = states.find((x) => x.player_id === w.player_id)
@@ -217,6 +224,12 @@ function makeChessSupabase(init: {
     if (session.phase === 'finished') return Promise.resolve({ data: { status: 'already_finished' }, error: null })
     if (session.updated_at !== args.p_expected_updated_at)
       return Promise.resolve({ data: { status: 'lost' }, error: null })
+    // a game that is no longer active has published its result: a GAMEPLAY finish (patch or state writes) writes nothing
+    if (
+      games.status !== 'active' &&
+      (Object.keys(args.p_session_patch as Row).length > 0 || (args.p_state_writes as Row[]).length > 0)
+    )
+      return Promise.resolve({ data: { status: 'lost', reason: 'game_ended' }, error: null })
     // only the FINISH rejects an unknown state target (after its version checks), and the whole call: nothing is written
     if ((args.p_state_writes as Row[]).some((w) => !states.some((x) => x.player_id === w.player_id)))
       return Promise.resolve({ data: { status: 'invalid', reason: 'state_write' }, error: null })
@@ -650,5 +663,51 @@ describe('processScrabbleExpireTurn — the player on turn leaves while the expi
   it('a mover without a state row in an unchanged session stays a plain no-op', async () => {
     const same = mk()
     expect(await processScrabbleExpireTurn(same.supabase, 'G')).toEqual({})
+  })
+})
+
+describe('processScrabbleExpireTurn — Admin End when the expired clock is the LAST one', () => {
+  const mk = () =>
+    makeChessSupabase({
+      clockSeconds: 300,
+      players: [
+        { id: 'A', name: 'Alice' },
+        { id: 'B', name: 'Bob' },
+      ],
+      session: chessSession({ current_turn_index: 1, turn_started_at: new Date(Date.now() - 400_000).toISOString() }),
+      states: [
+        {
+          id: 'sa',
+          game_id: 'G',
+          player_id: 'A',
+          rack: [],
+          score: 40,
+          player_order: 0,
+          clock_ms_remaining: 0,
+          timed_out: true,
+        },
+        {
+          id: 'sb',
+          game_id: 'G',
+          player_id: 'B',
+          rack: [],
+          score: 12,
+          player_order: 1,
+          clock_ms_remaining: 2_000,
+          timed_out: false,
+        },
+      ],
+    })
+
+  it('the finish after an Admin End is lost: skipped, scores and clock unchanged; the active game finishes (control)', async () => {
+    const ended = mk()
+    ended.games.status = 'finished'
+    expect(await processScrabbleExpireTurn(ended.supabase, 'G')).toMatchObject({ skipped: true })
+    expect(ended.session.phase).toBe('playing')
+    const bob = ended.states.find((x) => x.id === 'sb') as Row
+    expect([bob.score, bob.clock_ms_remaining, bob.timed_out]).toEqual([12, 2_000, false])
+    const active = mk()
+    expect(await processScrabbleExpireTurn(active.supabase, 'G')).toEqual({})
+    expect(active.session.phase).toBe('finished')
   })
 })

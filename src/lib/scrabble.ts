@@ -316,6 +316,20 @@ function rackValue(rack: string[], values: Record<string, number>): number {
   return rack.reduce((sum, t) => sum + tileScore(t, t === '?', values), 0)
 }
 
+/**
+ * A patch that moves the turn on carries the next turn's timing (a standard deadline string, or a chess `turn_started_at`). That
+ * timing is NOT sent: the database stamps it when the move commits (`p_start_turn_clock`). Patches that clear the timing
+ * (null) or do not mention it are sent as they are.
+ */
+function splitTurnClock<T extends Record<string, unknown>>(patch: T): { patch: T; startTurnClock: boolean } {
+  const startTurnClock = typeof patch.turn_deadline_at === 'string' || typeof patch.turn_started_at === 'string'
+  if (!startTurnClock) return { patch, startTurnClock }
+  const rest: Record<string, unknown> = { ...patch }
+  delete rest.turn_deadline_at
+  delete rest.turn_started_at
+  return { patch: rest as T, startTurnClock }
+}
+
 function computeDeadline(timerSeconds: number, now: number): string | null {
   return timerSeconds > 0 ? new Date(now + timerSeconds * 1000).toISOString() : null
 }
@@ -429,11 +443,15 @@ async function persistSession(
 ): Promise<{ won: boolean; error?: string }> {
   // EVERY move (also a pass or a turn expiry with no state write) goes through the locked function, so the active-game check
   // (a game ended otherwise by Admin End answers `lost`) applies to all of them.
+  // The NEXT turn's clock (a standard deadline or a chess turn start) is stamped by the database under its locks, at the moment
+  // the move publishes: a time computed here would already be partly spent after a wait for the games lock.
+  const split = splitTurnClock(patch)
   const { data, error } = await supabase.rpc('apply_scrabble_move', {
     p_game_id: gameId,
     p_expected_updated_at: expectedUpdatedAt,
-    p_session_patch: patch,
+    p_session_patch: split.patch,
     p_state_writes: stateWrites ?? [],
+    p_start_turn_clock: split.startTurnClock,
   })
   if (error) return { won: false, error: internalErrorMessage('scrabble', error) }
   const outcome = data as { status?: string; reason?: string } | null
@@ -893,8 +911,14 @@ async function advanceScorelessTurn(
 
   if (endGame) {
     // An empty tally would publish a round with no winner ("Winner wins with -Infinity points!").
-    if (states.length === 0)
+    if (states.length === 0) {
+      // ...but an OBSOLETE decision (the round was finished and reopened, its seats left, while the states were read) is a lost
+      // claim: only an empty tally in the very session this request read is an error
+      const { session: after, error: rereadError } = await loadSession(supabase, gameId)
+      if (rereadError) return { won: false, error: rereadError }
+      if (!after || after.phase !== 'playing' || after.updated_at !== session.updated_at) return { won: false }
       return { won: false, error: internalErrorMessage('scrabble', 'no seated players to finalize') }
+    }
     const tileSet = tileSetForDictionary(settings.dictionaryId)
     const result = finalizeScores(states, names, null, tileSet.values)
 
@@ -1301,13 +1325,15 @@ async function removeScrabblePlayerOnce(
 
     // The session claim, the new turn order and the leaver's rows are ONE transaction (leave_scrabble_seat): a rematch
     // can never deal a seat whose delayed row deletes are still pending, and the deletes can never hit a later deal.
-    const { updated_at: _updatedAt, ...sessionPatch } = update
+    const { updated_at: _updatedAt, ...rawPatch } = update
     void _updatedAt
+    const leaveSplit = splitTurnClock(rawPatch)
     const { data: left, error: leaveError } = await supabase.rpc('leave_scrabble_seat', {
       p_game_id: gameId,
       p_player_id: playerId,
       p_expected_updated_at: session.updated_at,
-      p_session_patch: sessionPatch,
+      p_session_patch: leaveSplit.patch,
+      p_start_turn_clock: leaveSplit.startTurnClock,
     })
     if (leaveError) return { error: internalErrorMessage('scrabble', leaveError) }
     const leftOutcome = (left ?? {}) as { status?: string; reason?: string }
