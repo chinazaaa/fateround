@@ -233,6 +233,8 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
         // complete_uno_departure: a player marked in left_player_ids of the CURRENT session, in any phase
         const marked = session && (session.left_player_ids as string[]).includes(String(args.p_player_id))
         if (!marked) return { data: { status: game.status === 'finished' ? 'none' : 'not_published' }, error: null }
+        // like the SQL: a marker identifies its round only while the game is the PUBLISHED (finished) one - checked first
+        if (game.status !== 'finished') return { data: { status: 'not_published' }, error: null }
         if (state.pending) return { data: { status: 'bookkeeping_pending' }, error: null }
         return { data: { status: 'completed' }, error: null }
       },
@@ -286,16 +288,15 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
     ).toEqual({ error: 'The game changed — please try again.', status: 409 })
   })
 
-  it('a marked departure is completed on a live round too (the marker, not the phase, is the identity)', async () => {
-    expect(
-      await completePendingFinishedLeave(
-        build({ phase: 'playing', left_player_ids: ['a'] }, { status: 'active', pending: false }).client,
-        'uno',
-        'G',
-        'a',
-        'Ann'
-      )
-    ).toEqual({ error: null })
+  it('a marked departure of a LIVE round is not published: a retryable conflict, nothing is deleted', async () => {
+    const live = build({ phase: 'playing', left_player_ids: ['a'] }, { status: 'active', pending: false })
+    expect(await completePendingFinishedLeave(live.client, 'uno', 'G', 'a', 'Ann')).toMatchObject({ status: 409 })
+    // even with bookkeeping owed the status check comes first
+    const livePending = build({ phase: 'playing', left_player_ids: ['a'] }, { status: 'active', pending: true })
+    expect(await completePendingFinishedLeave(livePending.client, 'uno', 'G', 'a', 'Ann')).toMatchObject({
+      status: 409,
+    })
+    expect(livePending.calls.map((c) => c.name)).toEqual(['complete_uno_departure'])
   })
 
   it('owed bookkeeping: the rows are kept; once the bookkeeping is run the same marked seat is deleted', async () => {

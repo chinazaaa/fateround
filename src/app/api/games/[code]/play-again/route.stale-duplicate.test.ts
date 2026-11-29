@@ -137,6 +137,30 @@ describe('POST /api/games/[code]/play-again — claiming the round before destro
     expect(log).toContain('games:update ["sessions_played"]@2')
   })
 
+  it('hands the clearer the exact round it claimed; a clearer that finds the round moved on is a 409 and the claim is put back', async () => {
+    const res = await post()
+    expect(res.status).toBe(200)
+    expect(clearUnoSessionData).toHaveBeenCalledWith(expect.anything(), GAME_CODE.toUpperCase(), {
+      sessionsPlayed: 2,
+      status: 'finished',
+    })
+    clearUnoSessionData.mockResolvedValue({ error: null, conflict: true })
+    stored.sessions_played = 1
+    const overtaken = await post()
+    expect(overtaken.status).toBe(409)
+    expect(stored.sessions_played).toBe(1)
+  })
+
+  it('the claim is restored only while the status the claim read is unchanged (a start that activated the game keeps its counter)', async () => {
+    clearUnoSessionData.mockImplementation(async () => {
+      stored.status = 'active' // a start won the race after the claim
+      return { error: 'boom' }
+    })
+    const res = await post()
+    expect(res.status).toBe(500)
+    expect(stored.sessions_played).toBe(2)
+  })
+
   it('UNO bookkeeping that is still owed leaves the round intact and answers retryably', async () => {
     stored.finish_bookkeeping = { finished_at: 'x', attempts: 0 }
     const res = await post()

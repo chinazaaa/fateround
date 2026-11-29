@@ -109,15 +109,19 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'session_missing', 'games_flipped', false);
   end if;
 
-  v_now := now();
+  -- the instant the result is PUBLISHED (after the locks): a finish that waited for a lock must not publish an earlier time
+  v_now := clock_timestamp();
 
   -- The finish must apply only to the round the caller decided about (an expiry decided from a snapshot must never
   -- finish a LATER round after a rematch): compare the round identity under the same lock.
   if p_round is not null then
     -- Every supplied field is validated BEFORE it is cast or compared (a malformed value is `invalid`, never a cast
     -- error); an omitted key is not compared, an explicit null is compared as NULL.
-    if jsonb_typeof(p_round) <> 'object'
-       or exists (
+    -- the type is checked BEFORE the key scan (OR operands have no guaranteed evaluation order, and jsonb_object_keys raises on a non-object)
+    if jsonb_typeof(p_round) is distinct from 'object' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'round', 'games_flipped', false);
+    end if;
+    if exists (
          select 1 from jsonb_object_keys(p_round) k
          where k not in ('session_started_at', 'sessions_played', 'game_duration_seconds')
        )
@@ -434,10 +438,22 @@ begin
   end if;
 
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
-    update public.uno_player_hands
-      set cards = coalesce(v_elem->'cards', cards),
-          stats = coalesce(v_elem->'stats', stats)
-      where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+    if v_elem ? 'cards' then
+      update public.uno_player_hands
+        set cards = coalesce(v_elem->'cards', cards),
+            stats = coalesce(v_elem->'stats', stats)
+        where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+    else
+      -- A STATS-ONLY write (the standalone UNO call's credit) is best-effort: the counters were read under this very version
+      -- claim, so they cannot be stale, but a failure of the counter write itself must never undo the move it rides on.
+      begin
+        update public.uno_player_hands
+          set stats = coalesce(v_elem->'stats', stats)
+          where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+      exception when others then
+        raise warning 'apply_uno_move: stats write for % skipped: %', v_elem->>'player_id', sqlerrm;
+      end;
+    end if;
   end loop;
 
   if p_spectator_ids is not null then
@@ -606,7 +622,14 @@ begin
                     and v_next.left_player_ids ? p_player_id::text
                     -- every departure already marked stays marked
                     and (jsonb_typeof(v_session.left_player_ids) is distinct from 'array'
-                         or v_next.left_player_ids @> v_session.left_player_ids), false) then
+                         or v_next.left_player_ids @> v_session.left_player_ids)
+                    -- ...and the ONLY marker it may add is the departing seat's own
+                    and not exists (
+                      select 1 from jsonb_array_elements_text(v_next.left_player_ids) m
+                      where m <> p_player_id::text
+                        and not (case when jsonb_typeof(v_session.left_player_ids) = 'array'
+                                      then v_session.left_player_ids ? m else false end)
+                    ), false) then
       return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed');
     end if;
   elsif p_player_id = any (v_next.turn_order) then
@@ -1031,3 +1054,38 @@ $$;
 
 revoke execute on function public.set_player_spectator(text, uuid, boolean) from public, anon, authenticated;
 grant execute on function public.set_player_spectator(text, uuid, boolean) to service_role;
+
+-- Play Again drops the finished round's session and hands. Like retire_scrabble_session it is bound, under the games lock, to the
+-- exact round the claim covers (claimed round counter AND status): a delayed request that was overtaken by another Play Again and
+-- a start can never delete the NEWER round's session or hands.
+create or replace function public.clear_uno_session(
+  p_game_id text,
+  p_sessions_played integer,
+  p_status text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id text;
+  v_game public.games%rowtype;
+begin
+  if p_game_id is null or p_sessions_played is null or p_status is null then
+    raise exception 'clear_uno_session: game id, claimed round and status are required';
+  end if;
+  v_id := upper(p_game_id);
+  select * into v_game from public.games where id = v_id for update;
+  if not found or v_game.sessions_played is distinct from p_sessions_played or v_game.status is distinct from p_status then
+    return jsonb_build_object('status', 'changed');
+  end if;
+  perform 1 from public.uno_sessions where game_id = v_id for update;
+  delete from public.uno_player_hands where game_id = v_id;
+  delete from public.uno_sessions where game_id = v_id;
+  return jsonb_build_object('status', 'cleared');
+end;
+$$;
+
+revoke execute on function public.clear_uno_session(text, integer, text) from public, anon, authenticated;
+grant execute on function public.clear_uno_session(text, integer, text) to service_role;

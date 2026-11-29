@@ -586,15 +586,34 @@ describe('processUnoExpireTurn — settlement of the delegated result', () => {
     expect((await processUnoExpireTurn(db2.supabase, 'G')).error).toBe('Card not in hand')
   })
 
+  it('a round reset after the read (its session row is gone) is a lost claim, not a validation error', async () => {
+    const t = expiredTables()
+    let reads = 0
+    const db = makeDb(t, {
+      afterSessionRead: (tb) => {
+        // Play Again deletes the session after the delegate's load; the next deal has not committed yet
+        if (tb === 'uno_sessions' && ++reads === 2) {
+          t.uno_sessions = []
+          t.uno_player_hands = []
+        }
+      },
+    })
+    expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true, conflict: true })
+    // and a poke that finds NO session at all (reset, not yet re-dealt) just has nothing to expire
+    expect(await processUnoExpireTurn(makeDb(t).supabase, 'G')).toEqual({ skipped: true })
+  })
+
   it('a failed settlement reread is an internal error, never a 400-style validation error', async () => {
     const t = expiredTables()
-    let hands = 0
+    let reads = 0
     let sessionSelects = 0
     const db = makeDb(t, {
       afterSessionRead: (tb) => {
-        // the card the expiry picked disappears (no version bump) before the delegate loads: it answers "Card not in hand"
-        if (tb === 'uno_player_hands' && ++hands === 1)
-          t.uno_player_hands[0].cards = [{ id: 'zzz', color: 'red', value: '5' }]
+        // a competing move commits the hand AND the version together, right after the delegate's session copy (read #2): the
+        // delegate still passes its version check, then loads the new hand and answers "Card not in hand"
+        if (tb !== 'uno_sessions' || ++reads !== 2) return
+        t.uno_player_hands[0].cards = [{ id: 'zzz', color: 'red', value: '5' }]
+        t.uno_sessions[0].updated_at = '2026-01-01T00:00:05.000Z'
       },
       // loads #1 (expiry) and #2 (delegate) work; only the settlement's one-column reread (#3) fails
       failSelect: (tb) => tb === 'uno_sessions' && ++sessionSelects >= 3,
@@ -2524,6 +2543,7 @@ describe('Mercy knockout — committed in the same transaction as the move that 
       discard_pile: [],
       draw_penalty: 6,
       draw_penalty_kind: 'draw6',
+      last_play_player_id: 'D',
     })
     t.uno_player_hands[0].cards = [{ id: 'A0', color: 'blue', kind: 'number', value: 0 }]
     const db = makeDb(t)
@@ -2537,6 +2557,14 @@ describe('Mercy knockout — committed in the same transaction as the move that 
       }[]
     ).find((w) => w.player_id === 'A')
     expect(handWrite?.stats).toMatchObject({ uno_cards_drawn: 1, uno_forced_hits: 1, uno_peak_hand_size: 2 })
+    // the penalty setter (D) is credited for the card actually drawn, as on the fully funded path
+    const setterWrite = (
+      rec.rpcs.find((c) => c.name === 'finish_uno_session')!.args.p_hand_writes as {
+        player_id: string
+        stats?: Record<string, number>
+      }[]
+    ).find((w) => w.player_id === 'D')
+    expect(setterWrite?.stats).toMatchObject({ uno_hs_forced_of_A: 1, uno_hs_max_stack_sent: 1 })
     expect(t.uno_sessions[0].phase).toBe('finished')
     expect(t.uno_sessions[0].eliminated_player_ids).toEqual([])
     expect(t.uno_sessions[0].winner_player_id).toBe('A')
@@ -3786,21 +3814,27 @@ describe('Uno: optional attribution, committed timer finish, retained seats', ()
     }
   })
 
-  it('a leave that retries into a published result keeps the seat (Uno)', async () => {
+  it('a leave whose claim is lost to a publication retries through the locked lobby function and keeps the seat (Uno)', async () => {
     const t = unoTables()
-    let raced = false
-    const db = makeDb(t, {
-      afterSessionRead: (tb) => {
-        if (tb !== 'uno_sessions' || raced) return
-        raced = true
-        // The round was published between the leave's read and its CAS.
+    const db = makeDb(t)
+    const names: string[] = []
+    const realRpc = db.supabase.rpc.bind(db.supabase)
+    let published = false
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      names.push(name)
+      // the first leave call loses its claim while the game is still active; the result is published right after it
+      if (name === 'leave_uno_seat' && !published) {
+        published = true
         Object.assign(t.uno_sessions[0], { phase: 'finished', updated_at: '2026-01-01T00:00:07.000Z' })
         t.games[0].status = 'finished'
-      },
-    })
+        return Promise.resolve({ data: { status: 'lost' }, error: null })
+      }
+      return realRpc(name, args)
+    }
     expect(await removeUnoPlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null, retained: true })
+    expect(names).toEqual(['leave_uno_seat', 'remove_uno_lobby_seat'])
     expect(t.players.map((p) => p.id)).toContain('C')
-    expect(t.uno_player_hands.map((h) => h.player_id)).toContain('C')
+    expect(t.uno_player_hands.map((x) => x.player_id)).toContain('C')
   })
 
   it('a leave of a seat that is already out of the turn order of a finished round still gets its cleanup (Uno)', async () => {
@@ -3811,18 +3845,25 @@ describe('Uno: optional attribution, committed timer finish, retained seats', ()
     expect(t.players.map((p) => p.id)).not.toContain('C')
   })
 
-  it('a leave that retries into a published result keeps the seat (Scrabble)', async () => {
+  it('a leave whose claim is lost to a publication retries through the locked lobby function and keeps the seat (Scrabble)', async () => {
     const t = scrabbleTables()
-    let raced = false
-    const db = makeDb(t, {
-      afterSessionRead: (tb) => {
-        if (tb !== 'scrabble_sessions' || raced) return
-        raced = true
+    const db = makeDb(t)
+    const names: string[] = []
+    const realRpc = db.supabase.rpc.bind(db.supabase)
+    let published = false
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      names.push(name)
+      // the first leave call loses its claim while the game is still active; the result is published right after it
+      if (name === 'leave_scrabble_seat' && !published) {
+        published = true
         Object.assign(t.scrabble_sessions[0], { phase: 'finished', updated_at: '2026-01-01T00:00:07.000Z' })
         t.games[0].status = 'finished'
-      },
-    })
+        return Promise.resolve({ data: { status: 'lost' }, error: null })
+      }
+      return realRpc(name, args)
+    }
     expect(await removeScrabblePlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null, retained: true })
+    expect(names).toEqual(['leave_scrabble_seat', 'remove_scrabble_lobby_seat'])
     expect(t.players.map((p) => p.id)).toContain('C')
     expect(t.scrabble_player_state.map((x) => x.player_id)).toContain('C')
   })
@@ -3924,15 +3965,6 @@ describe('Uno: optional attribution, committed timer finish, retained seats', ()
 
 describe('a move commits with its hand / state writes (the root of the remaining races)', () => {
   const num = (id: string, color: string, value: number) => ({ id, color, kind: 'number', value })
-  const spy = (db: ReturnType<typeof makeDb>) => {
-    const calls: { name: string; args: Record<string, unknown> }[] = []
-    const realRpc = db.supabase.rpc
-    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
-      calls.push({ name, args })
-      return realRpc(name, args)
-    }
-    return calls
-  }
   const playing = () => {
     const t = unoTables()
     Object.assign(t.uno_sessions[0], {
@@ -3947,9 +3979,11 @@ describe('a move commits with its hand / state writes (the root of the remaining
   it('a continuing play is ONE apply_uno_move call carrying the session patch, the mover hand and its stats', async () => {
     const t = playing()
     const db = makeDb(t)
-    const calls = spy(db)
+    const rec = recordWrites(db)
     expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({})
-    const moves = calls.filter((c) => c.name === 'apply_uno_move')
+    // no redundant direct write of the hand after the move
+    expect(rec.mutations).toEqual([])
+    const moves = rec.rpcs.filter((c) => c.name === 'apply_uno_move')
     expect(moves).toHaveLength(1)
     const writes = moves[0].args.p_hand_writes as { player_id: string; cards?: unknown[]; stats?: object }[]
     const mover = writes.find((w) => w.player_id === 'A')!

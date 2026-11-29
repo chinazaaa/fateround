@@ -907,6 +907,59 @@ begin
   perform pg_temp.assert_eq('6q admitted finished session: seat', public.set_player_spectator('GXR1', pg_temp.pid(632), false)->>'status', 'updated');
 end $$;
 
+-- 6r. Round-bound cleanup, best-effort call stats, finish timestamp, round payload type, Team-Up marker ownership.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXR2', 68, false);
+  v_out jsonb;
+begin
+  -- clear_uno_session deletes the round ONLY while the games row still holds the claimed round counter and status
+  update public.games set sessions_played = 3, status = 'finished' where id = 'GXR2';
+  perform pg_temp.assert_eq('6r overtaken: counter moved', public.clear_uno_session('GXR2', 2, 'finished')->>'status', 'changed');
+  perform pg_temp.assert_eq('6r overtaken: status moved', public.clear_uno_session('GXR2', 3, 'active')->>'status', 'changed');
+  perform pg_temp.assert_eq('6r overtaken: nothing deleted', ((select count(*) from public.uno_sessions where game_id = 'GXR2'),
+    (select count(*) from public.uno_player_hands where game_id = 'GXR2'))::text, '(1,3)');
+  perform pg_temp.assert_eq('6r unknown game', public.clear_uno_session('NOPE', 1, 'finished')->>'status', 'changed');
+  perform pg_temp.assert_eq('6r claimed round is cleared', public.clear_uno_session('GXR2', 3, 'finished')->>'status', 'cleared');
+  perform pg_temp.assert_eq('6r cleared', ((select count(*) from public.uno_sessions where game_id = 'GXR2'),
+    (select count(*) from public.uno_player_hands where game_id = 'GXR2'))::text, '(0,0)');
+  perform pg_temp.assert_eq('6r priv', has_function_privilege('anon', 'public.clear_uno_session(text, integer, text)', 'execute'), false);
+
+  -- a non-object round is `invalid`, never a raised error
+  v_v := pg_temp.mk('GXR3', 69, false);
+  perform pg_temp.assert_eq('6r round array', public.finish_uno_session('GXR3', v_v, '{}'::jsonb, '[]'::jsonb, null, null, null, '[]'::jsonb)->>'reason', 'round');
+  perform pg_temp.assert_eq('6r round scalar', public.finish_uno_session('GXR3', v_v, '{}'::jsonb, '[]'::jsonb, null, null, null, '"x"'::jsonb)->>'reason', 'round');
+  -- the result is stamped when it is PUBLISHED, not at the transaction start (this test runs in one transaction)
+  perform pg_sleep(0.05);
+  v_out := public.finish_uno_session('GXR3', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6r finished_at is the publication time', (pg_temp.g('GXR3')).finished_at > now(), true);
+end $$;
+
+-- 6s. A stats-only write can never undo the move it rides on (best-effort); a write with cards still fails loudly.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXS2', 70, false);
+begin
+  create function pg_temp.boom() returns trigger language plpgsql as $f$ begin raise exception 'stats write failed'; end $f$;
+  create trigger boom before update of stats on public.uno_player_hands for each row execute function pg_temp.boom();
+  perform pg_temp.assert_eq('6s call still applied', public.apply_uno_move('GXS2', v_v, '{"uno_called":true}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(701), 'stats', '{"k":1}'::jsonb)))->>'status', 'applied');
+  perform pg_temp.assert_eq('6s the call landed', (pg_temp.sess('GXS2')).uno_called, true);
+  drop trigger boom on public.uno_player_hands;
+end $$;
+
+-- 6t. Team-Up: the departing seat may add ONLY its own marker.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXT2', 71, false);
+begin
+  update public.games set uno_team_mode = true where id = 'GXT2';
+  perform pg_temp.assert_eq('6t foreign marker added', public.leave_uno_seat('GXT2', pg_temp.pid(712), v_v,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(712)::text, pg_temp.pid(713)::text)))->>'reason', 'seat_not_removed');
+  perform pg_temp.assert_eq('6t own marker', public.leave_uno_seat('GXT2', pg_temp.pid(712), v_v,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(712)::text)))->>'status', 'left');
+end $$;
+
 select pg_temp.assert_eq('priv departure anon', has_function_privilege('anon', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv departure authenticated', has_function_privilege('authenticated', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv departure service_role', has_function_privilege('service_role', 'public.complete_uno_departure(text, uuid)', 'execute'), true);

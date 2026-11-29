@@ -1,6 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { INTERNAL_ERROR_MESSAGE, internalErrorMessage } from '@/lib/api-errors'
-import { clearSessionTables } from './session-clear'
 import {
   BOOKKEEPING_PENDING_ERROR,
   callFinishRpc,
@@ -871,10 +870,22 @@ export async function initializeUnoGame(
   return {}
 }
 
-export async function clearUnoSessionData(supabase: SupabaseClient, gameId: string): Promise<{ error: string | null }> {
-  return clearSessionTables(supabase, gameId, ['uno_sessions', 'uno_player_hands'], {
-    resetSpectators: true,
+export async function clearUnoSessionData(
+  supabase: SupabaseClient,
+  gameId: string,
+  // the round the Play Again claim covers: the delete is decided under the games lock against exactly this identity
+  claimed?: { sessionsPlayed: number; status: string }
+): Promise<{ error: string | null; conflict?: boolean }> {
+  if (!claimed) return { error: null }
+  const { data, error } = await supabase.rpc('clear_uno_session', {
+    p_game_id: gameId,
+    p_sessions_played: claimed.sessionsPlayed,
+    p_status: claimed.status,
   })
+  if (error) return { error: internalErrorMessage('uno', error) }
+  // the round moved on (another Play Again / a start): this request no longer owns it and deleted nothing
+  if ((data as { status?: string } | null)?.status === 'changed') return { error: null, conflict: true }
+  return { error: null }
 }
 
 // ── State loading ─────────────────────────────────────────────────────────────
@@ -2546,6 +2557,20 @@ export async function processUnoDraw(
         ...statsWrites.filter((w) => w.player_id !== playerId),
         { player_id: playerId, stats: drawerStats },
       ]
+      // The penalty setter is credited for the cards ACTUALLY drawn, as on the fully funded path (a departed setter has no row);
+      // it merges with the knockout credit the same setter may already carry.
+      const setterId = session.last_play_player_id
+      if (setterId && setterId !== playerId && creditableSeat(session, hands, setterId)) {
+        const carried = statsWrites.find((w) => w.player_id === setterId)
+        const setterStats = { ...(carried?.stats ?? currentUnoStats(hands, setterId)) }
+        const victimKey = `uno_hs_forced_of_${playerId}`
+        setterStats[victimKey] = (setterStats[victimKey] ?? 0) + drawn.length
+        bumpMaxU(setterStats, 'uno_hs_max_stack_sent', drawn.length)
+        statsWrites = [
+          ...statsWrites.filter((w) => w.player_id !== setterId),
+          { player_id: setterId, stats: setterStats },
+        ]
+      }
       const ended = await finishByLowestHand(
         supabase,
         gameId,
@@ -3518,7 +3543,8 @@ async function expireUnoTurn(
     playerNames,
   } = await loadGameState(supabase, gameId)
   if (loadError) return { error: loadError }
-  if (!session) return { error: 'Session not found' }
+  // no session: the round was reset (Play Again) and the next deal has not committed yet. Nothing to expire: not an invalid request.
+  if (!session) return { skipped: true, idle: true }
   if (session.phase === 'finished') return { skipped: true, idle: true }
 
   const expired = await finalizeIfGameExpired(
@@ -3558,7 +3584,8 @@ async function expireUnoTurn(
       .maybeSingle()
     // A failed reread cannot establish that the caller sent an invalid action: it is a database failure.
     if (rereadError) return { error: internalErrorMessage('uno', rereadError) }
-    if (fresh && fresh.updated_at !== expectedUpdatedAt) return { skipped: true }
+    // a row that is GONE (the round was reset after our read) is a lost claim as well
+    if (!fresh || fresh.updated_at !== expectedUpdatedAt) return { skipped: true }
     return result
   }
 

@@ -83,15 +83,19 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'session_missing', 'games_flipped', false);
   end if;
 
-  v_now := now();
+  -- the instant the result is PUBLISHED (after the locks): a finish that waited for a lock must not publish an earlier time
+  v_now := clock_timestamp();
 
   -- The finish must apply only to the round the caller decided about (an expiry decided from a snapshot must never
   -- finish a LATER round after a rematch): compare the round identity under the same lock.
   if p_round is not null then
     -- Every supplied field is validated BEFORE it is cast or compared (a malformed value is `invalid`, never a cast
     -- error); an omitted key is not compared, an explicit null is compared as NULL.
-    if jsonb_typeof(p_round) <> 'object'
-       or exists (
+    -- the type is checked BEFORE the key scan (OR operands have no guaranteed evaluation order, and jsonb_object_keys raises on a non-object)
+    if jsonb_typeof(p_round) is distinct from 'object' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'round', 'games_flipped', false);
+    end if;
+    if exists (
          select 1 from jsonb_object_keys(p_round) k
          where k not in ('session_started_at', 'sessions_played', 'game_duration_seconds')
        )
@@ -800,3 +804,39 @@ $$;
 
 revoke execute on function public.leave_scrabble_seat(text, uuid, timestamptz, jsonb) from public, anon, authenticated;
 grant execute on function public.leave_scrabble_seat(text, uuid, timestamptz, jsonb) to service_role;
+
+-- Play Again retires a session an Admin End left `playing` (and a stale clearer must never touch a NEWER round). The retirement
+-- is bound, under the games lock every start also takes, to the exact round the Play Again claim covers: the games row must still
+-- hold the claimed round counter AND the status the claim read. A request that was overtaken (another Play Again claimed the
+-- next round, a start activated it) finds the identity changed and writes nothing.
+create or replace function public.retire_scrabble_session(
+  p_game_id text,
+  p_sessions_played integer,
+  p_status text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id text;
+  v_game public.games%rowtype;
+begin
+  if p_game_id is null or p_sessions_played is null or p_status is null then
+    raise exception 'retire_scrabble_session: game id, claimed round and status are required';
+  end if;
+  v_id := upper(p_game_id);
+  select * into v_game from public.games where id = v_id for update;
+  if not found or v_game.sessions_played is distinct from p_sessions_played or v_game.status is distinct from p_status then
+    return jsonb_build_object('status', 'changed');
+  end if;
+  update public.scrabble_sessions
+    set phase = 'finished', turn_deadline_at = null, turn_started_at = null
+    where game_id = v_id and phase = 'playing';
+  return jsonb_build_object('status', case when found then 'retired' else 'none' end);
+end;
+$$;
+
+revoke execute on function public.retire_scrabble_session(text, integer, text) from public, anon, authenticated;
+grant execute on function public.retire_scrabble_session(text, integer, text) to service_role;

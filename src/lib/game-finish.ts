@@ -175,6 +175,7 @@ export async function recoverFinishBookkeeping(
   // owner any more (a takeover after a long stall) so we stop instead of reading rows a replay may delete.
   let lostLease = false
   let renewalFailed = false
+  let renewalMessage = 'bookkeeping lease renewal failed'
   const heartbeat = async () => {
     const { data, error } = await supabase.rpc('renew_finish_bookkeeping', {
       p_game_id: gameId,
@@ -186,7 +187,10 @@ export async function recoverFinishBookkeeping(
     // lease is lost; a renewal error means we cannot prove we still own it, so we stop and retry later instead
     // of starting a step against rows that may belong to a replay.
     if (!error && (data === 'not_owner' || data === 'none')) lostLease = true
-    if (error) renewalFailed = true
+    if (error) {
+      renewalFailed = true
+      renewalMessage = error.message
+    }
     return !error && data === 'renewed'
   }
 
@@ -208,7 +212,9 @@ export async function recoverFinishBookkeeping(
     // No bookkeeping step failed: we just could not prove ownership. Hand the lease back WITHOUT counting an
     // attempt, so transient renewal errors can never reach the attempt cap and drop the marker unrun.
     const { error } = await supabase.rpc('release_finish_bookkeeping', { p_game_id: gameId, p_owner: owner })
-    return error ? { state: 'error', error: error.message } : { state: 'retry' }
+    // The lease is handed back either way, but the renewal failure is a DATABASE error: it is reported (callers answer 500 and
+    // log it), never hidden behind a retryable state that would end up as a "try again in a moment" conflict.
+    return { state: 'error', error: error ? error.message : renewalMessage }
   }
 
   if (ok) {

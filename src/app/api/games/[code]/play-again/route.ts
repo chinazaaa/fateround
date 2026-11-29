@@ -92,8 +92,10 @@ const supabase = getSupabaseAnon()
 
 type SessionClearer = (
   supabase: SupabaseClient,
-  gameId: string
-) => Promise<{ error?: string | null; poolUsage?: Record<string, unknown> }>
+  gameId: string,
+  // the round this request claimed (UNO / Scrabble clearers bind their writes to it under the games lock)
+  claimed?: { sessionsPlayed: number; status: string }
+) => Promise<{ error?: string | null; conflict?: boolean; poolUsage?: Record<string, unknown> }>
 
 /**
  * Game types whose Play Again clears per-game session data via the registry below.
@@ -458,6 +460,8 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
         .update({ sessions_played: game.sessions_played ?? 1 })
         .eq('id', gameId)
         .eq('sessions_played', next)
+        // only the state the claim itself created: a start that activated the game meanwhile keeps its counter
+        .eq('status', game.status)
     }
     return null
   }
@@ -559,7 +563,15 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
   // the clearer here could only ever hit a round that a start activated after this request's claim.
   const lobbyOfAtomicStart = game.status === 'waiting' && (isUnoGame(gameType) || isScrabbleGame(gameType))
   if (clearSession && !lobbyOfAtomicStart) {
-    const { error: clearError, poolUsage: clearedPoolUsage } = await clearSession(getSupabaseAdmin(), gameId)
+    const {
+      error: clearError,
+      conflict: clearConflict,
+      poolUsage: clearedPoolUsage,
+    } = await clearSession(getSupabaseAdmin(), gameId, {
+      sessionsPlayed: gameUpdate.sessions_played as number,
+      status: game.status,
+    })
+    if (clearConflict) return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
     if (clearError) return NextResponse.json({ error: clearError }, { status: 500 })
     // Some clearers (e.g. describe_it) carry forward usage state that must survive
     // the final `games` update below — fold it in rather than letting it be clobbered.

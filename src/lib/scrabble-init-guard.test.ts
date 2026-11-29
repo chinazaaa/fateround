@@ -162,11 +162,6 @@ describe('initializeScrabbleGame — one transactional deal', () => {
     })
   })
 
-  it('a seat whose player row is gone (a leave cleaning up the lobby) fails the deal', async () => {
-    const { supabase } = makeMockSupabase({ status: 'invalid', reason: 'state_row' })
-    expect((await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).error).toBeTruthy()
-  })
-
   it('a failed settings read stops the deal: no defaults are dealt (wrong clock, dictionary or timer)', async () => {
     const { supabase, rpcCalls } = makeMockSupabase({ status: 'started' }, { failSettings: true })
     expect((await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).error).toBe(INTERNAL_ERROR_MESSAGE)

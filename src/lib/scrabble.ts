@@ -1131,15 +1131,25 @@ export async function canScrabblePlayAgain(
  * Play again — keep the finished session so initialize can re-deal on rematch. A session still `playing` here belongs to a game
  * that was ended otherwise (Admin End publishes no result and leaves the session as it was): it is RETIRED (phase finished,
  * no deadlines) before the game goes back to `waiting`, so a `waiting` lobby never shows a live round and a late move on it
- * finds a finished session. Only a `playing` row is touched, so a round that a start has meanwhile re-dealt is not.
+ * finds a finished session. The retirement is bound to the round the request CLAIMED (round counter and status, checked under
+ * the games lock), so a delayed request can never retire a newer round.
  */
-export async function clearScrabbleSessionData(supabase: SupabaseClient, gameId: string): Promise<{ error?: string }> {
-  const { error } = await supabase
-    .from('scrabble_sessions')
-    .update({ phase: 'finished', turn_deadline_at: null, turn_started_at: null })
-    .eq('game_id', gameId)
-    .eq('phase', 'playing')
-  return error ? { error: internalErrorMessage('scrabble', error) } : {}
+export async function clearScrabbleSessionData(
+  supabase: SupabaseClient,
+  gameId: string,
+  // the round the Play Again claim covers: the retirement is decided under the games lock against exactly this identity
+  claimed?: { sessionsPlayed: number; status: string }
+): Promise<{ error?: string; conflict?: boolean }> {
+  if (!claimed) return {}
+  const { data, error } = await supabase.rpc('retire_scrabble_session', {
+    p_game_id: gameId,
+    p_sessions_played: claimed.sessionsPlayed,
+    p_status: claimed.status,
+  })
+  if (error) return { error: internalErrorMessage('scrabble', error) }
+  // the round moved on (another Play Again / a start): this request no longer owns it and wrote nothing
+  if ((data as { status?: string } | null)?.status === 'changed') return { conflict: true }
+  return {}
 }
 
 /**

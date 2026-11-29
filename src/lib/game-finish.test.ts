@@ -297,7 +297,7 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     expect(calls).not.toContain('fail_finish_bookkeeping')
   })
 
-  it('fails closed on a renewal error: no further step starts, the lease is handed back for a retry', async () => {
+  it('fails closed on a renewal error: no further step starts, the lease is handed back and the error is reported', async () => {
     const calls: string[] = []
     const supabase = {
       rpc: vi.fn(async (fn: string) => {
@@ -311,7 +311,8 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
       }),
     } as never
     const res = await recoverFinishBookkeeping(supabase, 'GAME')
-    expect(res.state).toBe('retry')
+    // a renewal DATABASE error is reported (the start route answers 500), not hidden behind a retryable state
+    expect(res).toEqual({ state: 'error', error: 'blip' })
     expect(award).not.toHaveBeenCalled() // we could not prove ownership, so not even the first step ran
     expect(recordFacts).not.toHaveBeenCalled()
     expect(calls).toContain('release_finish_bookkeeping') // handed back...

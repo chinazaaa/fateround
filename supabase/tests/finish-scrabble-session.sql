@@ -321,6 +321,27 @@ begin
   perform pg_temp.assert_eq('6e3 admitted finished session: seat', public.set_player_spectator('GZY1', pg_temp.pid(622), false)->>'status', 'updated');
 end $$;
 
+-- 6e4. retire_scrabble_session retires a `playing` session ONLY for the claimed round; a non-object round payload is `invalid`;
+--      the result is stamped at publication time.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZR4', 65);
+begin
+  update public.games set sessions_played = 3, status = 'finished' where id = 'GZR4';
+  perform pg_temp.assert_eq('6e4 overtaken: counter', public.retire_scrabble_session('GZR4', 2, 'finished')->>'status', 'changed');
+  perform pg_temp.assert_eq('6e4 overtaken: status', public.retire_scrabble_session('GZR4', 3, 'active')->>'status', 'changed');
+  perform pg_temp.assert_eq('6e4 overtaken: still playing', (pg_temp.sess('GZR4')).phase, 'playing');
+  perform pg_temp.assert_eq('6e4 claimed round is retired', public.retire_scrabble_session('GZR4', 3, 'finished')->>'status', 'retired');
+  perform pg_temp.assert_eq('6e4 retired', ((pg_temp.sess('GZR4')).phase, (pg_temp.sess('GZR4')).turn_deadline_at is null)::text, '(finished,t)');
+  perform pg_temp.assert_eq('6e4 again: nothing to retire', public.retire_scrabble_session('GZR4', 3, 'finished')->>'status', 'none');
+  perform pg_temp.assert_eq('6e4 priv', has_function_privilege('anon', 'public.retire_scrabble_session(text, integer, text)', 'execute'), false);
+  v_v := pg_temp.mk('GZR5', 66);
+  perform pg_temp.assert_eq('6e4 round array', public.finish_scrabble_session('GZR5', v_v, '{}'::jsonb, '[]'::jsonb, null, '[]'::jsonb)->>'reason', 'round');
+  perform pg_sleep(0.05);
+  perform public.finish_scrabble_session('GZR5', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6e4 finished_at is the publication time', (pg_temp.g('GZR5')).finished_at > now(), true);
+end $$;
+
 -- 6f. A game that was already ended otherwise keeps its finished_at: the finish still lands on the session, flips nothing.
 do $$
 declare

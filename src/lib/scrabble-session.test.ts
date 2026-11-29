@@ -198,7 +198,12 @@ function makeChessSupabase(init: {
   const rpc = (name: string, args: Record<string, unknown>) => {
     rpcCalls.push({ name, args })
     if (name === 'apply_scrabble_move') {
-      if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)
+      // a move applies only to an ACTIVE game (Admin End leaves the session row and its version untouched)
+      if (
+        games.status !== 'active' ||
+        session.phase === 'finished' ||
+        session.updated_at !== args.p_expected_updated_at
+      )
         return Promise.resolve({ data: { status: 'lost' }, error: null })
       Object.assign(session, args.p_session_patch as Row)
       session.updated_at = `u${++bump}`
@@ -525,40 +530,84 @@ describe('the fake finish rejects an unknown state row atomically', () => {
 })
 
 describe('clearScrabbleSessionData — Play Again retires a session left `playing` by an Admin End', () => {
-  const recording = (error: { message: string } | null = null) => {
-    const calls: { table: string; patch: Row; filters: [string, unknown][] }[] = []
+  const rpcStub = (answer: { data?: unknown; error?: { message: string } | null }) => {
+    const calls: { name: string; args: Record<string, unknown> }[] = []
     const supabase = {
-      from: (table: string) => {
-        const call = { table, patch: {} as Row, filters: [] as [string, unknown][] }
-        calls.push(call)
-        const chain = {
-          update: (patch: Row) => ((call.patch = patch), chain),
-          eq: (col: string, val: unknown) => (call.filters.push([col, val]), chain),
-          then: (resolve: (v: unknown) => unknown) => resolve({ error }),
-        }
-        return chain
+      rpc: async (name: string, args: Record<string, unknown>) => {
+        calls.push({ name, args })
+        return { data: answer.data ?? null, error: answer.error ?? null }
       },
     }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return { supabase: supabase as any, calls }
   }
+  const claimed = { sessionsPlayed: 3, status: 'finished' }
 
-  it('finishes ONLY a playing session of this game and clears its deadlines', async () => {
-    const { supabase, calls } = recording()
+  it('retires through the locked function bound to the claimed round (counter and status)', async () => {
+    const { supabase, calls } = rpcStub({ data: { status: 'retired' } })
     const { clearScrabbleSessionData } = await import('./scrabble')
-    expect(await clearScrabbleSessionData(supabase, 'G')).toEqual({})
-    expect(calls).toHaveLength(1)
-    expect(calls[0].table).toBe('scrabble_sessions')
-    expect(calls[0].patch).toEqual({ phase: 'finished', turn_deadline_at: null, turn_started_at: null })
-    expect(calls[0].filters).toEqual([
-      ['game_id', 'G'],
-      ['phase', 'playing'],
+    expect(await clearScrabbleSessionData(supabase, 'G', claimed)).toEqual({})
+    expect(calls).toEqual([
+      { name: 'retire_scrabble_session', args: { p_game_id: 'G', p_sessions_played: 3, p_status: 'finished' } },
     ])
   })
 
-  it('a database failure is an error', async () => {
-    const { supabase } = recording({ message: 'boom' })
+  it('a round that moved on (another Play Again / a start) is a conflict and nothing is retired', async () => {
+    const { supabase } = rpcStub({ data: { status: 'changed' } })
     const { clearScrabbleSessionData } = await import('./scrabble')
-    expect((await clearScrabbleSessionData(supabase, 'G')).error).toBeTruthy()
+    expect(await clearScrabbleSessionData(supabase, 'G', claimed)).toEqual({ conflict: true })
+  })
+
+  it('without a claimed round it writes nothing, and a database failure is an error', async () => {
+    const { supabase, calls } = rpcStub({})
+    const { clearScrabbleSessionData } = await import('./scrabble')
+    expect(await clearScrabbleSessionData(supabase, 'G')).toEqual({})
+    expect(calls).toHaveLength(0)
+    const failing = rpcStub({ error: { message: 'boom' } })
+    expect((await clearScrabbleSessionData(failing.supabase, 'G', claimed)).error).toBeTruthy()
+  })
+})
+
+describe('processScrabbleExpireTurn — a game ended by Admin End', () => {
+  it('rejects the move although the session version still matches (active control applies)', async () => {
+    const mk = () =>
+      makeChessSupabase({
+        clockSeconds: 300,
+        players: [
+          { id: 'A', name: 'Alice' },
+          { id: 'B', name: 'Bob' },
+        ],
+        session: chessSession({ current_turn_index: 0, turn_started_at: new Date(Date.now() - 400_000).toISOString() }),
+        states: [
+          {
+            id: 'sa',
+            game_id: 'G',
+            player_id: 'A',
+            rack: [],
+            score: 1,
+            player_order: 0,
+            clock_ms_remaining: 1_000,
+            timed_out: false,
+          },
+          {
+            id: 'sb',
+            game_id: 'G',
+            player_id: 'B',
+            rack: [],
+            score: 2,
+            player_order: 1,
+            clock_ms_remaining: 200_000,
+            timed_out: false,
+          },
+        ],
+      })
+    const ended = mk()
+    ended.games.status = 'finished'
+    expect(await processScrabbleExpireTurn(ended.supabase, 'G')).toMatchObject({ skipped: true })
+    expect(ended.session.current_turn_index).toBe(0)
+    expect((ended.states.find((x) => x.id === 'sa') as Row).clock_ms_remaining).toBe(1_000)
+    const active = mk()
+    expect(await processScrabbleExpireTurn(active.supabase, 'G')).toEqual({})
+    expect(active.session.current_turn_index).toBe(1)
   })
 })
