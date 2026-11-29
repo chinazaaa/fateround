@@ -144,6 +144,42 @@ describe('initializeScrabbleGame — one transactional deal', () => {
     })
   })
 
+  it('owed bookkeeping that the recovery completes lets the SAME start succeed: scripted by RPC name, the second start follows the completion', async () => {
+    const { supabase } = makeMockSupabase({ status: 'started' })
+    const calls: string[] = []
+    let owed = true
+    supabase.rpc = async (name: string) => {
+      calls.push(name)
+      if (name === 'claim_finish_bookkeeping')
+        return { data: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }, error: null }
+      if (name === 'renew_finish_bookkeeping') return { data: 'renewed', error: null }
+      if (name === 'complete_finish_bookkeeping') {
+        owed = false
+        return { data: 'completed', error: null }
+      }
+      return { data: { status: owed ? 'bookkeeping_pending' : 'started' }, error: null }
+    }
+    expect(await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])).toEqual({})
+    const significant = calls.filter((c) => c !== 'renew_finish_bookkeeping')
+    expect(significant).toEqual([
+      'start_scrabble_game',
+      'claim_finish_bookkeeping',
+      'complete_finish_bookkeeping',
+      'start_scrabble_game',
+    ])
+  })
+
+  it('the deal is bound to the lobby it was built for (the round counter) and a changed lobby is a retryable conflict', async () => {
+    const { supabase, rpcCalls } = makeMockSupabase({ status: 'started' })
+    await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])
+    expect(rpcCalls[0].args).toHaveProperty('p_sessions_played')
+    const changed = makeMockSupabase({ status: 'round_changed' })
+    expect(await initializeScrabbleGame(changed.supabase, 'GAME1', ['A', 'B'])).toEqual({
+      error: 'The game changed — please start again.',
+      conflict: true,
+    })
+  })
+
   it('a selected player who left before the start locked the room is the same retryable roster conflict', async () => {
     // start_scrabble_game: a state row for a player who is no longer seated answers roster_changed (state_row stays malformed data)
     const { supabase } = makeMockSupabase({ status: 'invalid', reason: 'roster_changed' })

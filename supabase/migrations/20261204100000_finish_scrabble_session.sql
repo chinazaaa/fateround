@@ -300,6 +300,7 @@ security definer
 set search_path = public, pg_temp
 as $$
 declare
+  v_next public.scrabble_sessions%rowtype;
   v_timer integer;
   v_id text;
   v_session public.scrabble_sessions%rowtype;
@@ -367,6 +368,12 @@ begin
   if p_session_patch ? 'turn_order'
      and array_ndims((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order) > 1 then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
+  end if;
+  -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on
+  v_next := jsonb_populate_record(v_session, p_session_patch);
+  if v_next.current_turn_index is null or v_next.current_turn_index < 0
+     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
@@ -457,7 +464,9 @@ create or replace function public.start_scrabble_game(
   p_dictionary_id text default null,
   -- true (the default): the deal must cover EVERY seated player of the game, as read under the lock. A tournament room that
   -- deals only its expected members (a stray joiner is never seated into the round) passes false.
-  p_require_full_roster boolean default true
+  p_require_full_roster boolean default true,
+  -- the round counter of the lobby the caller read: compared under the games lock
+  p_sessions_played integer default null
 )
 returns jsonb
 language plpgsql
@@ -472,6 +481,7 @@ declare
   v_dictionary text;
   v_pending jsonb;
   v_timer integer;
+  v_played integer;
   v_now timestamptz;
   v_session public.scrabble_sessions%rowtype;
   v_bad text;
@@ -485,8 +495,8 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status, scrabble_clock_mode, scrabble_clock_seconds, scrabble_dictionary_id, timer_seconds, finish_bookkeeping
-    into v_status, v_clock_mode, v_clock_seconds, v_dictionary, v_timer, v_pending
+  select status, scrabble_clock_mode, scrabble_clock_seconds, scrabble_dictionary_id, timer_seconds, finish_bookkeeping, sessions_played
+    into v_status, v_clock_mode, v_clock_seconds, v_dictionary, v_timer, v_pending, v_played
     from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
@@ -499,6 +509,11 @@ begin
   -- a finished one back.
   if v_status is distinct from 'waiting' then
     return jsonb_build_object('status', 'not_waiting');
+  end if;
+  -- The start belongs to the lobby the caller READ (its round counter): if the room was started, finished and reopened since, this
+  -- stale request must not activate the new lobby that nobody asked to start.
+  if p_sessions_played is not null and coalesce(v_played, 0) is distinct from p_sessions_played then
+    return jsonb_build_object('status', 'round_changed');
   end if;
   select * into v_session from public.scrabble_sessions where game_id = v_id for update;
 
@@ -674,8 +689,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.start_scrabble_game(text, jsonb, jsonb, text, boolean) from public, anon, authenticated;
-grant execute on function public.start_scrabble_game(text, jsonb, jsonb, text, boolean) to service_role;
+revoke execute on function public.start_scrabble_game(text, jsonb, jsonb, text, boolean, integer) from public, anon, authenticated;
+grant execute on function public.start_scrabble_game(text, jsonb, jsonb, text, boolean, integer) to service_role;
 
 -- A leave in a lobby (no session yet, a reopened lobby whose finished session row is still around, a spectator): the
 -- seat's rows and its turn_order entry go in ONE transaction under the games lock (the same lock a deal takes), so a
@@ -830,6 +845,12 @@ begin
   if p_session_patch ? 'turn_order'
      and array_ndims((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order) > 1 then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
+  end if;
+  -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on
+  v_next := jsonb_populate_record(v_session, p_session_patch);
+  if v_next.current_turn_index is null or v_next.current_turn_index < 0
+     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
 
   -- The resulting session must NOT keep the deleted player in the rotation (a seat with no rack or clock row).

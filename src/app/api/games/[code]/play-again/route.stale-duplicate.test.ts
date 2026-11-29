@@ -86,10 +86,12 @@ const stub = makeSupabaseStub({
   },
 })
 let resetStatus = 'reset'
+const resetArgs: Record<string, unknown>[] = []
 const supabase = {
   ...stub,
   // the atomic spectator reset (reset_lobby_spectators) is a database function: its answer is scripted here
-  rpc: async () => {
+  rpc: async (_name: string, args: Record<string, unknown>) => {
+    resetArgs.push(args)
     log.push('rpc:reset_lobby_spectators')
     return { data: { status: resetStatus }, error: null }
   },
@@ -111,6 +113,7 @@ beforeEach(() => {
   failRoundsDelete = false
   failRestore = 0
   resetStatus = 'reset'
+  resetArgs.length = 0
   bookkeepingReads = 0
   clearUnoSessionData.mockReset().mockResolvedValue({ error: null })
   recoverOwedBookkeeping.mockReset().mockResolvedValue({ state: 'held' })
@@ -147,6 +150,11 @@ describe('POST /api/games/[code]/play-again — claiming the round before destro
     expect(res.status).toBe(500)
     expect(stored.sessions_played).toBe(1)
     expect(log).toContain('games:update ["sessions_played"]@2')
+  })
+
+  it('binds the spectator reset to the claimed round (counter and status) for UNO / Scrabble', async () => {
+    expect((await post()).status).toBe(200)
+    expect(resetArgs[0]).toMatchObject({ p_claimed_sessions_played: 2, p_claimed_status: 'finished' })
   })
 
   it('hands the clearer the exact round it claimed; a clearer that finds the round moved on is a 409 and the claim is put back', async () => {

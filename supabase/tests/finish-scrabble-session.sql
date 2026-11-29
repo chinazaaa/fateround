@@ -627,10 +627,10 @@ begin
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
 end $$;
 
-select pg_temp.assert_eq('priv deal anon', has_function_privilege('anon', 'public.start_scrabble_game(text, jsonb, jsonb, text, boolean)', 'execute'), false);
-select pg_temp.assert_eq('priv deal authenticated', has_function_privilege('authenticated', 'public.start_scrabble_game(text, jsonb, jsonb, text, boolean)', 'execute'), false);
+select pg_temp.assert_eq('priv deal anon', has_function_privilege('anon', 'public.start_scrabble_game(text, jsonb, jsonb, text, boolean, integer)', 'execute'), false);
+select pg_temp.assert_eq('priv deal authenticated', has_function_privilege('authenticated', 'public.start_scrabble_game(text, jsonb, jsonb, text, boolean, integer)', 'execute'), false);
 select pg_temp.assert_eq('priv is_int4 anon', has_function_privilege('anon', 'public.scrabble_is_int4(text)', 'execute'), false);
-select pg_temp.assert_eq('priv deal service_role', has_function_privilege('service_role', 'public.start_scrabble_game(text, jsonb, jsonb, text, boolean)', 'execute'), true);
+select pg_temp.assert_eq('priv deal service_role', has_function_privilege('service_role', 'public.start_scrabble_game(text, jsonb, jsonb, text, boolean, integer)', 'execute'), true);
 
 -- 6i. remove_scrabble_lobby_seat: rows and turn_order entry in one transaction; a live round is never touched.
 do $$
@@ -914,7 +914,9 @@ declare
   v_w jsonb := jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(281), 'score', 1));
 begin
   perform pg_temp.assert_eq('6k2 finish', public.finish_scrabble_session('GSN', v_v, '{"current_turn_index":null}'::jsonb, v_w)->>'reason', 'null_required_column');
+  perform pg_temp.assert_eq('6k2 finish: score and version unchanged', ((pg_temp.st('GSN', 28, 1)).score, (pg_temp.sess('GSN')).updated_at = v_v)::text, '(10,t)');
   perform pg_temp.assert_eq('6k2 move', public.apply_scrabble_move('GSN', v_v, '{"current_turn_index":null}'::jsonb, v_w)->>'reason', 'null_required_column');
+  perform pg_temp.assert_eq('6k2 move: score and version unchanged', ((pg_temp.st('GSN', 28, 1)).score, (pg_temp.sess('GSN')).updated_at = v_v)::text, '(10,t)');
   perform pg_temp.assert_eq('6k2 leave', public.leave_scrabble_seat('GSN', pg_temp.pid(281), v_v, '{"current_turn_index":null}'::jsonb)->>'reason', 'null_required_column');
   update public.games set status = 'waiting' where id = 'GSN';
   perform pg_temp.assert_eq('6k2 start', public.start_scrabble_game('GSN', '{"phase":"playing","turn_order":[],"current_turn_index":null}'::jsonb, v_w)->>'reason', 'null_required_column');
@@ -941,6 +943,29 @@ begin
   -- a finished session under a waiting game (reopened lobby) is still the idempotent repair answer, not `invalid`
   update public.games set status = 'waiting' where id = 'GSX';
   perform pg_temp.assert_eq('6l reopened lobby: already_finished', public.finish_scrabble_session('GSX', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'already_finished');
+end $$;
+
+-- 6k3. The seat on turn must exist in the resulting rotation after a move or a leave; a deal is bound to the lobby it was built for.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZK1', 91);
+  v_row jsonb;
+  v_states jsonb;
+begin
+  perform pg_temp.assert_eq('6k3 move: index past the rotation', public.apply_scrabble_move('GZK1', v_v, '{"current_turn_index":3}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
+  perform pg_temp.assert_eq('6k3 move: negative index', public.apply_scrabble_move('GZK1', v_v, '{"current_turn_index":-1}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
+  perform pg_temp.assert_eq('6k3 leave: rotation shortened under a kept index', public.leave_scrabble_seat('GZK1', pg_temp.pid(913), v_v,
+    jsonb_build_object('current_turn_index', 2, 'turn_order', jsonb_build_array(pg_temp.pid(911), pg_temp.pid(912))))->>'reason', 'turn_index');
+  perform pg_temp.assert_eq('6k3 nothing written', (pg_temp.sess('GZK1')).updated_at = v_v, true);
+  perform pg_temp.assert_eq('6k3 an omitted index that still names a seat is fine', public.apply_scrabble_move('GZK1', v_v, '{"status_message":"ok"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  -- start bound to the lobby read (round counter)
+  insert into public.games (id, title, host_token, game_type, status, sessions_played) values ('GZK2', 'bind', 'tok-GZK2', 'scrabble', 'waiting', 4);
+  insert into public.players (id, game_id, name) values (pg_temp.pid(921), 'GZK2', 'A'), (pg_temp.pid(922), 'GZK2', 'B');
+  v_row := jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(921), pg_temp.pid(922)), 'phase', 'playing', 'board', pg_temp.grid());
+  v_states := jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(921)), jsonb_build_object('player_id', pg_temp.pid(922)));
+  perform pg_temp.assert_eq('6k3 start for another lobby generation', public.start_scrabble_game('GZK2', v_row, v_states, null, true, 3)->>'status', 'round_changed');
+  perform pg_temp.assert_eq('6k3 refused start wrote nothing', ((select status from public.games where id = 'GZK2'), (select count(*) from public.scrabble_sessions where game_id = 'GZK2'))::text, '(waiting,0)');
+  perform pg_temp.assert_eq('6k3 start for the current lobby', public.start_scrabble_game('GZK2', v_row, v_states, null, true, 4)->>'status', 'started');
 end $$;
 
 rollback;

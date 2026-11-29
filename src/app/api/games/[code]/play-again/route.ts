@@ -597,7 +597,11 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
   const { error: spectatorResetError, conflict: spectatorResetConflict } = await resetSpectatorsForLobby(
     getSupabaseAdmin(),
     gameId,
-    hostPlayerId ? [hostPlayerId] : []
+    hostPlayerId ? [hostPlayerId] : [],
+    // UNO / Scrabble: the reset is bound, under the games lock, to the round this request claimed
+    isUnoGame(gameType) || isScrabbleGame(gameType)
+      ? { sessionsPlayed: gameUpdate.sessions_played as number, status: game.status }
+      : undefined
   )
   // the database refuses to turn a spectator into a seat while a round is active (a start won the race): retry
   if (spectatorResetConflict) {

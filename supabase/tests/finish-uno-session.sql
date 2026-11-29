@@ -1078,6 +1078,47 @@ begin
   perform pg_temp.assert_eq('6x arrays and null top_card are valid', public.apply_uno_move('GXJ1', v_v, '{"draw_pile":[],"discard_pile":[],"top_card":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
 end $$;
 
+-- 6y. Spectator reset bound to the Play Again claim; malformed cards; Team-Up finishing leave keeps the rotation; turn index;
+--     a start bound to the lobby it was built for.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXY1', 84, false);
+  v_w timestamptz := pg_temp.mk('GXY2', 85, false);
+  v_x timestamptz := pg_temp.mk('GXY3', 86, false);
+begin
+  update public.games set status = 'finished', sessions_played = 5 where id = 'GXY1';
+  perform pg_temp.assert_eq('6y reset: newer round counter', public.reset_lobby_spectators('GXY1', '{}', 4, 'finished')->>'status', 'conflict');
+  perform pg_temp.assert_eq('6y reset: other status', public.reset_lobby_spectators('GXY1', '{}', 5, 'waiting')->>'status', 'conflict');
+  perform pg_temp.assert_eq('6y conflict wrote nothing', (select count(*) from public.players where game_id = 'GXY1' and spectator = true), 0::bigint);
+  perform pg_temp.assert_eq('6y reset on the claimed round', public.reset_lobby_spectators('GXY1', '{}', 5, 'finished')->>'status', 'reset');
+  perform pg_temp.assert_eq('6y reset flagged the seats', (select count(*) from public.players where game_id = 'GXY1' and spectator = true), 3::bigint);
+  -- malformed cards
+  perform pg_temp.assert_eq('6y move: null card', public.apply_uno_move('GXY2', v_w, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(851), 'cards', '[null]'::jsonb)))->>'reason', 'hand_write');
+  perform pg_temp.assert_eq('6y move: card without id', public.apply_uno_move('GXY2', v_w, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(851), 'cards', '[{"color":"red"}]'::jsonb)))->>'reason', 'hand_write');
+  perform pg_temp.assert_eq('6y finish: scalar card', public.finish_uno_session('GXY2', v_w, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(851), 'cards', '[1]'::jsonb)))->>'reason', 'hand_write');
+  perform pg_temp.assert_eq('6y valid cards and empty hands', public.apply_uno_move('GXY2', v_w, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(851), 'cards', '[{"id":"z"}]'::jsonb), jsonb_build_object('player_id', pg_temp.pid(852), 'cards', '[]'::jsonb)))->>'status', 'applied');
+  -- turn index after a move
+  perform pg_temp.assert_eq('6y move: index past the rotation', public.apply_uno_move('GXY2', (pg_temp.sess('GXY2')).updated_at, '{"current_turn_index":3}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
+  -- Team-Up finishing leave: the rotation is the locked one
+  update public.games set uno_team_mode = true where id = 'GXY3';
+  perform pg_temp.assert_eq('6y team-up finishing leave may not change the rotation', public.finish_uno_session('GXY3', v_x,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(861), pg_temp.pid(862)), 'left_player_ids', jsonb_build_array(pg_temp.pid(863)::text)),
+    '[]'::jsonb, null, null, pg_temp.pid(863))->>'reason', 'seat_not_removed');
+  perform pg_temp.assert_eq('6y nothing written', ((pg_temp.sess('GXY3')).phase, (select count(*) from public.players where game_id = 'GXY3'))::text, '(playing,3)');
+  -- start bound to the lobby read
+  insert into public.games (id, title, host_token, game_type, status, sessions_played) values ('GXY4', 'bind', 'tok-GXY4', 'uno', 'waiting', 4);
+  insert into public.players (id, game_id, name) values (pg_temp.pid(871), 'GXY4', 'A'), (pg_temp.pid(872), 'GXY4', 'B');
+  perform pg_temp.assert_eq('6y start for another lobby generation', public.start_uno_game('GXY4',
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(871), pg_temp.pid(872)), 'phase', 'playing'),
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(871), 'cards', '[]'::jsonb, 'player_order', 0), jsonb_build_object('player_id', pg_temp.pid(872), 'cards', '[]'::jsonb, 'player_order', 1)),
+    null, null, 3)->>'status', 'round_changed');
+  perform pg_temp.assert_eq('6y start for the current lobby', public.start_uno_game('GXY4',
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(871), pg_temp.pid(872)), 'phase', 'playing'),
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(871), 'cards', '[]'::jsonb, 'player_order', 0), jsonb_build_object('player_id', pg_temp.pid(872), 'cards', '[]'::jsonb, 'player_order', 1)),
+    null, null, 4)->>'status', 'started');
+end $$;
+
 select pg_temp.assert_eq('priv departure anon', has_function_privilege('anon', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv departure authenticated', has_function_privilege('authenticated', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv departure service_role', has_function_privilege('service_role', 'public.complete_uno_departure(text, uuid)', 'execute'), true);
@@ -1087,9 +1128,9 @@ select pg_temp.assert_eq('priv leave authenticated', has_function_privilege('aut
 select pg_temp.assert_eq('priv leave service_role', has_function_privilege('service_role', 'public.leave_uno_seat(text, uuid, timestamptz, jsonb, boolean)', 'execute'), true);
 select pg_temp.assert_eq('priv lobby anon', has_function_privilege('anon', 'public.remove_uno_lobby_seat(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv lobby authenticated', has_function_privilege('authenticated', 'public.remove_uno_lobby_seat(text, uuid)', 'execute'), false);
-select pg_temp.assert_eq('priv start anon', has_function_privilege('anon', 'public.start_uno_game(text, jsonb, jsonb, text, boolean)', 'execute'), false);
-select pg_temp.assert_eq('priv start authenticated', has_function_privilege('authenticated', 'public.start_uno_game(text, jsonb, jsonb, text, boolean)', 'execute'), false);
-select pg_temp.assert_eq('priv start service_role', has_function_privilege('service_role', 'public.start_uno_game(text, jsonb, jsonb, text, boolean)', 'execute'), true);
+select pg_temp.assert_eq('priv start anon', has_function_privilege('anon', 'public.start_uno_game(text, jsonb, jsonb, text, boolean, integer)', 'execute'), false);
+select pg_temp.assert_eq('priv start authenticated', has_function_privilege('authenticated', 'public.start_uno_game(text, jsonb, jsonb, text, boolean, integer)', 'execute'), false);
+select pg_temp.assert_eq('priv start service_role', has_function_privilege('service_role', 'public.start_uno_game(text, jsonb, jsonb, text, boolean, integer)', 'execute'), true);
 select pg_temp.assert_eq('priv lobby service_role', has_function_privilege('service_role', 'public.remove_uno_lobby_seat(text, uuid)', 'execute'), true);
 
 rollback;

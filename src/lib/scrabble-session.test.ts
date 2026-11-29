@@ -307,11 +307,15 @@ describe('processScrabbleExpireTurn — chess-clock flag-out', () => {
       ],
     })
 
+    const startedBefore = session.turn_started_at as string
     await processScrabbleExpireTurn(supabase, 'G')
 
     // ONE locked move carries the next turn AND the flagged player's zero clock; no direct state update
     const moves = rpcCalls.filter((c) => c.name === 'apply_scrabble_move')
     expect(moves).toHaveLength(1)
+    // the next player's clock is started by the database when the move commits: the flag is sent and the turn start moved on
+    expect(moves[0].args.p_start_turn_clock).toBe(true)
+    expect(new Date(session.turn_started_at as string).getTime()).toBeGreaterThan(new Date(startedBefore).getTime())
     expect(moves[0].args.p_session_patch).toMatchObject({ current_turn_index: 1 })
     expect((moves[0].args.p_state_writes as Row[]).find((w) => w.player_id === 'A')).toMatchObject({
       timed_out: true,

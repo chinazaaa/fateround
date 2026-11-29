@@ -760,7 +760,7 @@ export async function initializeUnoGame(
 ): Promise<{ error?: string; conflict?: boolean }> {
   const { data: gameRow, error: gameError } = await supabase
     .from('games')
-    .select('timer_seconds, uno_team_mode, uno_mode')
+    .select('timer_seconds, uno_team_mode, uno_mode, sessions_played')
     .eq('id', gameId)
     .maybeSingle()
   // A failed settings read must not deal a Team-Up / No Mercy lobby as a classic game.
@@ -848,6 +848,9 @@ export async function initializeUnoGame(
       // the settings the deck and the seating were built from, compared with the stored ones under the games lock
       p_uno_mode: mode,
       p_team_mode: teamMode,
+      // the lobby (round counter) this deal was built for: a stale request must not activate a lobby that was started, finished
+      // and reopened since
+      p_sessions_played: gameRow?.sessions_played ?? 0,
     },
     gameId
   )
@@ -858,6 +861,7 @@ export async function initializeUnoGame(
     return { error: 'Game settings changed — please start again.', conflict: true }
   }
   if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
+  if (outcome.status === 'round_changed') return { error: 'The game changed — please start again.', conflict: true }
   // a player joined after the roster was read: the deal would leave them without a hand, so nothing was started
   if (outcome.status === 'invalid' && outcome.reason === 'roster_changed') {
     return { error: 'The player list changed — please start again.', conflict: true }
@@ -2049,7 +2053,9 @@ export async function processUnoPlay(
   if (missed && patch.status_message) patch.status_message = `${patch.status_message} · ${missed.note}`
 
   const moverStats = foldUnoPlay(currentUnoStats(hands, playerId), [card], hand, wentOut, {
-    calledUno: owesUno && callUno,
+    // the call state AFTER a 0-rotation: the mover is credited only if they still hold the single card (another seat may owe it now)
+    calledUno:
+      (rotatedWrites ? rotatedWrites.find((w) => w.playerId === playerId)?.cards.length === 1 : owesUno) && callUno,
     caught: !!missed,
     stackedDraw2: card.kind === 'draw2' && session.draw_penalty_kind === 'draw2' && (session.draw_penalty ?? 0) > 0,
     stackedAnyDraw: _drewOntoPendingStack,

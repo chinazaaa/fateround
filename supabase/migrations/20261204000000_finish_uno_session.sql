@@ -95,6 +95,21 @@ as $fn$
   end
 $fn$;
 
+-- A hand is an array of card OBJECTS that each carry a string id: `[null]` or `[1]` stores fine and breaks the next card lookup.
+create or replace function public.uno_cards_malformed(p_cards jsonb)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $fn$
+  select case when jsonb_typeof(p_cards) = 'array' then
+    exists (select 1 from jsonb_array_elements(p_cards) c where jsonb_typeof(c) is distinct from 'object' or jsonb_typeof(c->'id') is distinct from 'string')
+  else false end
+$fn$;
+
+revoke execute on function public.uno_cards_malformed(jsonb) from public, anon, authenticated;
+grant execute on function public.uno_cards_malformed(jsonb) to service_role;
+
 revoke execute on function public.session_json_shapes_ok(text, jsonb) from public, anon, authenticated;
 grant execute on function public.session_json_shapes_ok(text, jsonb) to service_role;
 
@@ -267,6 +282,7 @@ begin
     if false
        or exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats'))
        or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
+       or (v_elem ? 'cards' and public.uno_cards_malformed(v_elem->'cards'))
        or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object')
        or not exists (
          select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = (v_elem->>'player_id')::uuid
@@ -313,6 +329,16 @@ begin
   if p_remove_player_id is not null
      and not exists (select 1 from public.players p where p.id = p_remove_player_id and p.game_id = v_id) then
     return jsonb_build_object('status', 'invalid', 'reason', 'remove_player', 'games_flipped', false);
+  end if;
+
+  -- A TEAM-UP departure that ends the round keeps the locked rotation exactly (team membership is seat parity and the published result
+  -- reads its teams from it): a patch that changes it is rejected before anything is written, as leave_uno_seat does. An ordinary
+  -- finishing leave may compact the rotation.
+  if p_remove_player_id is not null
+     and coalesce(v_game.uno_team_mode, false) and coalesce(v_game.uno_mode, 'classic') <> 'no_mercy'
+     and p_session_patch ? 'turn_order'
+     and (jsonb_populate_record(v_session, p_session_patch)).turn_order is distinct from v_session.turn_order then
+    return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed', 'games_flipped', false);
   end if;
 
   -- ---- apply, atomically ----
@@ -392,6 +418,7 @@ security definer
 set search_path = public, pg_temp
 as $$
 declare
+  v_next public.uno_sessions%rowtype;
   v_timer integer;
   v_id text;
   v_session public.uno_sessions%rowtype;
@@ -456,6 +483,12 @@ begin
      and array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).turn_order) > 1 then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
   end if;
+  -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on
+  v_next := jsonb_populate_record(v_session, p_session_patch);
+  if v_next.current_turn_index is null or v_next.current_turn_index < 0
+     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
+  end if;
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
   end if;
@@ -472,6 +505,7 @@ begin
     if false
        or exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats'))
        or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
+       or (v_elem ? 'cards' and public.uno_cards_malformed(v_elem->'cards'))
        or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object') then
       return jsonb_build_object('status', 'invalid', 'reason', 'hand_write');
     end if;
@@ -682,6 +716,12 @@ begin
      and array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).turn_order) > 1 then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
   end if;
+  -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on
+  v_next := jsonb_populate_record(v_session, p_session_patch);
+  if v_next.current_turn_index is null or v_next.current_turn_index < 0
+     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
+  end if;
 
   -- The resulting session must NOT keep the deleted player in the rotation: an ordinary leave removes the seat from
   -- turn_order; a Team-Up leave (Team-Up games only) keeps it there (seat parity) but MARKS it in left_player_ids in the
@@ -820,7 +860,9 @@ create or replace function public.start_uno_game(
   p_hand_rows jsonb,
   -- the settings the deck and the seating were built from (the app always sends them): compared under the games lock
   p_uno_mode text default null,
-  p_team_mode boolean default null
+  p_team_mode boolean default null,
+  -- the round counter of the lobby the caller read: compared under the games lock
+  p_sessions_played integer default null
 )
 returns jsonb
 language plpgsql
@@ -831,6 +873,7 @@ declare
   v_id text;
   v_status text;
   v_timer integer;
+  v_played integer;
   v_mode text;
   v_team_mode boolean;
   v_pending jsonb;
@@ -846,14 +889,19 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status, timer_seconds, uno_mode, uno_team_mode, finish_bookkeeping
-    into v_status, v_timer, v_mode, v_team_mode, v_pending
+  select status, timer_seconds, sessions_played, uno_mode, uno_team_mode, finish_bookkeeping
+    into v_status, v_timer, v_played, v_mode, v_team_mode, v_pending
     from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
   end if;
   if v_status is distinct from 'waiting' then
     return jsonb_build_object('status', 'not_waiting');
+  end if;
+  -- The start belongs to the lobby the caller READ (its round counter): if the room was started, finished and reopened since, this
+  -- stale request must not activate the new lobby that nobody asked to start.
+  if p_sessions_played is not null and coalesce(v_played, 0) is distinct from p_sessions_played then
+    return jsonb_build_object('status', 'round_changed');
   end if;
 
   -- The previous round's post-finish bookkeeping reads its hands / stats by game id: a new deal would replace them under it.
@@ -898,6 +946,7 @@ begin
     if false
        or exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'player_order'))
        or jsonb_typeof(v_elem->'cards') is distinct from 'array'
+       or public.uno_cards_malformed(v_elem->'cards')
        or jsonb_typeof(v_elem->'player_order') is distinct from 'number'
        or (v_elem->>'player_order') !~ '^[0-9]{1,9}$' then
       return jsonb_build_object('status', 'invalid', 'reason', 'hand_row');
@@ -991,8 +1040,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean) from public, anon, authenticated;
-grant execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean) to service_role;
+revoke execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean, integer) from public, anon, authenticated;
+grant execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean, integer) to service_role;
 
 -- A join that read the game while it was still `waiting` can insert its player row AFTER the start function committed (UNO and
 -- Scrabble): that seat would hold no hand / rack and no turn in the started round. A SEAT can only be created while the game is
@@ -1080,7 +1129,15 @@ $$;
 revoke execute on function public.seat_round_running(text, text, text) from public, anon, authenticated;
 grant execute on function public.seat_round_running(text, text, text) to service_role;
 
-create or replace function public.reset_lobby_spectators(p_game_id text, p_except uuid[] default '{}')
+-- With a CLAIM (Play Again: the round counter it advanced and the status it read) the reset applies only while the games row still
+-- holds exactly that: a request overtaken by another Play Again and a start (and a finished round) never touches the newer
+-- round's spectator flags.
+create or replace function public.reset_lobby_spectators(
+  p_game_id text,
+  p_except uuid[] default '{}',
+  p_claimed_sessions_played integer default null,
+  p_claimed_status text default null
+)
 returns jsonb
 language plpgsql
 security definer
@@ -1090,14 +1147,19 @@ declare
   v_id text;
   v_status text;
   v_type text;
+  v_played integer;
 begin
   if p_game_id is null then
     raise exception 'reset_lobby_spectators: game id is required';
   end if;
   v_id := upper(p_game_id);
-  select status, game_type into v_status, v_type from public.games where id = v_id for update;
+  select status, game_type, sessions_played into v_status, v_type, v_played from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
+  end if;
+  if p_claimed_sessions_played is not null and p_claimed_status is not null
+     and (v_played is distinct from p_claimed_sessions_played or v_status is distinct from p_claimed_status) then
+    return jsonb_build_object('status', 'conflict');
   end if;
   if public.seat_round_running(v_id, v_type, v_status) then
     return jsonb_build_object('status', 'conflict');
@@ -1111,8 +1173,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.reset_lobby_spectators(text, uuid[]) from public, anon, authenticated;
-grant execute on function public.reset_lobby_spectators(text, uuid[]) to service_role;
+revoke execute on function public.reset_lobby_spectators(text, uuid[], integer, text) from public, anon, authenticated;
+grant execute on function public.reset_lobby_spectators(text, uuid[], integer, text) to service_role;
 
 create or replace function public.set_player_spectator(p_game_id text, p_player_id uuid, p_spectator boolean)
 returns jsonb

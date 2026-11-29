@@ -348,10 +348,11 @@ async function loadScrabbleSettings(
   dictionaryId: string
   clockMode: ScrabbleClockMode
   clockSeconds: number
+  sessionsPlayed: number
 }> {
   const { data, error } = await supabase
     .from('games')
-    .select('timer_seconds, scrabble_dictionary_id, scrabble_clock_mode, scrabble_clock_seconds')
+    .select('timer_seconds, scrabble_dictionary_id, scrabble_clock_mode, scrabble_clock_seconds, sessions_played')
     .eq('id', gameId)
     .maybeSingle()
   const clockMode = parseScrabbleClockMode(data?.scrabble_clock_mode)
@@ -361,6 +362,7 @@ async function loadScrabbleSettings(
     dictionaryId: data?.scrabble_dictionary_id ?? SCRABBLE_DEFAULT_DICTIONARY,
     clockMode,
     clockSeconds: clockMode === 'chess' ? clampScrabbleClockSeconds(data?.scrabble_clock_seconds) : 0,
+    sessionsPlayed: (data?.sessions_played as number | null | undefined) ?? 0,
   }
 }
 
@@ -672,6 +674,9 @@ export async function initializeScrabbleGame(
       p_dictionary_id: settings.dictionaryId,
       // a tournament room deals only its expected members: every other start must cover every seated player
       p_require_full_roster: opts?.partialRoster !== true,
+      // the lobby (round counter) this deal was built for: a stale request must not activate a lobby that was started, finished and
+      // reopened since
+      p_sessions_played: settings.sessionsPlayed,
     },
     gameId
   )
@@ -684,6 +689,7 @@ export async function initializeScrabbleGame(
     return { error: 'Game settings changed — please start again.', conflict: true }
   }
   if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
+  if (outcome.status === 'round_changed') return { error: 'The game changed — please start again.', conflict: true }
   // a player joined after the roster was read: the deal would leave them without a rack, so nothing was started
   if (outcome.status === 'invalid' && outcome.reason === 'roster_changed')
     return { error: 'The player list changed — please start again.', conflict: true }
@@ -1302,12 +1308,16 @@ async function removeScrabblePlayerOnce(
       update.turn_started_at = new Date().toISOString()
       update.turn_deadline_at = null
     } else {
-      const settings = await loadScrabbleSettings(supabase, gameId)
-      if (settings.error) return { error: settings.error }
-      const timerSeconds = settings.timerSeconds
       const nextPlayerId = turnOrder[currentTurnIndex]
       update.status_message = `${removedName} left. ${turnMessage(names, nextPlayerId)}`
-      update.turn_deadline_at = computeDeadline(timerSeconds, Date.now())
+      // The timer value is only needed when the turn really changes hands: if the same player stays on turn their running
+      // deadline is left alone (below), so the leave must not depend on a settings read.
+      const staysOnTurn = session.turn_order[session.current_turn_index] === nextPlayerId
+      if (!staysOnTurn) {
+        const settings = await loadScrabbleSettings(supabase, gameId)
+        if (settings.error) return { error: settings.error }
+        update.turn_deadline_at = computeDeadline(settings.timerSeconds, Date.now())
+      }
     }
 
     if (finishing) {

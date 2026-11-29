@@ -3321,6 +3321,20 @@ describe('every Uno finish site is one finish_uno_session call', () => {
     expect(t.uno_sessions[0].phase).toBe('playing')
   })
 
+  it("a 0-rotation that hands the mover's last card to another seat does not credit the mover for the UNO call", async () => {
+    const t = going({ uno_zero_seven: true })
+    t.uno_sessions[0].top_card = num('top', 'red', 3)
+    t.uno_player_hands[0].cards = [num('A0', 'red', 0), num('A2', 'blue', 9)]
+    t.uno_player_hands[1].cards = [num('B1', 'blue', 1), num('B2', 'blue', 2), num('B3', 'blue', 3)]
+    t.uno_player_hands[2].cards = [num('C1', 'blue', 4), num('C2', 'blue', 5), num('C3', 'blue', 6)]
+    t.uno_player_hands[3].cards = [num('D1', 'blue', 6), num('D2', 'blue', 7), num('D3', 'blue', 8)]
+    // every hand moves one seat: A (one card left after the 0) passes it on and receives D's three
+    expect(await processUnoPlay(makeDb(t).supabase, 'G', 'A', 'A0', true)).toEqual({})
+    const mover = t.uno_player_hands[0]
+    expect((mover.cards as unknown[]).length).toBe(3)
+    expect((mover.stats as Record<string, number> | undefined)?.uno_uno_calls ?? 0).toBe(0)
+  })
+
   it('a marked Team-Up leaver (still in turn_order, legacy hand row) cannot jump in', async () => {
     const mk = (marked: boolean) => {
       const t = going({ uno_jump_in: true })
@@ -3814,6 +3828,34 @@ describe('round identity and mover writes around a finish', () => {
       expect(await removeScrabblePlayer(hdb.supabase, 'G', 'C', 'C')).toEqual({ error: null })
       expect(hrec.rpcs.find((c) => c.name === 'leave_scrabble_seat')!.args.p_start_turn_clock).toBe(true)
     }
+  })
+
+  it('a leave that keeps the same player on turn needs no settings read (standard round)', async () => {
+    const t = scrabbleTables()
+    t.games[0].timer_seconds = 30
+    Object.assign(t.scrabble_sessions[0], { current_turn_index: 0, bag: ['E', 'E', 'E'] })
+    let settingsReads = 0
+    const db = makeDb(t, {
+      failSelect: (tb) => {
+        if (tb === 'games') settingsReads += 1
+        return false
+      },
+    })
+    expect(await removeScrabblePlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
+    const withoutSettings = settingsReads
+    // a hand-off (the player on turn leaves) still reads the settings for the new deadline
+    const handoff = scrabbleTables()
+    handoff.games[0].timer_seconds = 30
+    Object.assign(handoff.scrabble_sessions[0], { current_turn_index: 2, bag: ['E', 'E', 'E'] })
+    let handoffReads = 0
+    const hdb = makeDb(handoff, {
+      failSelect: (tb) => {
+        if (tb === 'games') handoffReads += 1
+        return false
+      },
+    })
+    expect(await removeScrabblePlayer(hdb.supabase, 'G', 'C', 'C')).toEqual({ error: null })
+    expect(handoffReads).toBeGreaterThan(withoutSettings)
   })
 
   it('an expiry of an already-finished UNO round repairs the publication even when the hands cannot be read', async () => {
