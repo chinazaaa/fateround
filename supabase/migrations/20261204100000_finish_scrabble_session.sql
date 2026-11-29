@@ -147,6 +147,12 @@ begin
   if p_remove_player_id is not null and v_game.status = 'finished' then
     return jsonb_build_object('status', 'retained', 'games_flipped', false);
   end if;
+  -- A game that is no longer ACTIVE (ended otherwise by Admin End) has published its result: a GAMEPLAY finish (one that carries
+  -- a patch or state writes) must not write a new one over it. Only the bare finalization of the session still lands.
+  if v_game.status is distinct from 'active'
+     and (p_session_patch is distinct from '{}'::jsonb or p_state_writes is distinct from '[]'::jsonb) then
+    return jsonb_build_object('status', 'lost', 'reason', 'game_ended', 'games_flipped', false);
+  end if;
 
   -- ---- validation (nothing is written until all of it passes) ----
   if jsonb_typeof(p_session_patch) <> 'object' or jsonb_typeof(p_state_writes) <> 'array' then
@@ -238,6 +244,8 @@ begin
   end loop;
 
   if p_remove_player_id is not null then
+    -- the published rotation never lists the removed seat, whatever the patch said
+    update public.scrabble_sessions set turn_order = array_remove(turn_order, p_remove_player_id) where game_id = v_id;
     delete from public.players where id = p_remove_player_id and game_id = v_id;
   end if;
 

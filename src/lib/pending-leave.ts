@@ -175,7 +175,8 @@ async function completePendingUnoLeave(
     }
   }
   const status = (data as { status?: string } | null)?.status
-  if (status === 'completed') return { error: null }
+  // `already_removed`: a concurrent repeat leave completed this marked departure first: the seat is gone, which is what the caller wanted
+  if (status === 'completed' || status === 'already_removed') return { error: null }
   // The round this request saw as published was replaced or reopened (a rematch started): its result is not what the caller's
   // snapshot says, so the seat is NOT reported as retained (and nothing is unsubscribed): the caller retries on a fresh read.
   if (status === 'not_published') return { error: 'The game changed — please try again.', status: 409 }

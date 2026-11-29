@@ -1139,7 +1139,8 @@ async function finalizeIfGameExpired(
   if (!unoGameSessionExpired(sessionStartedAt, gameDurationSeconds)) return null
   // The expiry was decided from THIS round's start time: the finish applies only to that round.
   return finishByLowestHand(supabase, gameId, session, hands, playerNames, "Time's up!", teamMode, {
-    round: { sessionStartedAt },
+    // the round AND the limit the expiry was decided with: a host extension that does not change the round still makes it lost
+    round: { sessionStartedAt, gameDurationSeconds },
   })
 }
 
@@ -1451,29 +1452,20 @@ async function persistSession(
 ): Promise<{ won: boolean; error?: string }> {
   const turnDeadline = patch.phase === 'finished' ? null : (patch.turn_deadline_at ?? unoTurnDeadline(timerSeconds))
   const deadline = writes?.keepDeadline ? {} : { turn_deadline_at: turnDeadline }
-  if (writes && ((writes.hands?.length ?? 0) > 0 || (writes.spectatorIds?.length ?? 0) > 0)) {
-    const { data, error } = await supabase.rpc('apply_uno_move', {
-      p_game_id: gameId,
-      p_expected_updated_at: expectedUpdatedAt,
-      p_session_patch: { ...patch, ...deadline },
-      p_hand_writes: mergeHandWrites(writes.hands ?? []),
-      p_spectator_ids: writes.spectatorIds?.length ? writes.spectatorIds : null,
-    })
-    if (error) return { won: false, error: internalErrorMessage('uno', error) }
-    const status = (data as { status?: string; reason?: string } | null)?.status
-    if (status === 'applied') return { won: true }
-    if (status === 'lost') return { won: false }
-    return { won: false, error: internalErrorMessage('uno', `apply_uno_move answered ${status ?? 'nothing'}`) }
-  }
-  const { data, error } = await supabase
-    .from('uno_sessions')
-    .update({ ...patch, ...deadline, updated_at: new Date().toISOString() })
-    .eq('game_id', gameId)
-    .eq('updated_at', expectedUpdatedAt)
-    .select('game_id')
-  // A database failure is not a lost race: reporting it as one would answer 200 for a write that never landed.
+  // EVERY move (also one without hand or spectator writes: a pass, a UNO call) goes through the locked function, so the active-game
+  // check (a game ended otherwise by Admin End answers `lost`) applies to all of them, not only to moves that write hands.
+  const { data, error } = await supabase.rpc('apply_uno_move', {
+    p_game_id: gameId,
+    p_expected_updated_at: expectedUpdatedAt,
+    p_session_patch: { ...patch, ...deadline },
+    p_hand_writes: mergeHandWrites(writes?.hands ?? []),
+    p_spectator_ids: writes?.spectatorIds?.length ? writes.spectatorIds : null,
+  })
   if (error) return { won: false, error: internalErrorMessage('uno', error) }
-  return { won: (data?.length ?? 0) > 0 }
+  const status = (data as { status?: string; reason?: string } | null)?.status
+  if (status === 'applied') return { won: true }
+  if (status === 'lost') return { won: false }
+  return { won: false, error: internalErrorMessage('uno', `apply_uno_move answered ${status ?? 'nothing'}`) }
 }
 
 /** Bonus per opponent knocked out by the Mercy rule this round (No Mercy scoring only). */

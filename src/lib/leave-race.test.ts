@@ -108,7 +108,7 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
       const g = tables.games.find((x) => x.id === String(args.p_game_id).toUpperCase())
       return { status: g?.status === 'finished' ? 'none' : 'not_published' }
     }
-    if (!tables.players.some((x) => x.id === pid)) return { status: 'none' }
+    if (!tables.players.some((x) => x.id === pid)) return { status: 'already_removed' }
     tables.uno_player_hands = tables.uno_player_hands.filter((x) => x.player_id !== pid)
     tables.players = tables.players.filter((x) => x.id !== pid)
     return { status: 'completed' }
@@ -121,6 +121,10 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     )
     if (!sess) return { status: 'invalid', reason: 'session_missing' }
     if (sess.phase === 'finished' || sess.updated_at !== args.p_expected_updated_at) return { status: 'lost' }
+    // a move applies only to an ACTIVE game (a game ended otherwise by Admin End answers `lost`, a waiting one is invalid)
+    const moveGame = tables.games.find((g) => g.id === String(args.p_game_id).toUpperCase())
+    if (moveGame?.status === 'waiting') return { status: 'invalid', reason: 'game_waiting' }
+    if (moveGame && moveGame.status !== 'active') return { status: 'lost' }
     Object.assign(sess, args.p_session_patch as Row)
     sess.updated_at = `${String(args.p_expected_updated_at)}+move`
     const rowsTable = isUno ? 'uno_player_hands' : 'scrabble_player_state'
@@ -183,6 +187,13 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
   if (game.status === 'waiting') return { status: 'invalid', reason: 'game_waiting', games_flipped: false }
   // a game ended otherwise (Admin End) keeps the leaver's seat: nothing is applied (a finish WITHOUT a removal still lands)
   if (args.p_remove_player_id && game.status === 'finished') return { status: 'retained', games_flipped: false }
+  // a game that is no longer active has published its result: only the bare finalization of the session lands
+  if (
+    game.status !== 'active' &&
+    (Object.keys((args.p_session_patch as Row) ?? {}).length > 0 ||
+      ((uno ? args.p_hand_writes : args.p_state_writes) as unknown[]).length > 0)
+  )
+    return { status: 'lost', reason: 'game_ended', games_flipped: false }
   Object.assign(session, args.p_session_patch as Row, { phase: 'finished', turn_deadline_at: null })
   session.updated_at = `${String(args.p_expected_updated_at)}+finished`
   for (const w of (uno ? args.p_hand_writes : args.p_state_writes) as Row[]) {
@@ -745,7 +756,7 @@ describe('expiry and call outcomes are not mislabelled', () => {
 
   it('expiry of an empty-handed seat reports a database error instead of success', async () => {
     const t = emptyHandTables()
-    const res = await processUnoExpireTurn(makeDb(t, { failUpdates: (tb) => tb === 'uno_sessions' }).supabase, 'G')
+    const res = await processUnoExpireTurn(makeDb(t, { failRpc: (n) => n === 'apply_uno_move' }).supabase, 'G')
     expect(res.error).toBe(INTERNAL_ERROR_MESSAGE)
   })
 
@@ -779,8 +790,19 @@ describe('expiry and call outcomes are not mislabelled', () => {
     const failed = await processUnoCall(makeDb(mk(), { failRpc: (n) => n === 'apply_uno_move' }).supabase, 'G', 'A')
     expect(failed.error).toBe(INTERNAL_ERROR_MESSAGE)
     const ok = mk()
-    expect(await processUnoCall(makeDb(ok).supabase, 'G', 'A')).toEqual({})
+    const okDb = makeDb(ok)
+    const okRec = recordWrites(okDb)
+    expect(await processUnoCall(okDb.supabase, 'G', 'A')).toEqual({})
     expect(ok.uno_sessions[0].uno_called).toBe(true)
+    // ONE move call carries A's credit; no separate write credits the stat
+    const callMoves = okRec.rpcs.filter((c) => c.name === 'apply_uno_move')
+    expect(callMoves).toHaveLength(1)
+    expect(
+      (callMoves[0].args.p_hand_writes as { player_id: string; stats?: Record<string, number> }[]).find(
+        (w) => w.player_id === 'A'
+      )?.stats?.uno_uno_calls
+    ).toBe(1)
+    expect(okRec.mutations).toEqual([])
     // the credit rides in the same version-checked write as the call itself
     expect((ok.uno_player_hands[0].stats as Record<string, number>).uno_uno_calls).toBe(1)
   })
@@ -2037,6 +2059,40 @@ describe('finish write outcomes are three-state (landed / lost / failed)', () =>
     expect((await processUnoPlay(makeDb(won).supabase, 'G', 'A', 'A1')).error).toContain("Time's up")
   })
 
+  it('a pass (no hand writes) after an Admin End is skipped: the locked move rejects it', async () => {
+    const mk = () => {
+      const t = unoTables()
+      Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' })
+      return t
+    }
+    const ended = mk()
+    let done = false
+    const db = makeDb(ended, {
+      afterSessionRead: (tb) => {
+        if (tb !== 'uno_sessions' || done) return
+        done = true
+        ended.games[0].status = 'finished' // Admin End: the session row and its version are untouched
+      },
+    })
+    const rec = recordWrites(db)
+    expect(await processUnoPass(db.supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(ended.uno_sessions[0].current_turn_index).toBe(0)
+    expect(rec.mutations).toEqual([])
+    // control: in an active game the same pass advances the turn
+    const active = mk()
+    expect(await processUnoPass(makeDb(active).supabase, 'G', 'A')).toEqual({})
+    expect(active.uno_sessions[0].current_turn_index).toBe(1)
+  })
+
+  it('an action-triggered expiry names the time limit it was decided with (a host extension makes it lost)', async () => {
+    const t = expiredRound()
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    await processUnoPlay(db.supabase, 'G', 'A', 'A1')
+    const finish = rec.rpcs.find((c) => c.name === 'finish_uno_session')
+    expect(finish?.args.p_round).toMatchObject({ game_duration_seconds: 60 })
+  })
+
   it('a database error inside a draw-path finish is an error, not skipped', async () => {
     const t = unoTables()
     Object.assign(t.uno_sessions[0], {
@@ -2698,7 +2754,7 @@ describe('scrabble session writes: lost CAS is skipped, database error is an err
 
     const failed = passTables()
     const res = await processScrabblePass(
-      makeDb(failed, { failUpdates: (tb) => tb === 'scrabble_sessions' }).supabase,
+      makeDb(failed, { failRpc: (n) => n === 'apply_scrabble_move' }).supabase,
       'G',
       'A'
     )
@@ -2713,7 +2769,7 @@ describe('scrabble session writes: lost CAS is skipped, database error is an err
     const t = passTables()
     t.scrabble_sessions[0].turn_deadline_at = '2020-01-01T00:00:00.000Z'
     const res = await processScrabbleExpireTurn(
-      makeDb(t, { failUpdates: (tb) => tb === 'scrabble_sessions' }).supabase,
+      makeDb(t, { failRpc: (n) => n === 'apply_scrabble_move' }).supabase,
       'G'
     )
     expect(res).toEqual({ error: INTERNAL_ERROR_MESSAGE })
@@ -2743,7 +2799,7 @@ describe('remaining session writes follow the same rule', () => {
       },
     })
     expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({ skipped: true })
-    const failed = await processUnoDraw(makeDb(mk(), { failUpdates: (tb) => tb === 'uno_sessions' }).supabase, 'G', 'A')
+    const failed = await processUnoDraw(makeDb(mk(), { failRpc: (n) => n === 'apply_uno_move' }).supabase, 'G', 'A')
     expect(failed).toEqual({ error: INTERNAL_ERROR_MESSAGE })
     expect(await processUnoDraw(makeDb(mk()).supabase, 'G', 'A')).toEqual({})
   })
@@ -3481,6 +3537,33 @@ describe('round identity and mover writes around a finish', () => {
     expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({})
   })
 
+  it('a continuing pass / turn expiry is applied through the locked move (an Admin End after the read makes it skipped)', async () => {
+    const adminEnds = (t: Tables) => {
+      let ended = false
+      return makeDb(t, {
+        afterSessionRead: (tb) => {
+          if (tb !== 'scrabble_sessions' || ended) return
+          ended = true
+          t.games[0].status = 'finished' // Admin End: the session row and its version are untouched
+        },
+      })
+    }
+    const ended = scrabbleTables()
+    Object.assign(ended.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
+    const endedDb = adminEnds(ended)
+    const rec = recordWrites(endedDb)
+    const turn = ended.scrabble_sessions[0].current_turn_index
+    expect(await processScrabblePass(endedDb.supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(ended.scrabble_sessions[0].current_turn_index).toBe(turn)
+    expect(rec.mutations).toEqual([])
+    expect(rec.rpcs.filter((c) => c.name === 'apply_scrabble_move')).toHaveLength(1)
+    // control: the same pass in an active game advances the turn
+    const active = scrabbleTables()
+    Object.assign(active.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
+    expect(await processScrabblePass(makeDb(active).supabase, 'G', 'A')).toEqual({})
+    expect(active.scrabble_sessions[0].current_turn_index).not.toBe(turn)
+  })
+
   it('an exchange that ends the round ranks the NEW rack and writes it with the finish', async () => {
     const t = scrabbleTables()
     // Three seats, stalemate limit reached by this exchange.
@@ -3501,6 +3584,10 @@ describe('round identity and mover writes around a finish', () => {
       finishes[0].args.p_state_writes as { player_id: string; rack?: string[]; score?: number }[]
     ).find((w) => w.player_id === 'A')
     expect(stateWrite).toMatchObject({ rack: ['E'], score: -1 })
+    // the NEW bag (nine Es and the returned Q) is part of the same finish and is what is stored
+    const nineEsAndQ = [...Array.from({ length: 9 }, () => 'E'), 'Q'].sort()
+    expect([...((finishes[0].args.p_session_patch as { bag?: string[] }).bag ?? [])].sort()).toEqual(nineEsAndQ)
+    expect([...(t.scrabble_sessions[0].bag as string[])].sort()).toEqual(nineEsAndQ)
     expect(rec.mutations).toEqual([])
     expect(t.scrabble_sessions[0].phase).toBe('finished')
     const a = t.scrabble_player_state.find((x) => x.player_id === 'A')!

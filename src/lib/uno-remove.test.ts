@@ -9,6 +9,8 @@ import { removeUnoPlayer } from './uno'
 
 type Row = { data: unknown; error: unknown }
 
+const SESSION_VERSION = '2026-01-01T00:00:00.000Z'
+
 function makeMock(opts: { session: unknown; players: { id: string; name: string }[] }) {
   const sessionUpdates: Record<string, unknown>[] = []
 
@@ -23,7 +25,10 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
 
   const supabase = {
     // A finishing leave is ONE finish_uno_session call: record its patch (the function forces phase = finished).
-    rpc(name: string, args: { p_session_patch?: Record<string, unknown> }) {
+    rpc(name: string, args: { p_session_patch?: Record<string, unknown>; p_expected_updated_at?: unknown }) {
+      // both leave functions REQUIRE the session version the caller read: a call without it records nothing and is rejected
+      if (args.p_expected_updated_at !== SESSION_VERSION)
+        return Promise.resolve({ data: { status: 'invalid' }, error: null })
       if (name === 'finish_uno_session') {
         sessionUpdates.push({ ...args.p_session_patch, phase: 'finished', turn_deadline_at: null })
         return Promise.resolve({ data: { status: 'finished', games_flipped: false }, error: null })
@@ -77,6 +82,7 @@ function session(over: Record<string, unknown> = {}) {
     finish_order: ['W'], // W already emptied their hand and won
     eliminated_player_ids: [],
     uno_pending_player: null,
+    updated_at: SESSION_VERSION,
     ...over,
   }
 }

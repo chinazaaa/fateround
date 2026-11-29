@@ -54,15 +54,18 @@ TMPD="$(mktemp -d)"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 # Wait for a worker's psql child (bounded), then check its exit status: the backend can vanish from pg_stat_activity
 # before the client has written its result, so the output file is only read after the child is reaped.
+untrack() { # pid: stop tracking a reaped child
+  local keep=() w
+  for w in ${WORKERS[@]+"${WORKERS[@]}"}; do [ "$w" = "$1" ] || keep+=("$w"); done
+  WORKERS=(${keep[@]+"${keep[@]}"})
+}
 reap() { # pid, description
   for _ in $(seq 1 100); do kill -0 "$1" 2>/dev/null || break; sleep 0.1; done
   kill -0 "$1" 2>/dev/null && fail "worker did not exit: $2"
   local rc=0
   wait "$1" || rc=$?
   # a reaped child's pid may be reused by an unrelated process: it must never be signalled by the exit handler
-  local keep=() w
-  for w in ${WORKERS[@]+"${WORKERS[@]}"}; do [ "$w" = "$1" ] || keep+=("$w"); done
-  WORKERS=(${keep[@]+"${keep[@]}"})
+  untrack "$1"
   [ "$rc" -eq 0 ] || fail "worker failed: $2"
 }
 wait_for() { # description, sql returning t when satisfied
@@ -78,7 +81,8 @@ wait_for() { # description, sql returning t when satisfied
 }
 start_gate() {
   PGAPPNAME=fin-$RUN-gate psqlw -c "select pg_advisory_lock($GATE); select pg_sleep(120)" >/dev/null 2>&1 &
-  track $!
+  GATE_PID=$!
+  track "$GATE_PID"
   # THIS run's gate backend must hold the exact single-bigint key ($GATE < 2^32: classid 0, objid $GATE, objsubid 1) in
   # this database: a two-integer advisory lock of another backend with the same objid cannot satisfy the check
   wait_for "gate held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 0 and l.objid = $GATE and l.objsubid = 1 and l.database = (select oid from pg_database where datname = current_database()) and a.application_name = 'fin-$RUN-gate')"
@@ -87,6 +91,11 @@ open_gate() {
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'fin-$RUN-gate'" >/dev/null
   # the next case's gate is only judged once this one has really gone (its lock is released with its backend)
   wait_for "the gate closed" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-gate')"
+  # reap the local gate client (its backend was terminated, so a nonzero exit is expected) and stop tracking its PID, so the exit
+  # trap can never signal an unrelated process that reused it
+  for _ in $(seq 1 100); do kill -0 "$GATE_PID" 2>/dev/null || break; sleep 0.1; done
+  wait "$GATE_PID" 2>/dev/null || true
+  untrack "$GATE_PID"
 }
 
 P1=00000000-0000-0000-$RUN-00000000f001

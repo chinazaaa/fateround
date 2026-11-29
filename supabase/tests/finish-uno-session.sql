@@ -351,6 +351,23 @@ begin
   perform pg_temp.assert_eq('6e finished_at kept', (pg_temp.g('GUE')).finished_at, '2026-03-01T00:00:00Z'::timestamptz);
 end $$;
 
+-- 6e2. A GAMEPLAY finish (a patch, hand writes, series points) on a game that is no longer active writes nothing.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXE2', 66, false);
+  v_out jsonb;
+begin
+  update public.games set status = 'finished', finished_at = '2026-03-01T00:00:00Z' where id = 'GXE2';
+  v_out := public.finish_uno_session('GXE2', v_v, '{"status_message":"late"}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(661), 'cards', '[]'::jsonb)));
+  perform pg_temp.assert_eq('6e2 lost', (v_out->>'status', v_out->>'reason')::text, '(lost,game_ended)');
+  perform pg_temp.assert_eq('6e2 nothing written', ((pg_temp.sess('GXE2')).phase, (pg_temp.sess('GXE2')).updated_at = v_v, pg_temp.hand('GXE2', 66, 1))::text, '(playing,t,"[{""id"": ""a1""}]")');
+  update public.games set status = 'active' where id = 'GXE2';
+  perform pg_temp.assert_eq('6e2 control: active', public.finish_uno_session('GXE2', v_v, '{"status_message":"late"}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(661), 'cards', '[]'::jsonb)))->>'status', 'finished');
+end $$;
+
+
 -- 6f. apply_uno_move: the session claim, the hands / stats and the spectator flag commit together.
 do $$
 declare
@@ -461,7 +478,7 @@ begin
   perform pg_temp.assert_eq('6h seat removed', (select count(*) from public.players where id = pg_temp.pid(171)), 0::bigint);
   perform pg_temp.assert_eq('6h hand removed', (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(171)), 0::bigint);
   perform pg_temp.assert_eq('6h others untouched', (select count(*) from public.uno_player_hands where game_id = 'GUH'), 1::bigint);
-  perform pg_temp.assert_eq('6h repeat is a no-op', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'none');
+  perform pg_temp.assert_eq('6h repeat is a no-op', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'already_removed');
   -- a rematch re-dealt the SAME (previously marked) player: the replacement session carries no marker, so a stale cleanup
   -- deletes nothing of the new round, even though the new session is finished
   -- fixture: a seat inserted into a round that is already active (the join guard is for real joins)

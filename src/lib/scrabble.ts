@@ -413,31 +413,22 @@ async function persistSession(
   // lost claim writes nothing.
   stateWrites?: ScrabbleStateWrite[]
 ): Promise<{ won: boolean; error?: string }> {
-  if (stateWrites && stateWrites.length > 0) {
-    const { data, error } = await supabase.rpc('apply_scrabble_move', {
-      p_game_id: gameId,
-      p_expected_updated_at: expectedUpdatedAt,
-      p_session_patch: patch,
-      p_state_writes: stateWrites,
-    })
-    if (error) return { won: false, error: internalErrorMessage('scrabble', error) }
-    const status = (data as { status?: string } | null)?.status
-    if (status === 'applied') return { won: true }
-    if (status === 'lost') return { won: false }
-    return {
-      won: false,
-      error: internalErrorMessage('scrabble', `apply_scrabble_move answered ${status ?? 'nothing'}`),
-    }
-  }
-  const { data, error } = await supabase
-    .from('scrabble_sessions')
-    .update({ ...patch, updated_at: new Date().toISOString() })
-    .eq('game_id', gameId)
-    .eq('updated_at', expectedUpdatedAt)
-    .select('game_id')
-  // A database failure is not a lost race: reporting it as one would answer success for a write that never landed.
+  // EVERY move (also a pass or a turn expiry with no state write) goes through the locked function, so the active-game check
+  // (a game ended otherwise by Admin End answers `lost`) applies to all of them.
+  const { data, error } = await supabase.rpc('apply_scrabble_move', {
+    p_game_id: gameId,
+    p_expected_updated_at: expectedUpdatedAt,
+    p_session_patch: patch,
+    p_state_writes: stateWrites ?? [],
+  })
   if (error) return { won: false, error: internalErrorMessage('scrabble', error) }
-  return { won: (data?.length ?? 0) > 0 }
+  const status = (data as { status?: string } | null)?.status
+  if (status === 'applied') return { won: true }
+  if (status === 'lost') return { won: false }
+  return {
+    won: false,
+    error: internalErrorMessage('scrabble', `apply_scrabble_move answered ${status ?? 'nothing'}`),
+  }
 }
 
 /**
@@ -1122,12 +1113,19 @@ export async function canScrabblePlayAgain(
   return session?.phase === 'finished'
 }
 
-/** Play again — keep the finished session so initialize can re-deal on rematch. */
-export async function clearScrabbleSessionData(
-  _supabase: SupabaseClient,
-  _gameId: string
-): Promise<{ error?: string }> {
-  return {}
+/**
+ * Play again — keep the finished session so initialize can re-deal on rematch. A session still `playing` here belongs to a game
+ * that was ended otherwise (Admin End publishes no result and leaves the session as it was): it is RETIRED (phase finished,
+ * no deadlines) before the game goes back to `waiting`, so a `waiting` lobby never shows a live round and a late move on it
+ * finds a finished session. Only a `playing` row is touched, so a round that a start has meanwhile re-dealt is not.
+ */
+export async function clearScrabbleSessionData(supabase: SupabaseClient, gameId: string): Promise<{ error?: string }> {
+  const { error } = await supabase
+    .from('scrabble_sessions')
+    .update({ phase: 'finished', turn_deadline_at: null, turn_started_at: null })
+    .eq('game_id', gameId)
+    .eq('phase', 'playing')
+  return error ? { error: internalErrorMessage('scrabble', error) } : {}
 }
 
 /**

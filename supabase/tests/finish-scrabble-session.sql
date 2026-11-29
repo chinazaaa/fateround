@@ -147,6 +147,8 @@ begin
   perform pg_temp.assert_eq('6 player removed', (select count(*) from public.players where id = pg_temp.pid(63)), 0::bigint);
   perform pg_temp.assert_eq('6 state removed', (select count(*) from public.scrabble_player_state where player_id = pg_temp.pid(63)), 0::bigint);
   perform pg_temp.assert_eq('6 finished', (pg_temp.g('GS6')).status, 'finished');
+  -- the status-only patch still listed the leaver: the published rotation drops exactly that seat
+  perform pg_temp.assert_eq('6 rotation without the leaver', (pg_temp.sess('GS6')).turn_order, array[pg_temp.pid(61), pg_temp.pid(62)]);
 end $$;
 
 -- 6b. An already finished round never removes anyone from the published result and rewrites no scores.
@@ -332,6 +334,28 @@ begin
   perform pg_temp.assert_eq('6f the session did finish', (pg_temp.sess('GSF')).phase, 'finished');
   perform pg_temp.assert_eq('6f finished_at kept', (pg_temp.g('GSF')).finished_at, '2026-03-01T00:00:00Z'::timestamptz);
 end $$;
+
+-- 6f2. A GAMEPLAY finish (a patch, state writes) on a game that is no longer active writes nothing: the result was published
+--      by Admin End. A finish carrying a removal keeps its own `retained` answer.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZF2', 64);
+  v_out jsonb;
+begin
+  update public.games set status = 'finished', finished_at = '2026-03-01T00:00:00Z' where id = 'GZF2';
+  v_out := public.finish_scrabble_session('GZF2', v_v, '{"status_message":"late"}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(641), 'score', 999)));
+  perform pg_temp.assert_eq('6f2 lost', (v_out->>'status', v_out->>'reason')::text, '(lost,game_ended)');
+  perform pg_temp.assert_eq('6f2 nothing written', ((pg_temp.sess('GZF2')).phase, (pg_temp.sess('GZF2')).updated_at = v_v, (pg_temp.st('GZF2', 64, 1)).score)::text, '(playing,t,10)');
+  perform pg_temp.assert_eq('6f2 state writes alone are gameplay too', public.finish_scrabble_session('GZF2', v_v, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(641), 'score', 999)))->>'status', 'lost');
+  perform pg_temp.assert_eq('6f2 removal keeps retained', public.finish_scrabble_session('GZF2', v_v, '{}'::jsonb, '[]'::jsonb, pg_temp.pid(643))->>'status', 'retained');
+  -- the same finish on an ACTIVE game lands
+  update public.games set status = 'active' where id = 'GZF2';
+  perform pg_temp.assert_eq('6f2 control: active', public.finish_scrabble_session('GZF2', v_v, '{"status_message":"late"}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(641), 'score', 999)))->>'status', 'finished');
+end $$;
+
 
 -- 7. NULL arguments raise.
 do $$

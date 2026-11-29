@@ -514,3 +514,42 @@ describe('the fake finish rejects an unknown state row atomically', () => {
     expect(JSON.stringify({ session, states, games })).toBe(before)
   })
 })
+
+describe('clearScrabbleSessionData — Play Again retires a session left `playing` by an Admin End', () => {
+  const recording = (error: { message: string } | null = null) => {
+    const calls: { table: string; patch: Row; filters: [string, unknown][] }[] = []
+    const supabase = {
+      from: (table: string) => {
+        const call = { table, patch: {} as Row, filters: [] as [string, unknown][] }
+        calls.push(call)
+        const chain = {
+          update: (patch: Row) => ((call.patch = patch), chain),
+          eq: (col: string, val: unknown) => (call.filters.push([col, val]), chain),
+          then: (resolve: (v: unknown) => unknown) => resolve({ error }),
+        }
+        return chain
+      },
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return { supabase: supabase as any, calls }
+  }
+
+  it('finishes ONLY a playing session of this game and clears its deadlines', async () => {
+    const { supabase, calls } = recording()
+    const { clearScrabbleSessionData } = await import('./scrabble')
+    expect(await clearScrabbleSessionData(supabase, 'G')).toEqual({})
+    expect(calls).toHaveLength(1)
+    expect(calls[0].table).toBe('scrabble_sessions')
+    expect(calls[0].patch).toEqual({ phase: 'finished', turn_deadline_at: null, turn_started_at: null })
+    expect(calls[0].filters).toEqual([
+      ['game_id', 'G'],
+      ['phase', 'playing'],
+    ])
+  })
+
+  it('a database failure is an error', async () => {
+    const { supabase } = recording({ message: 'boom' })
+    const { clearScrabbleSessionData } = await import('./scrabble')
+    expect((await clearScrabbleSessionData(supabase, 'G')).error).toBeTruthy()
+  })
+})

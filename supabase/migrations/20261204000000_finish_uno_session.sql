@@ -40,7 +40,10 @@
 -- A hand write for a player who has since left matches no row and is ignored (the move is not rejected for it);
 -- null / mistyped / duplicated ids are rejected exactly as in the finish function.
 --
--- Additive: two new functions, nothing existing is altered.
+-- Seat guards (the only behaviour this migration adds to existing tables): a trigger refuses a non-spectator player insert
+-- once the lobby has closed (the game is no longer `waiting`), and another refuses turning a spectator into a seat while a
+-- round is RUNNING; both raise error code UF409, which the join / ready / promote routes answer as a retryable 409.
+-- Everything else here is new functions.
 
 -- A JSON null aimed at a NOT NULL column is a malformed payload: it converts fine, and the UPDATE / INSERT would then
 -- RAISE (outside any handler) instead of answering `invalid`. The functions below reject it first, before writing.
@@ -171,6 +174,14 @@ begin
   if p_remove_player_id is not null and v_game.status = 'finished' then
     return jsonb_build_object('status', 'retained', 'games_flipped', false);
   end if;
+  -- A game that is no longer ACTIVE (ended otherwise by Admin End) has published its result: a GAMEPLAY finish (one that carries a
+  -- patch, hand writes, series points or spectator flags) must not write a new one over it. Only the bare finalization of the
+  -- session (nothing but the phase) still lands, without flipping the game.
+  if v_game.status is distinct from 'active'
+     and (p_session_patch is distinct from '{}'::jsonb or p_hand_writes is distinct from '[]'::jsonb
+          or p_series is not null or p_spectator_ids is not null) then
+    return jsonb_build_object('status', 'lost', 'reason', 'game_ended', 'games_flipped', false);
+  end if;
 
   -- ---- validation (nothing is written until all of it passes) ----
   if jsonb_typeof(p_session_patch) <> 'object' or jsonb_typeof(p_hand_writes) <> 'array' then
@@ -294,6 +305,8 @@ begin
   end if;
 
   if p_remove_player_id is not null then
+    -- the published rotation never lists the removed seat, whatever the patch said
+    update public.uno_sessions set turn_order = array_remove(turn_order, p_remove_player_id) where game_id = v_id;
     delete from public.players where id = p_remove_player_id and game_id = v_id;
   end if;
 
@@ -475,7 +488,8 @@ begin
     return jsonb_build_object('status', case when v_status = 'finished' then 'none' else 'not_published' end);
   end if;
   if not exists (select 1 from public.players p where p.id = p_player_id and p.game_id = v_id) then
-    return jsonb_build_object('status', 'none');
+    -- a marked departure whose seat is already gone: a concurrent repeat leave completed it
+    return jsonb_build_object('status', 'already_removed');
   end if;
   -- the finished round's post-finish bookkeeping still reads this seat's rows: nothing is deleted until it has run
   if v_pending is not null then
