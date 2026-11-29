@@ -346,6 +346,27 @@ begin
   perform pg_temp.assert_eq('6e4 finished_at is the publication time', (pg_temp.g('GZR5')).finished_at > now(), true);
 end $$;
 
+-- 6e5. Malformed elements are `invalid` (never a raised error) in the finish, the move and the start; an already-published game
+--      reports the stored publication time, not a new one.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZV1', 67);
+  v_out jsonb;
+begin
+  perform pg_temp.assert_eq('6e5 finish: scalar element', public.finish_scrabble_session('GZV1', v_v, '{}'::jsonb, '[42]'::jsonb)->>'reason', 'state_write');
+  perform pg_temp.assert_eq('6e5 finish: non-uuid player id', public.finish_scrabble_session('GZV1', v_v, '{}'::jsonb, '[{"player_id":"x"}]'::jsonb)->>'reason', 'state_write');
+  perform pg_temp.assert_eq('6e5 move: scalar element', public.apply_scrabble_move('GZV1', v_v, '{}'::jsonb, '[42]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6e5 move: non-uuid player id', public.apply_scrabble_move('GZV1', v_v, '{}'::jsonb, '[{"player_id":"x"}]'::jsonb)->>'status', 'invalid');
+  insert into public.games (id, title, host_token, game_type, status) values ('GZV2', 'v', 'tok-GZV2', 'scrabble', 'waiting');
+  insert into public.players (id, game_id, name) values (pg_temp.pid(681), 'GZV2', 'A'), (pg_temp.pid(682), 'GZV2', 'B');
+  perform pg_temp.assert_eq('6e5 start: scalar element', public.start_scrabble_game('GZV2', jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(681), pg_temp.pid(682)), 'phase', 'playing'), '[42]'::jsonb)->>'reason', 'state_row');
+  perform pg_temp.assert_eq('6e5 start: non-uuid player id', public.start_scrabble_game('GZV2', jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(681), pg_temp.pid(682)), 'phase', 'playing'), '[{"player_id":"x"}]'::jsonb)->>'reason', 'state_row');
+  perform pg_temp.assert_eq('6e5 nothing written', (pg_temp.sess('GZV1')).updated_at = v_v, true);
+  update public.games set status = 'finished', finished_at = '2026-03-01T00:00:00Z' where id = 'GZV1';
+  v_out := public.finish_scrabble_session('GZV1', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6e5 stored publication time', ((v_out->>'games_flipped')::boolean, (v_out->>'finished_at')::timestamptz)::text, '(f,"2026-03-01 00:00:00+00")');
+end $$;
+
 -- 6f. A game that was already ended otherwise keeps its finished_at: the finish still lands on the session, flips nothing.
 do $$
 declare

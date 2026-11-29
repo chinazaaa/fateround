@@ -220,10 +220,15 @@ begin
   -- Every hand write: an object, a non-null uuid-shaped player_id that holds a hand row in THIS game, only known keys,
   -- and no player twice.
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
-    if jsonb_typeof(v_elem) <> 'object'
+    -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no
+    -- guaranteed evaluation order, and jsonb_object_keys / ::uuid raise instead of answering `invalid`)
+    if jsonb_typeof(v_elem) is distinct from 'object'
        or (v_elem->>'player_id') is null
        or jsonb_typeof(v_elem->'player_id') <> 'string'
-       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
+    end if;
+    if false
        or exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats'))
        or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
        or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object')
@@ -325,7 +330,9 @@ begin
     where id = v_id and status in ('waiting', 'active');
   v_flipped := found;
 
-  return jsonb_build_object('status', 'finished', 'games_flipped', v_flipped, 'finished_at', v_now);
+  -- the publication time of THIS call only when it published the game; otherwise the time already stored on the game row
+  return jsonb_build_object('status', 'finished', 'games_flipped', v_flipped,
+    'finished_at', case when v_flipped then v_now else (select g.finished_at from public.games g where g.id = v_id) end);
 end;
 $$;
 
@@ -410,10 +417,15 @@ begin
   end if;
 
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
-    if jsonb_typeof(v_elem) <> 'object'
+    -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no
+    -- guaranteed evaluation order, and jsonb_object_keys / ::uuid raise instead of answering `invalid`)
+    if jsonb_typeof(v_elem) is distinct from 'object'
        or (v_elem->>'player_id') is null
        or jsonb_typeof(v_elem->'player_id') <> 'string'
-       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_write');
+    end if;
+    if false
        or exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats'))
        or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
        or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object') then
@@ -805,9 +817,13 @@ begin
   end;
 
   for v_elem in select * from jsonb_array_elements(p_hand_rows) loop
-    if jsonb_typeof(v_elem) <> 'object'
+    -- shape first: an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no guaranteed order)
+    if jsonb_typeof(v_elem) is distinct from 'object'
        or jsonb_typeof(v_elem->'player_id') is distinct from 'string'
-       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_row');
+    end if;
+    if false
        or exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'player_order'))
        or jsonb_typeof(v_elem->'cards') is distinct from 'array'
        or jsonb_typeof(v_elem->'player_order') is distinct from 'number'

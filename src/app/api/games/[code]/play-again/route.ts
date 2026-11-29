@@ -455,13 +455,25 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: internalErrorMessage('games/code/play-again', claimError) }, { status: 500 })
     if (!won) return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
     claim.revert = async () => {
-      await getSupabaseAdmin()
-        .from('games')
-        .update({ sessions_played: game.sessions_played ?? 1 })
-        .eq('id', gameId)
-        .eq('sessions_played', next)
-        // only the state the claim itself created: a start that activated the game meanwhile keeps its counter
-        .eq('status', game.status)
+      // Restoring the counter is what makes the failed request leave no trace: a transient failure is retried with the SAME
+      // guards (the claimed counter and the status the claim read: a start that activated the game meanwhile keeps its counter);
+      // a persistent one is logged and never replaces the error the request is already answering.
+      let lastError: unknown = null
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const { error } = await getSupabaseAdmin()
+            .from('games')
+            .update({ sessions_played: game.sessions_played ?? 1 })
+            .eq('id', gameId)
+            .eq('sessions_played', next)
+            .eq('status', game.status)
+          if (!error) return
+          lastError = error
+        } catch (thrown) {
+          lastError = thrown
+        }
+      }
+      console.error(`play-again: could not restore sessions_played for game ${gameId}`, lastError)
     }
     return null
   }

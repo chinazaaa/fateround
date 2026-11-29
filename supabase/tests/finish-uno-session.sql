@@ -595,10 +595,8 @@ begin
   perform pg_temp.assert_eq('6k orphan playing session under a waiting game', public.remove_uno_lobby_seat('GUK', pg_temp.pid(222))->>'status', 'removed');
   perform pg_temp.assert_eq('6k orphan: seat gone from the rotation', (pg_temp.sess('GUK')).turn_order = array[pg_temp.pid(223)], true);
   -- a fresh seat in the reopened lobby (finished session still listing it): it exists before, and is gone after
-  -- fixture: a seat inserted into a round that is already active (the join guard is for real joins)
-  alter table public.players disable trigger players_seat_only_while_waiting;
+  -- the game is `waiting` here, so the seat is inserted normally (the join guard allows it)
   insert into public.players (id, game_id, name) values (pg_temp.pid(224), 'GUK', 'D');
-  alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUK', pg_temp.pid(224), '[{"id":"d1"}]', 3);
   update public.uno_sessions set phase = 'finished', turn_order = array[pg_temp.pid(223), pg_temp.pid(224)] where game_id = 'GUK';
   update public.games set status = 'waiting' where id = 'GUK';
@@ -993,6 +991,31 @@ begin
   perform pg_temp.assert_eq('6u team-up: still marked', (pg_temp.sess('GXU2')).left_player_ids, jsonb_build_array(pg_temp.pid(733)::text));
   perform pg_temp.assert_eq('6u team-up: rows deleted', ((select count(*) from public.players where id = pg_temp.pid(733)),
     (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(733)))::text, '(0,0)');
+end $$;
+
+-- 6v. Malformed elements are `invalid` (never a raised error) in the finish, the move and the start; an already-published game
+--     reports the stored publication time, not a new one.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXV1', 74, false);
+  v_hands jsonb;
+  v_out jsonb;
+begin
+  perform pg_temp.assert_eq('6v finish: scalar element', public.finish_uno_session('GXV1', v_v, '{}'::jsonb, '[42]'::jsonb)->>'reason', 'hand_write');
+  perform pg_temp.assert_eq('6v finish: non-uuid player id', public.finish_uno_session('GXV1', v_v, '{}'::jsonb, '[{"player_id":"x"}]'::jsonb)->>'reason', 'hand_write');
+  perform pg_temp.assert_eq('6v finish: array element', public.finish_uno_session('GXV1', v_v, '{}'::jsonb, '[[1]]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6v move: scalar element', public.apply_uno_move('GXV1', v_v, '{}'::jsonb, '[42]'::jsonb)->>'reason', 'hand_write');
+  perform pg_temp.assert_eq('6v move: non-uuid player id', public.apply_uno_move('GXV1', v_v, '{}'::jsonb, '[{"player_id":"x"}]'::jsonb)->>'reason', 'hand_write');
+  insert into public.games (id, title, host_token, game_type, status) values ('GXV2', 'v', 'tok-GXV2', 'uno', 'waiting');
+  insert into public.players (id, game_id, name) values (pg_temp.pid(751), 'GXV2', 'A'), (pg_temp.pid(752), 'GXV2', 'B');
+  v_hands := '[42, {"player_id":"x"}]'::jsonb;
+  perform pg_temp.assert_eq('6v start: scalar element', public.start_uno_game('GXV2', jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(751), pg_temp.pid(752)), 'phase', 'playing'), '[42]'::jsonb)->>'reason', 'hand_row');
+  perform pg_temp.assert_eq('6v start: non-uuid player id', public.start_uno_game('GXV2', jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(751), pg_temp.pid(752)), 'phase', 'playing'), '[{"player_id":"x"}]'::jsonb)->>'reason', 'hand_row');
+  perform pg_temp.assert_eq('6v nothing written', (pg_temp.sess('GXV1')).updated_at = v_v, true);
+  -- a game already published by Admin End: the bare finalization reports the stored time and flips nothing
+  update public.games set status = 'finished', finished_at = '2026-03-01T00:00:00Z' where id = 'GXV1';
+  v_out := public.finish_uno_session('GXV1', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6v stored publication time', ((v_out->>'games_flipped')::boolean, (v_out->>'finished_at')::timestamptz)::text, '(f,"2026-03-01 00:00:00+00")');
 end $$;
 
 select pg_temp.assert_eq('priv departure anon', has_function_privilege('anon', 'public.complete_uno_departure(text, uuid)', 'execute'), false);

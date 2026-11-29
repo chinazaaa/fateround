@@ -236,7 +236,10 @@ export async function recoverFinishBookkeeping(
     )
     return { state: 'done' }
   }
-  return { state: data === 'not_owner' ? 'held' : 'retry' }
+  if (data === 'not_owner') return { state: 'held' }
+  // the failed step is recorded (the attempt is charged); a renewal DATABASE error that also happened is surfaced, not hidden
+  // behind a retryable state
+  return renewalFailed ? { state: 'error', error: renewalMessage } : { state: 'retry' }
 }
 
 /** Run the sweep over games whose bookkeeping is still owed (the cron tick). */

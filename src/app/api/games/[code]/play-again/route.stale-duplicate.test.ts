@@ -40,6 +40,8 @@ let stored: { sessions_played: number; finish_bookkeeping: unknown; status: stri
 /** every write, in order: `games:<json payload>@<sessions_played filter>` or `<table>:delete` */
 const log: string[] = []
 let failRoundsDelete = false
+/** how many restoration updates (the update that puts sessions_played back) still fail */
+let failRestore = 0
 /** which read of the bookkeeping marker fails (1 = the first, 2 = the second) */
 let failBookkeepingRead: number | null = null
 let bookkeepingReads = 0
@@ -51,6 +53,15 @@ const stub = makeSupabaseStub({
       const payload = ctx.payload as Record<string, unknown>
       log.push(`games:update ${JSON.stringify(Object.keys(payload).sort())}@${String(wants)}`)
       // the claim / reset must name the WHOLE state read: the round counter AND the status / start time a start changes
+      // the restoration (it writes the OLD counter back): fail on demand
+      if (
+        typeof payload.sessions_played === 'number' &&
+        payload.sessions_played < (wants as number) &&
+        failRestore > 0
+      ) {
+        failRestore -= 1
+        return { data: null, error: { message: 'blip' } }
+      }
       if (wants !== stored.sessions_played) return { data: null, error: null }
       if ('status' in ctx.filters && ctx.filters['status'] !== stored.status) return { data: null, error: null }
       if ('session_started_at' in ctx.filters && ctx.filters['session_started_at'] !== stored.session_started_at)
@@ -98,6 +109,7 @@ beforeEach(() => {
   stored = { sessions_played: 1, finish_bookkeeping: null, status: 'finished', session_started_at: null }
   log.length = 0
   failRoundsDelete = false
+  failRestore = 0
   resetStatus = 'reset'
   bookkeepingReads = 0
   clearUnoSessionData.mockReset().mockResolvedValue({ error: null })
@@ -159,6 +171,23 @@ describe('POST /api/games/[code]/play-again — claiming the round before destro
     const res = await post()
     expect(res.status).toBe(500)
     expect(stored.sessions_played).toBe(2)
+  })
+
+  it('a failing counter restoration is retried with the same guards and never hides the original error', async () => {
+    failRoundsDelete = true
+    failRestore = 1 // the first restoration attempt fails, the retry lands
+    const res = await post()
+    expect(res.status).toBe(500)
+    expect(stored.sessions_played).toBe(1)
+    expect(log.filter((l) => l === 'games:update ["sessions_played"]@2')).toHaveLength(2)
+    // a persistent failure is logged, the request still answers its own error
+    failRestore = 99
+    stored.sessions_played = 1
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect((await post()).status).toBe(500)
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining('could not restore sessions_played'), expect.anything())
+    logged.mockRestore()
+    failRestore = 0
   })
 
   it('UNO bookkeeping that is still owed leaves the round intact and answers retryably', async () => {

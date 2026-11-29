@@ -611,3 +611,44 @@ describe('processScrabbleExpireTurn — a game ended by Admin End', () => {
     expect(active.session.current_turn_index).toBe(1)
   })
 })
+
+describe('processScrabbleExpireTurn — the player on turn leaves while the expiry runs', () => {
+  const mk = () =>
+    makeChessSupabase({
+      clockSeconds: 300,
+      players: [
+        { id: 'A', name: 'Alice' },
+        { id: 'B', name: 'Bob' },
+      ],
+      session: chessSession({ current_turn_index: 0, turn_started_at: new Date(Date.now() - 400_000).toISOString() }),
+      // A's state row is already gone (the leave removed it) and Bob's is all that is left
+      states: [
+        {
+          id: 'sb',
+          game_id: 'G',
+          player_id: 'B',
+          rack: [],
+          score: 2,
+          player_order: 1,
+          clock_ms_remaining: 200_000,
+          timed_out: false,
+        },
+      ],
+    })
+
+  it('a leave that committed (the session version moved) before the state read is skipped, not a 200 no-op', async () => {
+    const left = mk()
+    const realFrom = left.supabase.from.bind(left.supabase)
+    left.supabase.from = (table: string) => {
+      // the leave advances the session version right before the expiry reads the player states
+      if (table === 'scrabble_player_state') left.session.updated_at = 'u-left'
+      return realFrom(table)
+    }
+    expect(await processScrabbleExpireTurn(left.supabase, 'G')).toMatchObject({ skipped: true })
+  })
+
+  it('a mover without a state row in an unchanged session stays a plain no-op', async () => {
+    const same = mk()
+    expect(await processScrabbleExpireTurn(same.supabase, 'G')).toEqual({})
+  })
+})

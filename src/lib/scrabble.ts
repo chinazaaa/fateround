@@ -1061,7 +1061,14 @@ async function processScrabbleChessTimeout(
   const names = await loadPlayerNames(supabase, gameId)
   const moverId = currentTurnPlayerId(session)
   const moverState = states.find((s) => s.player_id === moverId)
-  if (!moverState) return {}
+  if (!moverState) {
+    // The mover has no state row: if they LEFT after the expiry read their turn (the leave removes the row and advances the
+    // session version) the expiry did not apply: skipped. Only a session that is still the one we read is a plain no-op.
+    const { session: after, error: rereadError } = await loadSession(supabase, gameId)
+    if (rereadError) return { error: rereadError }
+    if (!after || after.updated_at !== session.updated_at) return { skipped: true }
+    return {}
+  }
 
   // Recompute the bank authoritatively — bail if the client fired early and there's
   // actually time left (guards a premature /expire-turn against the real clock).

@@ -94,6 +94,9 @@ open_gate() {
   # reap the local gate client (its backend was terminated, so a nonzero exit is expected) and stop tracking its PID, so the exit
   # trap can never signal an unrelated process that reused it
   for _ in $(seq 1 100); do kill -0 "$GATE_PID" 2>/dev/null || break; sleep 0.1; done
+  # a client that is STILL alive at the deadline is a failure (it stays tracked, so the exit handler stops it); one that has exited
+  # is reaped, and its nonzero exit (its backend was terminated) is expected
+  kill -0 "$GATE_PID" 2>/dev/null && fail "the gate client did not exit after its backend was terminated"
   wait "$GATE_PID" 2>/dev/null || true
   untrack "$GATE_PID"
 }

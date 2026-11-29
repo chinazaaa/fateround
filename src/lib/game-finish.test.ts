@@ -346,6 +346,41 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     expect(recordFacts).not.toHaveBeenCalled() // the run still stopped at the unprovable renewal
   })
 
+  it('a failed step followed by a renewal error charges the attempt and then SURFACES the renewal error (not a retry)', async () => {
+    award.mockRejectedValueOnce(new Error('room points down'))
+    let renewals = 0
+    const calls: string[] = []
+    const supabase = {
+      rpc: vi.fn(async (fn: string) => {
+        calls.push(fn)
+        if (fn === 'claim_finish_bookkeeping') {
+          return { data: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }, error: null }
+        }
+        if (fn === 'renew_finish_bookkeeping') {
+          renewals += 1
+          return renewals >= 2 ? { data: null, error: { message: 'blip' } } : { data: 'renewed', error: null }
+        }
+        if (fn === 'fail_finish_bookkeeping') return { data: 'retry', error: null }
+        return { data: 'released', error: null }
+      }),
+    } as never
+    const res = await recoverFinishBookkeeping(supabase, 'GAME')
+    expect(calls).toContain('fail_finish_bookkeeping') // the attempt is still charged
+    expect(res).toEqual({ state: 'error', error: 'blip' })
+    // a plain step failure with NO renewal error stays a retry
+    award.mockRejectedValueOnce(new Error('room points down'))
+    const plain = {
+      rpc: vi.fn(async (fn: string) => {
+        if (fn === 'claim_finish_bookkeeping')
+          return { data: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }, error: null }
+        if (fn === 'renew_finish_bookkeeping') return { data: 'renewed', error: null }
+        if (fn === 'fail_finish_bookkeeping') return { data: 'retry', error: null }
+        return { data: 'released', error: null }
+      }),
+    } as never
+    expect((await recoverFinishBookkeeping(plain, 'GAME')).state).toBe('retry')
+  })
+
   it('stops when the marker is already gone (none): the new owner finished and a replay may reuse the game id', async () => {
     let renewals = 0
     const calls: string[] = []
