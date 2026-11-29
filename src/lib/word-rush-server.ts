@@ -192,18 +192,27 @@ async function runRoundFinalization(
   return { gameFinishWon }
 }
 
-async function loadTeamRows(supabase: SupabaseClient, gameId: string) {
+async function loadTeamRows(
+  supabase: SupabaseClient,
+  gameId: string,
+  /** The leavers a caller already OBSERVED on its session read: used as they are (the caller then binds its write to them). */
+  observedLeavers?: string[]
+) {
   // The recorded leavers are read BEFORE the seats: a leave that commits between the two reads (it records the leaver, and
   // the completed seat deletion clears the record in the same transaction) can then never leave a departed player in the
   // result. A player who has LEFT keeps their seat until the leave is completed (see leaveWordRushPlayer) and is not a member
   // of their team any more, whether or not the seat still exists.
-  const { data: sessionRow, error: leaversError } = await supabase
-    .from('word_rush_sessions')
-    .select('leavers')
-    .eq('game_id', gameId)
-    .maybeSingle()
-  if (leaversError) throw leaversError
-  const left = new Set(((sessionRow as { leavers?: string[] | null } | null)?.leavers ?? []) as string[])
+  let leavers = observedLeavers
+  if (!leavers) {
+    const { data: sessionRow, error: leaversError } = await supabase
+      .from('word_rush_sessions')
+      .select('leavers')
+      .eq('game_id', gameId)
+      .maybeSingle()
+    if (leaversError) throw leaversError
+    leavers = ((sessionRow as { leavers?: string[] | null } | null)?.leavers ?? []) as string[]
+  }
+  const left = new Set(leavers)
   const { data, error } = await supabase
     .from('word_rush_players')
     .select('player_id,team,score,players!inner(spectator)')
@@ -634,7 +643,8 @@ export async function processWordRushSubmit(
 async function endTeamTurn(
   supabase: SupabaseClient,
   gameId: string,
-  session: WordRushSession
+  session: WordRushSession,
+  retry = false
 ): Promise<{ error?: string; internal?: boolean; finished?: boolean }> {
   const totalTeamTurns = wordRushTotalTeamTurns(session.num_teams, session.total_rounds)
 
@@ -650,7 +660,10 @@ async function endTeamTurn(
   const finishedRound = session.current_round
   let teamRows: Awaited<ReturnType<typeof loadTeamRows>>
   try {
-    teamRows = await loadTeamRows(supabase, gameId)
+    // The team membership is computed from the leavers THIS session read observed, and the advance below only applies while they
+    // are still exactly those: a leave recorded (or a seat deleted) meanwhile changes them, the write matches nothing, and the
+    // transition is recomputed once from the current session.
+    teamRows = await loadTeamRows(supabase, gameId, session.leavers ?? [])
   } catch (err) {
     return internalFailure('word-rush:end-team-turn:teams', err)
   }
@@ -692,7 +705,7 @@ async function endTeamTurn(
       ? `Round ${finishedRound} complete — ${teamLabel(session.active_team)} scored ${teamScore}. Round ${nextRound} — ${teamLabel(nextTeam)} is up`
       : `${teamLabel(session.active_team)} scored ${teamScore}! ${teamLabel(nextTeam)} is up next`
 
-  const { error } = await supabase
+  const { data: advanced, error } = await supabase
     .from('word_rush_sessions')
     .update({
       ...nextStart,
@@ -708,7 +721,22 @@ async function endTeamTurn(
     .eq('turn_index', session.turn_index)
     // ...and never over a session that has been finished meanwhile (a leave's reconciliation claimed the finish).
     .neq('status', 'finished')
+    // ...and only while the leavers are the ones the membership was computed from.
+    .filter('leavers', 'eq', `{${(session.leavers ?? []).join(',')}}`)
+    .select('id')
   if (error) return internalFailure('word-rush:end-team-turn', error)
+  if (!advanced?.length && !retry) {
+    const { session: now } = await loadSession(supabase, gameId)
+    if (
+      now &&
+      now.id === session.id &&
+      now.turn_index === session.turn_index &&
+      now.status !== 'finished' &&
+      (now.phase === 'playing' || now.phase === 'awaiting_prompt')
+    ) {
+      return endTeamTurn(supabase, gameId, now, true)
+    }
+  }
   return {}
 }
 
@@ -1272,6 +1300,8 @@ export type WordRushLeaveOutcome =
   | { status: 'game_finished' }
   | { status: 'host_ended'; finishedAt: string }
   | { status: 'participant_ambiguous' }
+  /** A host leave of another generation: nothing was changed; the caller retries against the current one. */
+  | { status: 'session_changed' }
   | { status: 'error'; error: string; internal: boolean }
 
 /**
@@ -1308,6 +1338,8 @@ export async function leaveWordRushPlayer(
       return answer.finished_at ? { status: 'host_ended', finishedAt: answer.finished_at } : { status: 'game_finished' }
     case 'participant_ambiguous':
       return { status: 'participant_ambiguous' }
+    case 'session_changed':
+      return { status: 'session_changed' }
     case 'game_finished':
       return { status: 'game_finished' }
     case 'deleted':
@@ -1330,7 +1362,7 @@ export async function leaveWordRushPlayer(
   }
   if (mine === 'game_finished') return { status: 'game_finished' }
   if (mine === 'deleted') return { status: 'deleted', ...durable }
-  if ((mine === undefined || mine === 'not_left') && !completed.error) {
+  if (mine === undefined || mine === 'not_left') {
     // Not in this pass's list: another runner completed the leave meanwhile. That deleted the seat, or the database KEPT it
     // for a finished result (and dropped the leave record): only the seat itself tells them apart.
     const { data: seat, error: seatError } = await supabase
@@ -1340,7 +1372,10 @@ export async function leaveWordRushPlayer(
       .eq('game_id', gameId)
       .maybeSingle()
     if (seatError) return { status: 'pending', ...durable }
-    return seat ? { status: 'game_finished' } : { status: 'deleted', ...durable }
+    if (!seat) return { status: 'deleted', ...durable }
+    // The seat is there: kept for a finished result when the completion ran clean and did not list it; still owed (unresolved)
+    // when the completion itself failed.
+    return completed.error ? { status: 'pending', ...durable } : { status: 'game_finished' }
   }
   // The leave itself is committed and recorded: the round decision / seat deletion is simply derived again by the next runner.
   return { status: 'pending', ...durable }
@@ -1445,6 +1480,11 @@ export async function ensureWordRushGameFinalized(
   if (leaves.error || Object.values(leaves.statuses).some((st) => st === 'finalizing' || st === 'bookkeeping_owed')) {
     return { error: 'The previous game is still being finalized — try again in a moment' }
   }
+  // Completing the leaves may itself have CLOSED the current round (the round decision), which leaves a round_finalize marker whose
+  // effects (the setter's points, the game finish) may still be owed if that close could not finish them (its success report to the
+  // leaver is unchanged). The reset deletes the session and the marker with it, so it is refused while one remains.
+  const closing = await resumeWordRushFinalization(supabase, gameId)
+  if (closing.error) return { error: 'The previous game is still being finalized — try again in a moment' }
   // ...and never discard the record of a leave whose seat the database did NOT delete (an ambiguous participant name that
   // appeared after the leave): the reset deletes the session row, and with it the leavers list, which would turn that seat
   // back into a lobby player. `game_finished` is the one intentional exception (the seat is part of a finished result and the

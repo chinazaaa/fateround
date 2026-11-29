@@ -340,6 +340,60 @@ $$;
 revoke execute on function public.lock_host_successor(text, uuid) from public, anon, authenticated;
 grant execute on function public.lock_host_successor(text, uuid) to service_role;
 
+-- A pending host NOMINEE whose seat is removed hands the nomination to the next eligible player, in the same statement as the
+-- removal (the foreign key would otherwise just null it and leave a hostless game with eligible players and nobody to hand over to).
+-- Every deleter is covered (leave, kick, per-engine helpers, cascades); nobody eligible leaves it null, as before.
+create or replace function public.players_hand_over_pending_host_before_delete()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_successor uuid;
+begin
+  if exists (
+       select 1 from public.games
+       where id = old.game_id and pending_host_player_id = old.id and status in ('waiting', 'active')) then
+    v_successor := public.lock_host_successor(old.game_id, old.id);
+    update public.games
+      set pending_host_player_id = v_successor,
+          pending_host_nominated_at = case when v_successor is null then pending_host_nominated_at else clock_timestamp() end
+      where id = old.game_id and pending_host_player_id = old.id;
+  end if;
+  return old;
+end;
+$$;
+
+revoke execute on function public.players_hand_over_pending_host_before_delete() from public, anon, authenticated;
+
+drop trigger if exists players_hand_over_pending_host_before_delete on public.players;
+create trigger players_hand_over_pending_host_before_delete
+  before delete on public.players
+  for each row execute function public.players_hand_over_pending_host_before_delete();
+
+-- A joiners-mode participant and its seat go TOGETHER, in one transaction under the games row lock (a failed seat delete rolls the
+-- participant delete back, so a retry by participant id still finds it).
+create or replace function public.delete_joiner_pair(p_game_id text, p_player_id uuid, p_participant_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  perform 1 from public.games where id = upper(p_game_id) for no key update;
+  if not found then
+    return jsonb_build_object('status', 'game_missing');
+  end if;
+  delete from public.players where id = p_player_id and game_id = upper(p_game_id);
+  delete from public.participants where id = p_participant_id and game_id = upper(p_game_id);
+  return jsonb_build_object('status', 'deleted');
+end;
+$$;
+
+revoke execute on function public.delete_joiner_pair(text, uuid, uuid) from public, anon, authenticated;
+grant execute on function public.delete_joiner_pair(text, uuid, uuid) to service_role;
+
 -- A seat is never inserted into a game that a HOST LEAVE has finished (result_reason 'host_ended'), decided under the games
 -- row lock: the join handler reads the status and inserts in separate calls, so a host-alone finish (settle_host_leave /
 -- end_game_if_host_alone / remove_player_if_game_open, all FOR UPDATE or FOR NO KEY UPDATE) could commit between them and
@@ -425,6 +479,11 @@ begin
   end if;
   if v_game.status = 'finished' then
     return jsonb_build_object('status', 'game_finished');
+  end if;
+  -- A host leave captured in ANOTHER generation (a Play Again installed a new one since) is stale: it changes nothing of the new
+  -- generation (no seat deleted, no finish, no handoff to settle), and the caller retries against the current one.
+  if p_host_leave and v_game.sessions_played is distinct from p_sessions_played then
+    return jsonb_build_object('status', 'session_changed');
   end if;
   if p_host_leave and v_game.status in ('waiting', 'active') and v_game.host_player_id = p_player_id
      and v_game.sessions_played is not distinct from p_sessions_played
@@ -791,6 +850,11 @@ begin
       return jsonb_build_object('status', 'finalizing');
     end if;
   elsif p_stage = 'leave' then
+    -- A host leave of another generation is rejected before ANYTHING changes (roster, leavers, handoff, seat): see
+    -- remove_player_if_game_open. The caller retries against the current generation.
+    if p_host_leave and v_game.sessions_played is distinct from p_sessions_played then
+      return jsonb_build_object('status', 'session_changed');
+    end if;
     if cardinality(coalesce(v_name_ids, '{}'::uuid[])) > 1 then
       return jsonb_build_object('status', 'participant_ambiguous');
     end if;
@@ -945,6 +1009,7 @@ set search_path = public, pg_temp
 as $$
 declare
   v_session public.word_rush_sessions%rowtype;
+  v_setter uuid;
 begin
   select * into v_session from public.word_rush_sessions
     where game_id = upper(p_game_id) and id = p_session_id
@@ -960,8 +1025,17 @@ begin
        select 1 from public.players where id = p_player_id and game_id = upper(p_game_id)) then
     return 'left';
   end if;
+  -- A prompt that opens for a MANUAL setter needs one who can set it: keep the current setter while they are seated and have not
+  -- left, otherwise pick a replacement under this lock (the foreign key nulls a setter whose seat was deleted meanwhile).
+  v_setter := v_session.prompt_setter_player_id;
+  if p_next_phase = 'awaiting_prompt' and v_session.prompt_mode = 'manual'
+     and (v_setter is null or v_setter = any (v_session.leavers)
+          or not exists (select 1 from public.players where id = v_setter and game_id = upper(p_game_id))) then
+    v_setter := public.word_rush_pick_setter(v_session, coalesce(v_setter, '00000000-0000-0000-0000-000000000000'::uuid));
+  end if;
   update public.word_rush_sessions
     set phase = p_next_phase,
+        prompt_setter_player_id = v_setter,
         prompt_index = p_prompt_index + 1,
         start_letter = p_next_start_letter,
         end_letter = p_next_end_letter,
@@ -1072,7 +1146,9 @@ create or replace function public.activate_ttl_round(
   p_sessions_played integer default null,
   -- The start time on the APPLICATION clock (the clock the round's timer is judged by: timerExpired). The time this call then
   -- spends waiting for the lock is added on the database's own clock, so a skew between the two clocks never shortens the round
-  -- and a lock wait never eats into the guessing window. NULL: the database clock.
+  -- and a lock wait never eats into the guessing window. NULL: the database clock. The timer's origin is the instant the activation
+  -- was ISSUED on the application clock (the clock timerExpired judges by), so the request's network transit counts against the
+  -- window (milliseconds); that is the contract: the window is measured on ONE clock, the application's, from the moment of issue.
   p_started_at timestamptz default null
 )
 returns jsonb

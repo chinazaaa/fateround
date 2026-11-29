@@ -308,14 +308,22 @@ export async function deleteJoinerPair(
   /** The participant to delete, by id. Without it the seat's name picks it (the seat and its participant may have diverged). */
   participantId?: string
 ): Promise<{ error: string | null }> {
-  // Surface either failure instead of swallowing it — otherwise the caller reports
-  // success while a row lingers, and the player reappears on the next reload.
-  // Delete the participant first (a player row may FK-reference it); bail before
-  // touching players if it fails, so we don't half-remove the pair.
-  const participants = supabase.from('participants').delete().eq('game_id', gameId)
-  const { error: participantError } = await (participantId
-    ? participants.eq('id', participantId)
-    : participants.eq('name', player.name))
+  // The pair goes in ONE database transaction (delete_joiner_pair): a failed seat delete rolls the participant delete back, so a
+  // retry by participant id still finds it. Surface the failure instead of reporting success while a row lingers.
+  if (participantId) {
+    const { error } = await supabase.rpc('delete_joiner_pair', {
+      p_game_id: gameId,
+      p_player_id: player.id,
+      p_participant_id: participantId,
+    })
+    return { error: error ? error.message : null }
+  }
+  // Without a participant id the seat's name picks it (the legacy shape; no caller of the endpoint uses it).
+  const { error: participantError } = await supabase
+    .from('participants')
+    .delete()
+    .eq('game_id', gameId)
+    .eq('name', player.name)
   if (participantError) return { error: participantError.message }
   const { error } = await supabase.from('players').delete().eq('id', player.id)
   if (error) return { error: error.message }

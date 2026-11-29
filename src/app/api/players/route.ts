@@ -2111,6 +2111,7 @@ async function completeHostEndedByRemoval(
   return cleanup.error
 }
 
+const STALE_LEAVE_MESSAGE = 'The game was reset while you were leaving — try again'
 const CLEANUP_RETRY_ERROR = 'Could not finish leaving the game — try again'
 
 /** A leave of a finished game keeps the seat (the result stays intact); the leaver just stops being pushed to. */
@@ -2537,6 +2538,11 @@ async function removePlayer(
     // A departing host's handoff was recorded WITH the leave and is settled by the database in the transaction that deletes
     // the seat, whenever that happens (now, or later by a runner): this request must not settle it earlier or a second time.
     if ((outcome.status === 'deleted' || outcome.status === 'pending') && outcome.durableHandoff) ctx.handoff = null
+    if (outcome.status === 'session_changed') {
+      ctx.seatMayBeRemoved = false
+      ctx.handoff = null
+      return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
+    }
     if (outcome.status === 'participant_ambiguous') {
       ctx.seatMayBeRemoved = false
       return NextResponse.json({ error: PARTICIPANT_AMBIGUOUS_MESSAGE }, { status: 409 })
@@ -2566,6 +2572,12 @@ async function removePlayer(
       game!.participant_mode === 'joiners' ? player.name : undefined,
       ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: true } : undefined
     )
+    // The game moved to another generation (a Play Again) after this leave captured it: nothing was changed.
+    if (removal.sessionChanged) {
+      ctx.seatMayBeRemoved = false
+      ctx.handoff = null
+      return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
+    }
     const hostEndedError = removal.hostEnded
       ? await completeHostEndedByRemoval(ctx.handoff, id, removal.hostEnded.finishedAt)
       : null

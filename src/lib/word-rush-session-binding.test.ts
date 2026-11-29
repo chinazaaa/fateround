@@ -98,12 +98,11 @@ const SESSION_ID_MEMBERS: Record<string, string> = { session: 'id', pending: 'se
 
 /** True when the expression is a property access `<session | pending>.<id | session_id>` on the syntax tree (spacing is irrelevant). */
 function namesSessionId(expr: ts.Expression): boolean {
-  const e = unwrap(expr)
-  return (
-    ts.isPropertyAccessExpression(e) &&
-    ts.isIdentifier(unwrap(e.expression)) &&
-    SESSION_ID_MEMBERS[(unwrap(e.expression) as ts.Identifier).text] === e.name.text
-  )
+  // `session.id`, `session['id']`, `(session).id` ... are all the same member access (memberOf sees through dot and literal-bracket).
+  const m = memberOf(unwrap(expr))
+  if (!m) return false
+  const receiver = unwrap(m.receiver)
+  return ts.isIdentifier(receiver) && SESSION_ID_MEMBERS[receiver.text] === m.name
 }
 
 /** True when the chain has a real `.eq('id', <expression naming a session id>)` call. */
@@ -112,8 +111,8 @@ function bindsSessionId(chain: Chain): boolean {
     (c) =>
       c.name === 'eq' &&
       c.args.length === 2 &&
-      ts.isStringLiteralLike(c.args[0]) &&
-      c.args[0].text === 'id' &&
+      ts.isStringLiteralLike(unwrap(c.args[0])) &&
+      (unwrap(c.args[0]) as ts.StringLiteralLike).text === 'id' &&
       namesSessionId(c.args[1])
   )
 }
@@ -193,6 +192,9 @@ describe('the scanner itself (self-checks on synthetic sources, through the same
       "supabase.from('word_rush_sessions').update(p).eq('id', pending.session_id)",
       "(supabase.from('word_rush_sessions')).update(p).eq('id', session.id)",
       "supabase.from('word_rush_sessions').update(p).eq('id', (session).id)",
+      "supabase.from('word_rush_sessions').update(p).eq(('id'), session.id)",
+      "supabase.from('word_rush_sessions').update(p).eq('id', session['id'])",
+      "supabase.from('word_rush_sessions').update(p).eq('id', pending['session_id'])",
       "supabase.from('word_rush_sessions').update(p).eq('id', (pending).session_id)",
     ]) {
       const found = scan(bound)
@@ -206,6 +208,8 @@ describe('the scanner itself (self-checks on synthetic sources, through the same
       "supabase.from('word_rush_sessions').update(p).eq('id', other.id)",
       "supabase.from('word_rush_sessions').update(p).eq('id', session.game_id)",
       "supabase.from('word_rush_sessions').update(p).eq('id', (other).id)",
+      "supabase.from('word_rush_sessions').update(p).eq('id', other['id'])",
+      "supabase.from('word_rush_sessions').update(p).eq('id', session['game_id'])",
       "supabase.from('word_rush_sessions').update(p).eq('id', pending.id)",
       "supabase.from('word_rush_sessions').update(p).eq('id', session)",
       "supabase.from('word_rush_sessions').update(p).eq('game_id', session.id)",

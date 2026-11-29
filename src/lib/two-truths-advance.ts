@@ -318,7 +318,8 @@ async function activateRound(
     p_round_id: round.id,
     p_round_number: round.round_number,
     p_sessions_played: sessionsPlayed,
-    // The application clock: the clock the round's timer is judged by (the database adds its own lock wait to it).
+    // The application clock: the clock the round's timer is judged by (the database adds its own lock wait to it). The origin is
+    // the instant of issue, so transit time counts against the window (milliseconds): one clock, no skew.
     p_started_at: new Date().toISOString(),
   })
   return !error && (data as { status?: string } | null)?.status === 'activated'

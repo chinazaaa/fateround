@@ -707,6 +707,8 @@ export async function removePlayerIfGameOpen(
   hostEnded?: { finishedAt: string }
   /** Refused before any write: the seat's participant cannot be told from another one of the same name. */
   participantAmbiguous?: true
+  /** A host leave of another generation (a Play Again installed a new one): nothing was changed, retry against the current one. */
+  sessionChanged?: true
 }> {
   const { data, error } = await supabase.rpc('remove_player_if_game_open', {
     p_game_id: gameId,
@@ -731,6 +733,7 @@ export async function removePlayerIfGameOpen(
       participantAmbiguous: true,
     }
   }
+  if (status === 'session_changed') return { error: null, gameFinished: false, sessionChanged: true }
   return {
     error: null,
     // `host_ended`: the game was finished instead of removing the host's seat, so nothing was deleted either.

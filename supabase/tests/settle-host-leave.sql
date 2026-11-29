@@ -34,6 +34,15 @@ begin
   end if;
 end $$;
 
+-- Re-use of a game id whose 3rd character the fixtures above already took: delete it (everything cascades) and make it again.
+create function pg_temp.remk(gid text, status text) returns void language plpgsql as $$
+begin
+  -- (the session first: the seat-delete trigger rewrites the session row while the cascade removes the seats)
+  delete from public.word_rush_sessions where game_id = gid;
+  delete from public.games where id = gid;
+  perform pg_temp.mk(gid, status);
+end $$;
+
 -- Fixed ids per game: late = ...01<n>, early = ...02<n>, bot = ...03<n>, host = ...09<n>.
 create function pg_temp.late(gid text) returns uuid language sql as $$ select ('00000000-0000-0000-0000-0000000001' || lpad(ascii(substr(gid, 3))::text, 2, '0'))::uuid $$;
 create function pg_temp.early(gid text) returns uuid language sql as $$ select ('00000000-0000-0000-0000-0000000002' || lpad(ascii(substr(gid, 3))::text, 2, '0'))::uuid $$;
@@ -312,7 +321,8 @@ select pg_temp.assert_eq('14e ...and the game stays live', (pg_temp.g('ST*')).st
 select pg_temp.mk('ST+', 'active');
 delete from public.players where id in (pg_temp.early('ST+'));
 update public.games set host_player_id = pg_temp.late('ST+'), sessions_played = 9 where id = 'ST+';
-select pg_temp.assert_eq('14e a replayed session is not finished by an older leave', public.remove_player_if_game_open('ST+', pg_temp.late('ST+'), p_host_leave => true, p_sessions_played => 1)->>'status', 'deleted');
+select pg_temp.assert_eq('14e a stale host leave (another generation) is rejected: nothing changes', public.remove_player_if_game_open('ST+', pg_temp.late('ST+'), p_host_leave => true, p_sessions_played => 1)->>'status', 'session_changed');
+select pg_temp.assert_eq('14e ...the seat stays and the game is untouched', (select count(*) from public.players where id = pg_temp.late('ST+')) || ':' || (pg_temp.g('ST+')).status, '1:active');
 select pg_temp.assert_eq('14e the tracked marker is written only when asked', (select finish_bookkeeping is not null from public.games where id = 'ST(') , false);
 
 
@@ -401,6 +411,28 @@ select pg_temp.assert_eq('16 ...the lobby is still waiting', (pg_temp.g('ST,')).
 -- (create_ttl_rounds' scratch table lives until the end of the transaction: one start per transaction in production)
 drop table if exists pg_temp._new_rounds;
 select pg_temp.assert_eq('16 the unchanged lobby starts', pg_temp.start_tt('ST,', array[pg_temp.late('ST,'), pg_temp.early('ST,'), ('00000000-0000-0000-0000-0000000003' || lpad(ascii(',')::text, 2, '0'))::uuid])->>'status', 'started');
+
+-- A failing write of the ANSWER KEYS rolls the whole start back: no rounds, no keys, the game stays waiting, flags unchanged.
+select pg_temp.remk('STU', 'waiting');
+update public.players set spectator = true where id = pg_temp.early('STU');
+create function pg_temp.reject_ttl_lies() returns trigger language plpgsql as $f$ begin raise exception 'answer key write rejected'; end $f$;
+create temp table stu_flags as select id, spectator from public.players where game_id = 'STU';
+-- (the round writer keeps a transaction-scoped scratch table: an earlier successful start in this transaction left it behind)
+drop table if exists _new_rounds;
+create trigger ttl_lies_reject before insert on public.ttl_round_lies for each row execute function pg_temp.reject_ttl_lies();
+do $$ begin
+  perform pg_temp.start_tt('STU', array[pg_temp.late('STU'), pg_temp.early('STU'), ('00000000-0000-0000-0000-0000000003' || lpad(ascii('U')::text, 2, '0'))::uuid]);
+  raise exception 'FAIL: the start succeeded although the answer keys could not be written';
+exception when raise_exception then
+  if sqlerrm like 'FAIL%' then raise; end if;
+end $$;
+drop trigger ttl_lies_reject on public.ttl_round_lies;
+select pg_temp.assert_eq('16 failed answer keys: no rounds remain', (select count(*) from public.rounds where game_id = 'STU'), 0::bigint);
+select pg_temp.assert_eq('16 ...no answer keys remain', (select count(*) from public.ttl_round_lies l where l.round_id in (select id from public.rounds where game_id = 'STU')), 0::bigint);
+select pg_temp.assert_eq('16 ...the game is still waiting', (pg_temp.g('STU')).status, 'waiting');
+select pg_temp.assert_eq('16 ...spectator flags are unchanged', (select count(*) from public.players p join stu_flags f on f.id = p.id where p.spectator is distinct from f.spectator), 0::bigint);
+-- (the id is used by a later fixture: remove this game)
+delete from public.games where id = 'STU';
 
 -- A game that is no longer waiting is never re-activated, and gets NO round data at all.
 select pg_temp.mk('STQ', 'waiting');
@@ -760,14 +792,6 @@ select pg_temp.assert_eq('19 ...the handoff record is consumed', (select leaver_
 select public.word_rush_remove_player('ST$', pg_temp.late('ST$'), 'delete');
 select pg_temp.assert_eq('19 ...a finish with a reason drops the leave record of the retained seat', (select cardinality(leavers) from public.word_rush_sessions where game_id = 'ST$'), 0);
 
--- Re-use of a game id whose 3rd character the fixtures above already took: delete it (everything cascades) and make it again.
-create function pg_temp.remk(gid text, status text) returns void language plpgsql as $$
-begin
-  -- (the session first: the seat-delete trigger rewrites the session row while the cascade removes the seats)
-  delete from public.word_rush_sessions where game_id = gid;
-  delete from public.games where id = gid;
-  perform pg_temp.mk(gid, status);
-end $$;
 
 -- 16. A recorded leaver (seat awaiting its delete) is not a successor: neither as the pending nominee nor in the election.
 select pg_temp.remk('STU', 'active');
@@ -948,6 +972,32 @@ update public.games set host_player_id = pg_temp.late('STU'), status = 'finished
 select pg_temp.assert_eq('2 same generation', public.end_game_if_host_alone('STU', pg_temp.late('STU'), null, 8, true)->>'generation_matches', 'true');
 select pg_temp.assert_eq('2 another generation', public.end_game_if_host_alone('STU', pg_temp.late('STU'), null, 7, true)->>'generation_matches', 'false');
 
+-- 10. A pending NOMINEE who leaves hands the nomination to the next eligible player (it is not just nulled).
+select pg_temp.remk('STY', 'active');
+insert into public.players (id, game_id, name, joined_at) values ('00000000-0000-0000-0000-0000000004ee', 'STY', 'Third', now());
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STY') where id = 'STY';
+delete from public.players where id = pg_temp.early('STY');
+select pg_temp.assert_eq('10 the nomination went to the next eligible player', (pg_temp.g('STY')).pending_host_player_id, pg_temp.late('STY'));
+delete from public.players where id in (pg_temp.late('STY'), '00000000-0000-0000-0000-0000000004ee');
+select pg_temp.assert_eq('10 nobody eligible left: the nomination is simply empty', (pg_temp.g('STY')).pending_host_player_id, null::uuid);
+
+-- 3. A joiner's participant and seat go in ONE transaction.
+select pg_temp.remk('STU', 'waiting');
+create temp table dj as select gen_random_uuid() as pid;
+insert into public.participants (id, game_id, name) select pid, 'STU', 'Renamed' from dj;
+update public.players set participant_id = (select pid from dj) where id = pg_temp.late('STU');
+select pg_temp.assert_eq('3 the pair is deleted together', public.delete_joiner_pair('STU', pg_temp.late('STU'), (select pid from dj))->>'status', 'deleted');
+select pg_temp.assert_eq('3 ...seat and participant are both gone', (select count(*) from public.players where id = pg_temp.late('STU')) + (select count(*) from public.participants where id = (select pid from dj)), 0::bigint);
+
+-- 11. A team answer that opens a MANUAL prompt keeps / replaces the setter (the foreign key nulls a deleted setter's seat).
+select pg_temp.remk('STY', 'active');
+insert into public.word_rush_players (game_id, player_id, team, score) values ('STY', pg_temp.late('STY'), 1, 0), ('STY', pg_temp.early('STY'), 1, 0);
+insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, roster, prompt_setter_player_id, active_team, turn_index, prompt_index, start_letter, end_letter)
+  values ('19191919-0000-4000-8000-000000001920', 'STY', 'team', 'manual', 2, 3, 60, 'playing', array[pg_temp.late('STY'), pg_temp.early('STY')], null, 1, 0, 0, 'a', 'z');
+select pg_temp.assert_eq('11 the opened prompt gets a setter although the old one is gone',
+  public.word_rush_record_team_answer('STY', '19191919-0000-4000-8000-000000001920', pg_temp.late('STY'), 0, 0, 1, 1, 'a', 'z', 'abcz', 'awaiting_prompt', null, null, array[]::text[], 'got it'), 'recorded');
+select pg_temp.assert_eq('11 ...a valid member of the active team', (select prompt_setter_player_id is not null and prompt_setter_player_id in (pg_temp.late('STY'), pg_temp.early('STY')) from public.word_rush_sessions where game_id = 'STY'), true);
+
 -- 9. A leave for a seat that is already GONE records nothing (and retires a record whose seat is gone).
 select pg_temp.remk('STU', 'active');
 insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, roster)
@@ -983,7 +1033,8 @@ select pg_temp.assert_eq('19 ...the host keeps the seat', (select count(*) from 
 select pg_temp.mk('ST@', 'active');
 update public.games set host_player_id = pg_temp.late('ST@') where id = 'ST@';
 update public.players set spectator = true where id in (pg_temp.early('ST@'));
-select pg_temp.assert_eq('19 a replayed generation is not finished by an older leave', public.word_rush_remove_player('ST@', pg_temp.late('ST@'), p_host_leave => true, p_sessions_played => (pg_temp.g('ST@')).sessions_played + 1)->>'status', 'deleted');
+select pg_temp.assert_eq('19 a replayed generation is rejected before anything changes', public.word_rush_remove_player('ST@', pg_temp.late('ST@'), p_host_leave => true, p_sessions_played => (pg_temp.g('ST@')).sessions_played + 1)->>'status', 'session_changed');
+select pg_temp.assert_eq('19 ...the seat stays', (select count(*) from public.players where id = pg_temp.late('ST@')), 1::bigint);
 select pg_temp.mk('STN', 'active');
 update public.games set host_player_id = pg_temp.late('STN') where id = 'STN';
 select pg_temp.assert_eq('19 an eligible successor exists: the leave is a leave', public.word_rush_remove_player('STN', pg_temp.late('STN'), p_host_leave => true, p_sessions_played => (pg_temp.g('STN')).sessions_played)->>'status', 'deleted');

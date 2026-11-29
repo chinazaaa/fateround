@@ -18,6 +18,7 @@ const leaves: Array<{ gameId: string; playerId: string }> = []
 let outcome: { status: string; [k: string]: unknown } = { status: 'deleted' }
 let gameType = 'word_rush'
 let divergedName = false
+let hostSeat = false
 vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/word-rush-server')>()),
   leaveWordRushPlayer: async (_s: unknown, gameId: string, playerId: string) => {
@@ -30,7 +31,15 @@ const resolvers = new Proxy({} as Record<string, never>, {
     if (call.op !== 'select') writes.push(`${table}:${call.op}`)
     if (call.op === 'delete' && table === 'participants') deleted.push(call.filters)
     if (table === 'games')
-      return { data: gameRow({ status: 'waiting', game_type: gameType, participant_mode: 'joiners' }), error: null }
+      return {
+        data: gameRow({
+          status: 'waiting',
+          game_type: gameType,
+          participant_mode: 'joiners',
+          ...(hostSeat ? { host_player_id: LEAVER } : {}),
+        }),
+        error: null,
+      }
     if (table === 'participants') return { data: { id: PARTICIPANT_ID, game_id: 'ABCD', name: 'Leaver' }, error: null }
     if (table === 'players') {
       // The failing lookup: the one by link (it filters on participant_id) or the one by name.
@@ -52,7 +61,16 @@ const resolvers = new Proxy({} as Record<string, never>, {
     return { data: null, error: null }
   },
 }) as never
-const supabase = makeSupabaseStub(resolvers)
+let pairError: { message: string } | null = null
+const supabase = {
+  ...makeSupabaseStub(resolvers),
+  // The pair delete is ONE database function (a failed seat delete rolls the participant delete back).
+  rpc: async (name: string, args: Record<string, unknown>) => {
+    writes.push(`rpc:${name}`)
+    if (name === 'delete_joiner_pair') deleted.push({ id: args.p_participant_id })
+    return { data: { status: 'deleted' }, error: pairError }
+  },
+}
 vi.mock('@/lib/supabase-admin', () => ({ getSupabaseAdmin: () => supabase }))
 vi.mock('@/lib/supabase-anon', () => ({ getSupabaseAnon: () => supabase }))
 
@@ -67,6 +85,8 @@ beforeEach(() => {
   gameType = 'word_rush'
   divergedName = false
   failPlayers = false
+  pairError = null
+  hostSeat = false
   deleted.length = 0
 })
 
@@ -140,11 +160,26 @@ describe('DELETE /api/participants on a Word Rush joiners game', () => {
     expect(deleted[0]).not.toHaveProperty('name')
   })
 
+  it('the host seat is not removed as an ordinary participant (a host leave is not performed here)', async () => {
+    hostSeat = true
+    const res = await call()
+    expect(res.status).toBe(409)
+    expect(leaves).toEqual([])
+    expect(writes).toEqual([])
+  })
+
+  it('a failed pair delete is an error (one transaction: nothing half-removed)', async () => {
+    gameType = 'trivia'
+    pairError = { message: 'seat delete failed' }
+    const res = await call()
+    expect(res.status).toBe(500)
+  })
+
   it('another game type still deletes the pair directly', async () => {
     gameType = 'trivia'
     const res = await call()
     expect(res.status).toBe(200)
     expect(leaves).toEqual([])
-    expect(writes).toContain('players:delete')
+    expect(writes).toContain('rpc:delete_joiner_pair')
   })
 })

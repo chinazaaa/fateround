@@ -282,7 +282,9 @@ const FINISHED_AT = '2026-05-05T05:05:05.000Z'
  * tested against a real database in supabase/tests/settle-host-leave.sql). The route's contract is what is tested
  * here: what it captures before the removal, when it calls, and what it does with each outcome.
  */
-function settleModel(a: SettleArgs) {
+/** Settlements made INSIDE the guarded removal's own transaction (kept apart from the route's later settle_host_leave calls). */
+let inTxnSettles: SettleArgs[] = []
+function settleModel(a: SettleArgs, inTxn = false) {
   const g = tables.games.find((x) => x.id === a.p_game_id.toUpperCase())
   if (!g) return { status: 'game_missing' }
   const out = a.p_outgoing_player_id
@@ -290,7 +292,8 @@ function settleModel(a: SettleArgs) {
     g.sessions_played !== a.p_sessions_played ||
     ((g.session_started_at as string | null) ?? null) !== a.p_session_started_at
   const seatExisted = tables.players.some((p) => p.id === out)
-  settleCalls.push({ args: a, seatExisted })
+  if (inTxn) inTxnSettles.push(a)
+  else settleCalls.push({ args: a, seatExisted })
   if (seatExisted) return { status: 'seat_retained', game_status: g.status, session_changed: changed }
   // The departed host's linkage is released unless the game was REPLAYED; a Start in the same generation is the same session.
   const replay = g.sessions_played !== a.p_sessions_played
@@ -426,6 +429,10 @@ async function rpc(name: string, args: Record<string, unknown>) {
     removeArgs.push(a)
     const g = tables.games.find((x) => x.id === a.p_game_id.toUpperCase())
     if (!g) return { data: { status: 'game_missing' }, error: null }
+    // A host leave of ANOTHER generation changes nothing (the SQL rejects it before touching anything).
+    if ((a as { p_host_leave?: boolean }).p_host_leave && g.sessions_played !== (a.p_sessions_played ?? null)) {
+      return { data: { status: 'session_changed' }, error: null }
+    }
     // A finished game keeps every seat (its result), whatever the reason.
     if (g.status === 'finished') {
       return deleteCommitsButErrors
@@ -472,7 +479,23 @@ async function rpc(name: string, args: Record<string, unknown>) {
     // Only the matched seat of THIS game goes (the SQL filters by game id and player id); an absent seat deletes nothing,
     // runs no commit hook and still answers `deleted` (idempotent).
     if (seat) {
+      const wasHost = g.host_player_id === seat.id
+      const hostLeave = (a as { p_host_leave?: boolean }).p_host_leave
       deletePlayers([seat.id as string])
+      // A same-generation HOST leave hands over IN the transaction that deleted the seat (before anything else can commit).
+      if (hostLeave && wasHost && g.sessions_played === (a.p_sessions_played ?? null)) {
+        settleModel(
+          {
+            p_game_id: g.id as string,
+            p_outgoing_player_id: seat.id as string,
+            p_outgoing_host_user_id: (g.host_user_id as string | null) ?? null,
+            p_session_started_at: (g.session_started_at as string | null) ?? null,
+            p_sessions_played: (g.sessions_played as number | null) ?? null,
+            p_track_bookkeeping: true,
+          },
+          true
+        )
+      }
       afterPlayerDelete?.()
     }
     if (deleteCommitsButErrors) return { data: null, error: { message: 'response lost' } }
@@ -639,6 +662,7 @@ beforeEach(() => {
   settleCommitThenLose = 0
   endCommitThenLose = 0
   endArgs = []
+  inTxnSettles = []
   keepSeat = false
   failPlayerDelete = false
   afterPlayerDelete = null
@@ -1036,19 +1060,57 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
   })
 })
 
+describe('DELETE /api/players: the handoff commits WITH the guarded seat deletion', () => {
+  it('the successor is already nominated when the seat deletion commits (not only by the later settlement)', async () => {
+    setup('trivia')
+    let nomineeAtCommit: unknown = 'unset'
+    afterPlayerDelete = () => {
+      nomineeAtCommit = tables.games[0].pending_host_player_id
+    }
+    expect((await leave()).status).toBe(200)
+    expect(nomineeAtCommit).toBe(OTHER_PID)
+    expect(inTxnSettles).toHaveLength(1)
+  })
+
+  it('a Word Rush host leave of another generation is rejected: 409, nothing settled', async () => {
+    setup('word_rush')
+    wordRush.outcome = { status: 'session_changed' }
+    const res = await leave()
+    expect(res.status).toBe(409)
+    expect(settleCalls).toHaveLength(0)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+})
+
 describe('DELETE /api/players: an older leave never finishes a REPLAYED session', () => {
-  it('a replay between the leave read and the settlement: the new session is left alone (settled, not finished)', async () => {
+  it('a replay between the leave read and the removal: the stale leave is REJECTED before anything changes (409, seat kept, nothing settled)', async () => {
     hostOnly('trivia')
     beforeEndCheck = () => Object.assign(tables.games[0], { sessions_played: 2 })
     const res = await leave()
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(409)
     expect(endCalls.map((c) => c.status)).toEqual(['continue'])
-    expect(settleCalls).toHaveLength(1)
+    expect(settleCalls).toHaveLength(0)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     const g = tables.games[0]
     expect(g.status).toBe('active')
     expect(g.result_reason).toBeUndefined()
     // ...and its linkage is not this leave's to clear either.
     expect(g.host_user_id).toBe('user-host')
+  })
+
+  it('a replay between the removal and the settlement: the new session is left alone (settled, not finished)', async () => {
+    setup('trivia')
+    // A successor is seated through the removal (whose own transaction hands over to them); the replay lands right after it.
+    afterPlayerDelete = () => Object.assign(tables.games[0], { sessions_played: 2 })
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(inTxnSettles).toHaveLength(1)
+    // ...so the route's later settlement only observes the new generation: nothing is finished or overwritten.
+    expect(settleCalls).toHaveLength(1)
+    const g = tables.games[0]
+    expect(g.status).toBe('active')
+    expect(g.result_reason).toBeUndefined()
+    expect(g.pending_host_player_id).toBe(OTHER_PID)
   })
 })
 
@@ -1093,10 +1155,11 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
 
   it('a stale nomination reports the changed session', async () => {
     setup('trivia')
-    afterPlayerDelete = () => {}
-    beforeEndCheck = () => Object.assign(tables.games[0], { status: 'active', sessions_played: 3 })
+    afterPlayerDelete = () => Object.assign(tables.games[0], { status: 'active', sessions_played: 3 })
     await leave()
-    expect(settleResults[0]).toMatchObject({ status: 'nominated', session_changed: true })
+    // The removal's own transaction already nominated the successor; the route's settlement only reports the changed session.
+    expect(inTxnSettles).toHaveLength(1)
+    expect(settleResults[0]).toMatchObject({ status: 'settled', session_changed: true })
   })
 })
 
@@ -1132,19 +1195,17 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
     }
   )
 
-  it('a REPLAYED lobby (another generation) is never finished by the older leave and keeps the linkage', async () => {
+  it('a replay landing after the removal never lets the settlement finish the NEW generation', async () => {
     setup('trivia')
-    beforeEndCheck = () =>
-      Object.assign(tables.games[0], { status: 'active', session_started_at: 'S2', sessions_played: 2 })
     afterPlayerDelete = () => {
       tables.players = tables.players.filter((p) => p.id === HOST_PID)
       deletePlayers([HOST_PID])
+      Object.assign(tables.games[0], { status: 'active', session_started_at: 'S2', sessions_played: 2 })
     }
     const res = await leave()
     expect(res.status).toBe(200)
     expect(tables.games[0].status).toBe('active')
     expect(tables.games[0].result_reason).toBeUndefined()
-    expect(tables.games[0].host_user_id).toBe('user-host')
   })
 
   it('a waiting game that STARTED between the leave read and the finish (a bot beside the host) is ended, not left hostless', async () => {
@@ -1167,7 +1228,8 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
     tables.players = [tables.players[0], tables.players[1]]
     tables.rounds = [{ id: 'r', game_id: 'ABCD', status: 'active', started_at: '2999-01-01T00:00:00.000Z' }]
     let hookRan = false
-    beforeEndCheck = () => {
+    // The replay lands after the guarded removal deleted the seat and before the settlement runs.
+    afterPlayerDelete = () => {
       hookRan = true
       Object.assign(tables.games[0], { status: 'active', session_started_at: 'S2', sessions_played: 2, ...taken })
     }

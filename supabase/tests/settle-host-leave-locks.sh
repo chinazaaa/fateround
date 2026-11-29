@@ -42,7 +42,9 @@
 # Case P (a session writer that does not hold the games row vs a leave): the leave takes the session row lock itself and works
 # on the committed row.
 #
-# Case N (a Word Rush leave vs a Play Again reset, both orders): a reset that is committing makes the leave wait and then find a
+# Case N (a Word Rush leave vs a RESET-shaped game update, both orders). SYNTHETIC: it does not run the Play Again workflow. The
+# first schedule is one SQL transaction (game update + session deletion), the reverse one only the game update; both exercise the
+# SHARED games-row lock the leave takes, not the application's reset (its fence is deferred to the follow-up). A reset that is committing makes the leave wait and then find a
 # lobby (the seat goes at once, nothing recorded); a leave that is in flight makes the reset wait and is recorded in the old session.
 #
 # Case Q / R (a joiners-mode removal that deletes a participant BY NAME vs a same-name participant insert in flight): both
@@ -59,8 +61,9 @@
 #
 # Case F (Two Truths start vs a host leaving alone): start_two_truths_game() takes the games row lock BEFORE it writes the
 # roster. A blocker holds the submitter's player row so the start is stuck mid-way while already holding the game lock;
-# end_game_if_host_alone() is observed WAITING on it (without the early lock it would run at once, see the seeded
-# spectator roster and finish the game) and then sees the started roster (`continue`, game still active).
+# end_game_if_host_alone() is observed WAITING on it and then sees the started roster (`continue`, game still active). What the
+# wait proves is that the end check serialises behind the start; it does not isolate WHICH lock caused it (the round insert's
+# foreign-key check takes KEY SHARE on the games row, which also blocks FOR UPDATE: see the detailed case below).
 #
 # Sessions are coordinated through pg_stat_activity and an advisory-lock gate, not timing. Fixtures are committed (two
 # sessions cannot share a transaction) and removed on exit. Every identifier is run-specific (worker names, fixture game
@@ -312,7 +315,7 @@ open_gate
 reap "$FING_PID" "finish (case G)"
 reap "$RMG_PID" "leave (case G)"
 [ "$(tr -d '[:space:]' <"$OUT_G")" = "game_finished" ] || fail "case G: expected game_finished, got '$(cat "$OUT_G")'"
-[ "$(psqlq -c "select cardinality(roster) || ':' || cardinality(leavers) from public.word_rush_sessions where id = '$WRSESS'")" = "2:0" ] || fail "case G: the session was touched by a leave of a finished game"
+[ "$(psqlq -c "select roster::text || ':' || leavers::text from public.word_rush_sessions where id = '$WRSESS'")" = "{$WRSEAT,$WRKEEP}:{}" ] || fail "case G: the session was touched by a leave of a finished game (the roster must still be exactly the original ids, no leaver recorded)"
 [ "$(psqlq -c "select count(*) from public.players where id = '$WRSEAT'")" = "1" ] || fail "case G: the seat of a finished game was deleted"
 
 # ---- Case H: two leaves of one session serialise ------------------------------------------------------------------

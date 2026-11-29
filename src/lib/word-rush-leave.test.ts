@@ -89,6 +89,8 @@ function fake(
     claimWins?: boolean
     answers?: Array<{ player_id: string; turn_index: number; correct: boolean; text?: string; created_at?: string }>
     failAnswers?: boolean
+    /** The first N reads of the answers succeed, every later one fails (a close that cannot finish its effects). */
+    failAnswersAfter?: number
     rpc?: (fn: string, args: Record<string, unknown>) => { data?: unknown; error?: { message: string } | null }
     teamRows?: Fake['teamRows']
     failMarkerQuery?: boolean
@@ -109,6 +111,7 @@ function fake(
     events: [],
   }
   let sessionReads = 0
+  let answerReads = 0
   let claimIndex = 0
   out.client = {
     rpc: async (fn: string, args: Record<string, unknown>) => {
@@ -151,6 +154,13 @@ function fake(
                 out.events.push(`update:${table}:${String(patch.status ?? '')}`)
                 return api
               }
+            // A direct write of an answer row would bypass the one-transaction admission: recorded so tests can reject it.
+            if (prop === 'insert')
+              return (row: unknown) => {
+                out.events.push(`insert:${table}`)
+                void row
+                return api
+              }
             if (prop === 'select')
               return (cols?: string) => {
                 out.events.push(`select:${table}:${cols ?? ''}`)
@@ -188,8 +198,9 @@ function fake(
                   return resolve({ data: table === 'word_rush_sessions' && wins ? [{ id: 'S-1' }] : [], error: null })
                 }
                 if (table === 'word_rush_answers') {
+                  answerReads += 1
                   return resolve(
-                    opts.failAnswers
+                    opts.failAnswers || (opts.failAnswersAfter !== undefined && answerReads > opts.failAnswersAfter)
                       ? { data: null, error: { message: 'answers unreadable' } }
                       : { data: opts.answers ?? [], error: null }
                   )
@@ -886,6 +897,8 @@ describe('review 6098178725', () => {
         p_text: 'cake',
       })
       expect(f.updates).toEqual([])
+      // ...and no separate answer row: the insert is part of the RPC's transaction.
+      expect(f.events.filter((e) => e.startsWith('insert:'))).toEqual([])
     })
 
     it.each([
@@ -924,5 +937,133 @@ describe('review 6098178725', () => {
     })
     const left = fake(base, { teamRows: rows, rpc: () => ({ data: 'left' }) })
     expect((await processWordRushSubmit(left.client, 'GAME', 'c', 'cake')).error).toMatch(/not in this game/)
+  })
+
+  it('an unresolved own outcome with another seat failing still reads the seat back: gone is `deleted`, present stays `pending`', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const rpc = (_fn: string, args: Record<string, unknown>) =>
+        args.p_stage === 'leave'
+          ? { data: { status: 'left' } }
+          : args.p_player_id === 'c'
+            ? { error: { message: 'down' } }
+            : { data: { status: 'deleted' } }
+      // `b` (the caller) is not in the captured list (another runner already deleted it), `c` fails.
+      const gone = fake(baseSession({ roster: ['a', 'd'], leavers: ['c'] }), { rpc, seatsPresent: [] })
+      expect(await leaveWordRushPlayer(gone.client, 'GAME', 'b')).toEqual({ status: 'deleted' })
+      const here = fake(baseSession({ roster: ['a', 'd'], leavers: ['c'] }), { rpc, seatsPresent: ['b'] })
+      expect(await leaveWordRushPlayer(here.client, 'GAME', 'b')).toEqual({ status: 'pending' })
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('a stale host leave (another generation) is reported as such and changes nothing', async () => {
+    const f = fake(baseSession(), { rpc: () => ({ data: { status: 'session_changed' } }) })
+    expect(
+      await leaveWordRushPlayer(f.client, 'GAME', 'b', {
+        hostLeave: { sessionsPlayed: 1, sessionStartedAt: null, trackBookkeeping: true },
+      })
+    ).toEqual({ status: 'session_changed' })
+    expect(f.rpcCalls).toHaveLength(1)
+  })
+
+  it('the reset guard refuses while the round that a completed leave just closed still owes its effects', async () => {
+    // The marker appears during the completion (a close whose finalization failed) and its resume fails again.
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const f = fake(
+        baseSession({
+          roster: ['a', 'd'],
+          leavers: [],
+          round_finalize: {
+            session_id: 'S-1',
+            turn_index: 2,
+            round: 3,
+            setter_id: 'a',
+            is_last: false,
+            turn_deadline_at: null,
+            turn_seconds: 60,
+            awarded: false,
+          },
+        }),
+        { failAnswers: true }
+      )
+      expect((await ensureWordRushGameFinalized(f.client, 'GAME')).error).toMatch(/still being finalized/)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('the guard refuses when the close done DURING the completion left its effects owed (the close reported success, the marker remains)', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const f = fake(null, {
+        // (the decision's read and the close's own tally succeed; the final read of the finalization fails)
+        failAnswersAfter: 2,
+        answers: [{ player_id: 'a', turn_index: 2, correct: true }],
+        sessionReads: [
+          baseSession({ roster: ['a'], leavers: ['b'] }), // the guard's first resume: nothing owed yet
+          baseSession({ roster: ['a'], leavers: ['b'] }), // the completion's leavers read
+          baseSession({ roster: ['a'], leavers: ['b'] }), // the round decision: nobody left to answer, so it CLOSES
+          baseSession({
+            roster: ['a'],
+            leavers: ['b'],
+            round_finalize: {
+              session_id: 'S-1',
+              turn_index: 2,
+              round: 3,
+              setter_id: 'a',
+              is_last: false,
+              turn_deadline_at: null,
+              turn_seconds: 60,
+              awarded: false,
+            },
+          }), // the marker the close left behind
+        ],
+        rpc: () => ({ data: { status: 'deleted' } }),
+      })
+      expect((await ensureWordRushGameFinalized(f.client, 'GAME')).error).toMatch(/still being finalized/)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('a team turn advance is bound to the leavers its membership was computed from, and re-decides once when they changed', async () => {
+    const rows = [
+      { player_id: 'a', team: 1, score: 0, players: { spectator: false } },
+      { player_id: 'b', team: 1, score: 0, players: { spectator: false } },
+      { player_id: 'c', team: 2, score: 0, players: { spectator: false } },
+      { player_id: 'd', team: 2, score: 0, players: { spectator: false } },
+      { player_id: 'e', team: 3, score: 0, players: { spectator: false } },
+      { player_id: 'f', team: 3, score: 0, players: { spectator: false } },
+    ]
+    const f = fake(null, {
+      teamRows: rows,
+      sessionReads: [
+        baseSession({
+          mode: 'team',
+          roster: ['a', 'b', 'c', 'd', 'e', 'f'],
+          leavers: [],
+          num_teams: 3,
+          active_team: 1,
+          turn_index: 0,
+        }),
+        baseSession({
+          mode: 'team',
+          roster: ['a', 'b', 'c', 'd', 'e', 'f'],
+          leavers: ['c'],
+          num_teams: 3,
+          active_team: 1,
+          turn_index: 0,
+        }),
+      ],
+      claimSequence: [false, true],
+    })
+    await processWordRushExpireTurn(f.client, 'GAME')
+    const advances = f.updates.filter((u) => u.patch.phase === 'intermission')
+    expect(advances).toHaveLength(2)
+    expect(advances[0].filters).toContainEqual(['leavers', '{}'])
+    expect(advances[1].filters).toContainEqual(['leavers', '{c}'])
   })
 })

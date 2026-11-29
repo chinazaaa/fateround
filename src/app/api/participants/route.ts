@@ -227,6 +227,14 @@ export async function DELETE(req: NextRequest) {
       // transaction that deletes it. A plain delete from here could race that (and a failed read could not tell), so the host's
       // removal IS a leave: one database function, the participant row goes with the seat.
       if (isWordRushGame(parseGameType(auth.game!.game_type))) {
+        // The HOST's own seat is not an ordinary participant: its removal is a host leave (host-alone finish / handoff), which this
+        // endpoint does not perform. The host leaves through the leave endpoint; another host is made first.
+        if ((auth.game as { host_player_id?: string | null }).host_player_id === linkedPlayer.id) {
+          return NextResponse.json(
+            { error: 'The host cannot be removed here — hand the game to someone else first' },
+            { status: 409 }
+          )
+        }
         const left = await leaveWordRushPlayer(getSupabaseAdmin(), auth.id, linkedPlayer.id)
         switch (left.status) {
           case 'deleted':
@@ -234,6 +242,7 @@ export async function DELETE(req: NextRequest) {
             return NextResponse.json({ success: true, ...(left.status === 'pending' ? { pending: true } : {}) })
           case 'participant_ambiguous':
             return NextResponse.json({ error: PARTICIPANT_AMBIGUOUS_MESSAGE }, { status: 409 })
+          case 'session_changed':
           case 'game_finished':
           case 'host_ended':
             return NextResponse.json({ error: 'The game has finished' }, { status: 409 })
