@@ -67,6 +67,8 @@ export async function callFinishRpc(
   if (outcome.status === 'lost')
     return outcome.reason === 'round' ? { won: false, roundMismatch: true } : { won: false }
   if (outcome.status === 'retained') return { won: false, retained: true }
+  // the session that supplied the version is gone (the round was reset): a lost claim, not a server error
+  if (outcome.status === 'invalid' && outcome.reason === 'session_missing') return { won: false }
   if (outcome.status !== 'finished' && outcome.status !== 'already_finished') {
     return {
       won: false,

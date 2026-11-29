@@ -309,8 +309,12 @@ begin
   end if;
 
   if p_remove_player_id is not null then
-    -- the published rotation never lists the removed seat, whatever the patch said
-    update public.uno_sessions set turn_order = array_remove(turn_order, p_remove_player_id) where game_id = v_id;
+    -- An ordinary round compacts: the published rotation never lists the removed seat, whatever the patch said. A TEAM-UP round
+    -- keeps the leaver's position (team membership is seat parity and the published result reads its teams from the rotation);
+    -- the departure stays marked in left_player_ids and only the rows go.
+    if not (coalesce(v_game.uno_team_mode, false) and coalesce(v_game.uno_mode, 'classic') <> 'no_mercy') then
+      update public.uno_sessions set turn_order = array_remove(turn_order, p_remove_player_id) where game_id = v_id;
+    end if;
     delete from public.players where id = p_remove_player_id and game_id = v_id;
   end if;
 
@@ -503,9 +507,10 @@ begin
     -- (a rematch replaced or reopened the round) the caller's view of a published result is stale
     return jsonb_build_object('status', case when v_status = 'finished' then 'none' else 'not_published' end);
   end if;
-  -- a marker identifies its round only while that round is still the PUBLISHED one: after Play Again (game `waiting`, the marked
-  -- session kept until the next deal) the player may already be a lobby seat, which must never be deleted here
-  if v_status is distinct from 'finished' then
+  -- a marker identifies its round while that round is the PUBLISHED one or the RUNNING one (a start replaces the whole session, so a
+  -- marker in an active game is that round's own). A `waiting` game keeps the previous round's marked session until the next deal:
+  -- its seat may already be a lobby seat, which must never be deleted here
+  if v_status not in ('finished', 'active') then
     return jsonb_build_object('status', 'not_published');
   end if;
   if not exists (select 1 from public.players p where p.id = p_player_id and p.game_id = v_id) then

@@ -108,6 +108,14 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
       const g = tables.games.find((x) => x.id === String(args.p_game_id).toUpperCase())
       return { status: g?.status === 'finished' ? 'none' : 'not_published' }
     }
+    // like the SQL: a marker identifies its round only while the game is the published (finished) or running (active) one; a
+    // `waiting` game keeps the previous round's marked session and its seat may already be a lobby seat
+    if (
+      !['finished', 'active'].includes(
+        String(tables.games.find((x) => x.id === String(args.p_game_id).toUpperCase())?.status)
+      )
+    )
+      return { status: 'not_published' }
     if (!tables.players.some((x) => x.id === pid)) return { status: 'already_removed' }
     tables.uno_player_hands = tables.uno_player_hands.filter((x) => x.player_id !== pid)
     tables.players = tables.players.filter((x) => x.id !== pid)
@@ -194,6 +202,11 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
       ((uno ? args.p_hand_writes : args.p_state_writes) as unknown[]).length > 0)
   )
     return { status: 'lost', reason: 'game_ended', games_flipped: false }
+  // every write target must exist for THIS game: the function rejects the whole call before changing anything
+  for (const w of (uno ? args.p_hand_writes : args.p_state_writes) as Row[]) {
+    if (!tables[rows].some((r) => r.game_id === gameId && r.player_id === w.player_id))
+      return { status: 'invalid', reason: uno ? 'hand_write' : 'state_write', games_flipped: false }
+  }
   Object.assign(session, args.p_session_patch as Row, { phase: 'finished', turn_deadline_at: null })
   session.updated_at = `${String(args.p_expected_updated_at)}+finished`
   for (const w of (uno ? args.p_hand_writes : args.p_state_writes) as Row[]) {
@@ -1653,6 +1666,23 @@ describe('a Team-Up departure cleanup that deleted nothing is not reported as a 
     expect(t.uno_sessions[0]).toMatchObject({ phase: 'team_leave_decision', team_decider_id: 'C' })
   })
 
+  it('a marked leaver whose lobby was reopened is a LOBBY seat: the locked lobby function decides, the stale marker never reports a cleaned-up seat', async () => {
+    const t = team()
+    Object.assign(t.uno_sessions[0], { phase: 'playing', left_player_ids: ['A'] })
+    const db = makeDb(t)
+    const realRpc = db.supabase.rpc.bind(db.supabase)
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      // the round ended and Play Again reopened the lobby after the leave read the running round (the marked session is kept until the next deal)
+      if (name === 'complete_uno_departure') t.games[0].status = 'waiting'
+      return realRpc(name, args)
+    }
+    const rec = recordWrites(db)
+    expect(await removeUnoPlayer(db.supabase, 'G', 'A', 'A')).toEqual({ error: null })
+    expect(rec.rpcs.map((c) => c.name)).toEqual(['complete_uno_departure', 'remove_uno_lobby_seat'])
+    // the seat really left (through the lobby function), it was not just reported as done
+    expect(t.players.map((p) => p.id)).not.toContain('A')
+  })
+
   it('a marked leaver of a FINISHED round is cleaned up (completed)', async () => {
     const t = team()
     Object.assign(t.uno_sessions[0], { phase: 'finished', left_player_ids: ['A'] })
@@ -2110,6 +2140,35 @@ describe('finish write outcomes are three-state (landed / lost / failed)', () =>
     await processUnoPlay(db.supabase, 'G', 'A', 'A1')
     const finish = rec.rpcs.find((c) => c.name === 'finish_uno_session')
     expect(finish?.args.p_round).toMatchObject({ game_duration_seconds: 60 })
+  })
+
+  it('a move or finish whose session vanished after the read (Play Again cleared it) is a lost claim, never a server error', async () => {
+    const mk = () => {
+      const t = unoTables()
+      Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' })
+      return t
+    }
+    const t = mk()
+    let reads = 0
+    const db = makeDb(t, {
+      afterSessionRead: (tb) => {
+        if (tb === 'uno_sessions' && ++reads === 1) {
+          t.uno_sessions = []
+          t.uno_player_hands = []
+        }
+      },
+    })
+    expect(await processUnoPass(db.supabase, 'G', 'A')).toEqual({ skipped: true })
+    // the finish RPC answering invalid/session_missing is the same lost claim
+    const fin = mk()
+    const finDb = makeDb(fin)
+    const realRpc = finDb.supabase.rpc.bind(finDb.supabase)
+    finDb.supabase.rpc = (name: string, args: Record<string, unknown>) =>
+      name === 'finish_uno_session'
+        ? Promise.resolve({ data: { status: 'invalid', reason: 'session_missing', games_flipped: false }, error: null })
+        : realRpc(name, args)
+    const res = await finishExpiredUnoGame(finDb.supabase, { ...expiredGame, game_duration_seconds: 60 })
+    expect(res).toEqual({ won: false })
   })
 
   it('a database error inside a draw-path finish is an error, not skipped', async () => {

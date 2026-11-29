@@ -234,7 +234,7 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
         const marked = session && (session.left_player_ids as string[]).includes(String(args.p_player_id))
         if (!marked) return { data: { status: game.status === 'finished' ? 'none' : 'not_published' }, error: null }
         // like the SQL: a marker identifies its round only while the game is the PUBLISHED (finished) one - checked first
-        if (game.status !== 'finished') return { data: { status: 'not_published' }, error: null }
+        if (!['finished', 'active'].includes(game.status)) return { data: { status: 'not_published' }, error: null }
         if (state.pending) return { data: { status: 'bookkeeping_pending' }, error: null }
         return { data: { status: 'completed' }, error: null }
       },
@@ -288,15 +288,13 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
     ).toEqual({ error: 'The game changed — please try again.', status: 409 })
   })
 
-  it('a marked departure of a LIVE round is not published: a retryable conflict, nothing is deleted', async () => {
+  it('a marked departure of a RUNNING round is completed; in a reopened lobby (waiting) it is a retryable conflict and nothing is deleted', async () => {
     const live = build({ phase: 'playing', left_player_ids: ['a'] }, { status: 'active', pending: false })
-    expect(await completePendingFinishedLeave(live.client, 'uno', 'G', 'a', 'Ann')).toMatchObject({ status: 409 })
-    // even with bookkeeping owed the status check comes first
-    const livePending = build({ phase: 'playing', left_player_ids: ['a'] }, { status: 'active', pending: true })
-    expect(await completePendingFinishedLeave(livePending.client, 'uno', 'G', 'a', 'Ann')).toMatchObject({
-      status: 409,
-    })
-    expect(livePending.calls.map((c) => c.name)).toEqual(['complete_uno_departure'])
+    expect(await completePendingFinishedLeave(live.client, 'uno', 'G', 'a', 'Ann')).toEqual({ error: null })
+    // the status check comes before the bookkeeping check
+    const lobby = build({ phase: 'finished', left_player_ids: ['a'] }, { status: 'waiting', pending: true })
+    expect(await completePendingFinishedLeave(lobby.client, 'uno', 'G', 'a', 'Ann')).toMatchObject({ status: 409 })
+    expect(lobby.calls.map((c) => c.name)).toEqual(['complete_uno_departure'])
   })
 
   it('owed bookkeeping: the rows are kept; once the bookkeeping is run the same marked seat is deleted', async () => {

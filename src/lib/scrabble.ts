@@ -436,9 +436,12 @@ async function persistSession(
     p_state_writes: stateWrites ?? [],
   })
   if (error) return { won: false, error: internalErrorMessage('scrabble', error) }
-  const status = (data as { status?: string } | null)?.status
+  const outcome = data as { status?: string; reason?: string } | null
+  const status = outcome?.status
   if (status === 'applied') return { won: true }
   if (status === 'lost') return { won: false }
+  // the session that supplied the version no longer exists (Play Again cleared it): the claim was lost, not a server error
+  if (status === 'invalid' && outcome?.reason === 'session_missing') return { won: false }
   return {
     won: false,
     error: internalErrorMessage('scrabble', `apply_scrabble_move answered ${status ?? 'nothing'}`),
@@ -1301,7 +1304,9 @@ async function removeScrabblePlayerOnce(
     })
     if (leaveError) return { error: internalErrorMessage('scrabble', leaveError) }
     const leftOutcome = (left ?? {}) as { status?: string; reason?: string }
-    if (leftOutcome.status === 'lost') return 'retry'
+    // a session that vanished after our read (the round was reset) is a lost claim: decide the seat again from the current rows
+    if (leftOutcome.status === 'lost' || (leftOutcome.status === 'invalid' && leftOutcome.reason === 'session_missing'))
+      return 'retry'
     // `waiting`: an old deal under a game that never activated is a lobby, not a live round
     if (leftOutcome.status === 'waiting') return removeScrabbleLobbySeat(supabase, gameId, playerId)
     // the game was ended otherwise (Admin End) while this leave was pending: the result is published, the seat is kept

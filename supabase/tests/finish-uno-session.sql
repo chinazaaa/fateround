@@ -469,16 +469,18 @@ begin
   perform pg_temp.assert_eq('6h unmarked rows untouched', (select count(*) from public.players where id = pg_temp.pid(172)), 1::bigint);
   perform pg_temp.assert_eq('6h unknown game', public.complete_uno_departure('NOPE', pg_temp.pid(171))->>'status', 'none');
   perform pg_temp.assert_eq('6h unknown game reason', public.complete_uno_departure('NOPE', pg_temp.pid(171))->>'reason', 'game_missing');
-  -- a marker identifies its round only while that round is the PUBLISHED one: on a live round (or a reopened lobby) nothing is deleted
+  -- a marker identifies its round while it is the PUBLISHED or the RUNNING one; in a reopened lobby (`waiting`: the marked session is kept
+  -- until the next deal) the seat may already be a lobby seat and is never deleted here
   update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(172)::text) where game_id = 'GUH';
-  update public.games set status = 'active' where id = 'GUH';
-  perform pg_temp.assert_eq('6h marked on a live round', public.complete_uno_departure('GUH', pg_temp.pid(172))->>'status', 'not_published');
   update public.games set status = 'waiting' where id = 'GUH';
   perform pg_temp.assert_eq('6h marked in a reopened lobby', public.complete_uno_departure('GUH', pg_temp.pid(172))->>'status', 'not_published');
-  perform pg_temp.assert_eq('6h live / reopened: the seat is kept', (select count(*) from public.players where id = pg_temp.pid(172)), 1::bigint);
+  perform pg_temp.assert_eq('6h reopened lobby: the seat is kept', (select count(*) from public.players where id = pg_temp.pid(172)), 1::bigint);
+  -- a departure committed in the running round whose cleanup failed is completed by the repeat leave (the seat still belongs to the round)
+  update public.games set status = 'active' where id = 'GUH';
+  perform pg_temp.assert_eq('6h marked on a running round', public.complete_uno_departure('GUH', pg_temp.pid(172))->>'status', 'completed');
+  perform pg_temp.assert_eq('6h running round: the seat is gone', (select count(*) from public.players where id = pg_temp.pid(172)), 0::bigint);
+  perform pg_temp.assert_eq('6h running round: repeat is idempotent', public.complete_uno_departure('GUH', pg_temp.pid(172))->>'status', 'already_removed');
   update public.games set status = 'finished' where id = 'GUH';
-  delete from public.uno_player_hands where player_id = pg_temp.pid(172);
-  delete from public.players where id = pg_temp.pid(172);
   update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(171)::text), phase = 'finished' where game_id = 'GUH';
   v_out := public.complete_uno_departure('GUH', pg_temp.pid(171));
   perform pg_temp.assert_eq('6h completed', v_out->>'status', 'completed');
@@ -494,8 +496,9 @@ begin
   alter table public.players enable trigger players_seat_only_while_waiting;
   insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUH', pg_temp.pid(171), '[{"id":"new"}]', 0);
   update public.uno_sessions set left_player_ids = '[]'::jsonb, phase = 'finished' where game_id = 'GUH';
-  update public.games set status = 'active' where id = 'GUH';
-  perform pg_temp.assert_eq('6h replaced round', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'not_published');
+  update public.games set status = 'finished' where id = 'GUH';
+  -- the PUBLISHED replacement round carries no marker for this player: nothing of its new seat or hand is touched
+  perform pg_temp.assert_eq('6h replaced round', public.complete_uno_departure('GUH', pg_temp.pid(171))->>'status', 'none');
   perform pg_temp.assert_eq('6h replaced round: the new seat and hand remain', ((select count(*) from public.players where id = pg_temp.pid(171)),
     (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(171)))::text, '(1,1)');
   update public.games set status = 'finished' where id = 'GUH';
@@ -939,12 +942,25 @@ end $$;
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXS2', 70, false);
+  v_cur timestamptz;
 begin
   create function pg_temp.boom() returns trigger language plpgsql as $f$ begin raise exception 'stats write failed'; end $f$;
   create trigger boom before update of stats on public.uno_player_hands for each row execute function pg_temp.boom();
   perform pg_temp.assert_eq('6s call still applied', public.apply_uno_move('GXS2', v_v, '{"uno_called":true}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(701), 'stats', '{"k":1}'::jsonb)))->>'status', 'applied');
   perform pg_temp.assert_eq('6s the call landed', (pg_temp.sess('GXS2')).uno_called, true);
+  -- a write that CHANGES CARDS is not best-effort: the injected error reaches the caller and the whole move rolls back
+  v_cur := (pg_temp.sess('GXS2')).updated_at;
+  begin
+    perform public.apply_uno_move('GXS2', v_cur, '{"status_message":"moved"}'::jsonb,
+      jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(701), 'cards', '[]'::jsonb, 'stats', '{"k":2}'::jsonb)));
+    raise exception 'FAIL 6s: a failed card write was swallowed';
+  exception when raise_exception then
+    if sqlerrm like 'FAIL%' then raise; end if;
+    perform pg_temp.assert_eq('6s the injected error reaches the caller', sqlerrm, 'stats write failed');
+  end;
+  perform pg_temp.assert_eq('6s version and hand unchanged', ((pg_temp.sess('GXS2')).updated_at = v_cur, (pg_temp.sess('GXS2')).status_message,
+    pg_temp.hand('GXS2', 70, 1))::text, '(t,playing,"[{""id"": ""a1""}]")');
   drop trigger boom on public.uno_player_hands;
 end $$;
 
@@ -958,6 +974,25 @@ begin
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(712)::text, pg_temp.pid(713)::text)))->>'reason', 'seat_not_removed');
   perform pg_temp.assert_eq('6t own marker', public.leave_uno_seat('GXT2', pg_temp.pid(712), v_v,
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(712)::text)))->>'status', 'left');
+end $$;
+
+-- 6u. A finishing leave: an ordinary round compacts the rotation, a TEAM-UP round keeps the leaver's seat in it (team membership is
+--     seat parity, and the published result's teams are read from that rotation) - the leaver stays marked, the rows go.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXU1', 72, false);
+  v_w timestamptz := pg_temp.mk('GXU2', 73, false);
+begin
+  perform public.finish_uno_session('GXU1', v_v, '{"status_message":"C left"}'::jsonb, '[]'::jsonb, null, null, pg_temp.pid(723));
+  perform pg_temp.assert_eq('6u ordinary: rotation compacts', (pg_temp.sess('GXU1')).turn_order, array[pg_temp.pid(721), pg_temp.pid(722)]);
+  update public.games set uno_team_mode = true where id = 'GXU2';
+  perform public.finish_uno_session('GXU2', v_w, jsonb_build_object('status_message', 'C left', 'left_player_ids', jsonb_build_array(pg_temp.pid(733)::text)),
+    '[]'::jsonb, null, null, pg_temp.pid(733));
+  perform pg_temp.assert_eq('6u team-up: the seat stays in the rotation', (pg_temp.sess('GXU2')).turn_order,
+    array[pg_temp.pid(731), pg_temp.pid(732), pg_temp.pid(733)]);
+  perform pg_temp.assert_eq('6u team-up: still marked', (pg_temp.sess('GXU2')).left_player_ids, jsonb_build_array(pg_temp.pid(733)::text));
+  perform pg_temp.assert_eq('6u team-up: rows deleted', ((select count(*) from public.players where id = pg_temp.pid(733)),
+    (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(733)))::text, '(0,0)');
 end $$;
 
 select pg_temp.assert_eq('priv departure anon', has_function_privilege('anon', 'public.complete_uno_departure(text, uuid)', 'execute'), false);

@@ -189,6 +189,10 @@ begin
   perform pg_temp.assert_eq('6c nothing written', (pg_temp.sess('GSB')).phase, 'playing');
   perform pg_temp.assert_eq('6c game active', (pg_temp.g('GSB')).status, 'active');
   perform pg_temp.assert_eq('6c other game untouched', (pg_temp.sess('GSC')).phase, 'playing');
+  -- the foreign rows the rejected batches named are untouched too: score, state row and seat
+  perform pg_temp.assert_eq('6c foreign rows untouched', ((pg_temp.st('GSC', 11, 1)).score,
+    (select count(*) from public.scrabble_player_state where player_id = pg_temp.pid(111)),
+    (select count(*) from public.players where id = pg_temp.pid(111)))::text, '(10,1,1)');
 end $$;
 
 -- 6d. Round identity: a finish decided about another round is lost; a replayed (waiting) game is never re-finished.

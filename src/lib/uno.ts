@@ -1473,9 +1473,12 @@ async function persistSession(
     p_spectator_ids: writes?.spectatorIds?.length ? writes.spectatorIds : null,
   })
   if (error) return { won: false, error: internalErrorMessage('uno', error) }
-  const status = (data as { status?: string; reason?: string } | null)?.status
+  const outcome = data as { status?: string; reason?: string } | null
+  const status = outcome?.status
   if (status === 'applied') return { won: true }
   if (status === 'lost') return { won: false }
+  // the session that supplied the version no longer exists (Play Again cleared it): the claim was lost, not a server error
+  if (status === 'invalid' && outcome?.reason === 'session_missing') return { won: false }
   return { won: false, error: internalErrorMessage('uno', `apply_uno_move answered ${status ?? 'nothing'}`) }
 }
 
@@ -3780,7 +3783,9 @@ async function leaveUnoSeat(
   })
   if (error) return { error: internalErrorMessage('uno', error) }
   const outcome = (data ?? {}) as { status?: string; reason?: string }
-  if (outcome.status === 'lost') return 'retry'
+  // a session that vanished after our read (the round was reset) is a lost claim: decide the seat again from the current rows
+  if (outcome.status === 'lost' || (outcome.status === 'invalid' && outcome.reason === 'session_missing'))
+    return 'retry'
   // `waiting`: an old deal under a game that never activated is a lobby, not a live round
   if (outcome.status === 'waiting') return removeUnoLobbySeat(supabase, gameId, playerId)
   // the game was ended otherwise (Admin End) while this leave was pending: the result is published, the seat is kept
@@ -3846,7 +3851,10 @@ async function removeUnoPlayerOnce(
         })
         if (departureError) return { error: internalErrorMessage('uno', departureError) }
         const departureStatus = (departure as { status?: string } | null)?.status
-        if (departureStatus === 'completed') return { error: null }
+        if (departureStatus === 'completed' || departureStatus === 'already_removed') return { error: null }
+        // the marked round is no longer the published / running one (the lobby was reopened): the seat is an ordinary LOBBY seat
+        // now, which the locked lobby function removes (never this stale cleanup)
+        if (departureStatus === 'not_published') return removeUnoLobbySeat(supabase, gameId, playerId)
         // the finished round's bookkeeping still reads this seat's rows: run it and decide again (an error is an error)
         if (departureStatus === 'bookkeeping_pending') {
           const recovered = await recoverOwedBookkeeping(supabase, gameId)
@@ -3855,16 +3863,9 @@ async function removeUnoPlayerOnce(
           }
           return 'retry'
         }
-        // `none`: nothing was deleted. That is fine while the SAME round still carries the marker (the cleanup is pending
-        // until the round ends); but if the session no longer carries it (a finish and a rematch replaced the round) and
-        // the leaver's row is still there, the leave did NOT happen: decide again from the current rows.
-        const { data: again, error: againError } = await supabase
-          .from('uno_sessions')
-          .select('left_player_ids, turn_order')
-          .eq('game_id', gameId)
-          .maybeSingle()
-        if (againError) return { error: internalErrorMessage('uno', againError) }
-        if (again && unoLeftPlayerIds(again as UnoSession).includes(playerId)) return { error: null }
+        // `none`: nothing was deleted (the session no longer carries the marker: a finish and a rematch replaced the round). A
+        // marker is never taken as proof that the seat is gone: only an ABSENT seat is a completed leave, a seat that is still
+        // there means the leave did NOT happen and is decided again from the current rows.
         const { data: seat, error: seatError } = await supabase
           .from('players')
           .select('id')

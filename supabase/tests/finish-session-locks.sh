@@ -280,7 +280,7 @@ reap "$W1" "case D first backend"
 # ---- Case F: a live leave racing a finish -------------------------------------------------------------------
 CASE=F
 # leave_scrabble_seat() claims the session under the same lock as the finish. F finishes the round and keeps its
-# transaction open; W is a live leave claimed against the SAME version. W must wait and then answer `lost`: the
+# transaction open; W is a live leave claimed against the SAME version. W must wait and then answer `retained`: the
 # published result keeps the seat AND its rows (the old shape deleted the rows after the claim, whatever happened).
 psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('FINLF$S', 'lock test F', 'tok-finlf$S', 'scrabble', 'waiting');
@@ -305,8 +305,9 @@ open_gate
 wait_for "the live leave answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_F" "case F"
 reap "$W1" "case F first backend"
-# the finish committed the round AND the games row: the leave is answered `retained` (the game is finished) or `lost` (a stale version)
-case "$(cat "$OUT_F")" in retained|lost) ;; *) fail "case F: expected the live leave to be 'retained' or 'lost', got '$(cat "$OUT_F")'" ;; esac
+# the finish committed the round AND the games row: the leave checks the locked game status BEFORE the session version, so it is
+# answered `retained` (never `lost`: that would make the app retry instead of reporting the retained seat)
+[ "$(cat "$OUT_F")" = "retained" ] || fail "case F: expected the live leave to be 'retained', got '$(cat "$OUT_F")'"
 [ "$(psqlq -c "select (select count(*) from public.players where game_id = 'FINLF$S') || '/' || (select count(*) from public.scrabble_player_state where game_id = 'FINLF$S')")" = "2/2" ] || fail "case F: the leave deleted rows of the finished round"
 # the published result itself is preserved (the finish committed: game and session finished, P11's score written)
 [ "$(psqlq -c "select (select status from public.games where id = 'FINLF$S') || '/' || (select phase from public.scrabble_sessions where game_id = 'FINLF$S') || '/' || (select score from public.scrabble_player_state where game_id = 'FINLF$S' and player_id = '$P11')")" = "finished/finished/7" ] || fail "case F: the published result (finished game and session, P11 score 7) was not preserved"

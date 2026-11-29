@@ -89,12 +89,27 @@ describe('POST /api/games/[code]/start — a start that activates in the databas
   it.each([
     ['scrabble', initializeScrabbleGame],
     ['uno', initializeUnoGame],
-  ])('%s: a refused deal (another start won) is reported and nothing is written', async (type, init) => {
+  ])(
+    '%s: a refused deal (another start won) is the real initializer result: a 409 and nothing is written',
+    async (type, init) => {
+      game = gameRow({ status: 'waiting', game_type: type })
+      // both initializers answer not_waiting as a retryable conflict
+      init.mockResolvedValue({ error: 'Game already in progress', conflict: true })
+      const res = await post()
+      expect(res.status).toBe(409)
+      await expect(res.json()).resolves.toEqual({ error: 'Game already in progress' })
+      expect(gameWrites).toEqual([])
+    }
+  )
+
+  it.each([
+    ['scrabble', initializeScrabbleGame],
+    ['uno', initializeUnoGame],
+  ])('%s: a generic initializer failure (no conflict flag) stays a 500', async (type, init) => {
     game = gameRow({ status: 'waiting', game_type: type })
-    init.mockResolvedValue({ error: 'Game already in progress' })
+    init.mockResolvedValue({ error: 'Something went wrong' })
     const res = await post()
     expect(res.status).toBe(500)
-    await expect(res.json()).resolves.toEqual({ error: 'Game already in progress' })
     expect(gameWrites).toEqual([])
   })
 
