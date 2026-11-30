@@ -173,6 +173,10 @@ describe('initializeScrabbleGame — one transactional deal', () => {
     const { supabase, rpcCalls } = makeMockSupabase({ status: 'started' })
     await initializeScrabbleGame(supabase, 'GAME1', ['A', 'B'])
     expect(rpcCalls[0].args).toHaveProperty('p_sessions_played')
+    // the counter of the snapshot that AUTHORIZED the start wins over whatever the settings read sees (a lobby reopened meanwhile)
+    const authorized = makeMockSupabase({ status: 'started' })
+    await initializeScrabbleGame(authorized.supabase, 'GAME1', ['A', 'B'], { sessionsPlayed: 7 })
+    expect(authorized.rpcCalls[0].args.p_sessions_played).toBe(7)
     const changed = makeMockSupabase({ status: 'round_changed' })
     expect(await initializeScrabbleGame(changed.supabase, 'GAME1', ['A', 'B'])).toEqual({
       error: 'The game changed — please start again.',

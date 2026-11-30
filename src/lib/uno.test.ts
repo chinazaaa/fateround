@@ -790,6 +790,9 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       if (sess.phase === 'finished' || sess.updated_at !== args.p_expected_updated_at) {
         return Promise.resolve({ data: { status: 'lost' }, error: null })
       }
+      // a move applies only to an ACTIVE game (Admin End leaves the session row and its version untouched)
+      const moveGame = (tables.games ?? []).find((g) => g.id === args.p_game_id)
+      if (moveGame && moveGame.status !== 'active') return Promise.resolve({ data: { status: 'lost' }, error: null })
       Object.assign(sess, args.p_session_patch as Row, { updated_at: `${String(sess.updated_at)}+m` })
       for (const w of args.p_hand_writes as Row[]) {
         const row = (tables.uno_player_hands ?? []).find(
@@ -849,6 +852,7 @@ function challengeWorld(aHand: UnoCard[], bHand: UnoCard[]) {
         uno_stacking: false,
         uno_multi_play_mode: 'off',
         uno_team_mode: false,
+        status: 'active',
       },
     ],
     players: [
@@ -864,6 +868,18 @@ const handOf = (tables: Record<string, Row[]>, id: string) =>
 const sess = (tables: Record<string, Row[]>) => tables.uno_sessions[0] as unknown as UnoSession
 
 describe('processUnoChallenge (turn + hands)', () => {
+  it('a challenge against a game that was ended otherwise (finished) leaves the hands and the session untouched', async () => {
+    const { tables, supabase } = challengeWorld(
+      [card({ id: 'r5', color: 'red', kind: 'number', value: 5 })],
+      [card({ id: 'b2', color: 'blue', kind: 'number', value: 2 })]
+    )
+    tables.games[0].status = 'finished'
+    const before = JSON.stringify([tables.uno_player_hands, tables.uno_sessions])
+    const out = await processUnoChallenge(supabase, 'G', 'B', true)
+    expect(out).toMatchObject({ skipped: true })
+    expect(JSON.stringify([tables.uno_player_hands, tables.uno_sessions])).toBe(before)
+  })
+
   it('challenge SUCCEEDS (bluff caught): WD4 player draws 4, challenger keeps the turn', async () => {
     // A illegally held a red card → guilty.
     const { tables, supabase } = challengeWorld(
@@ -978,6 +994,7 @@ describe('High Stakes stacking (server flow)', () => {
           uno_jump_in: false,
           uno_mode: 'no_mercy',
           uno_no_mercy_win: 'first_out',
+          status: 'active',
         },
       ],
       players: [

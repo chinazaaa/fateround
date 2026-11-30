@@ -65,6 +65,21 @@ $fn$;
 revoke execute on function public.session_payload_nulls_required_column(text, jsonb) from public, anon, authenticated;
 grant execute on function public.session_payload_nulls_required_column(text, jsonb) to service_role;
 
+-- A hand is an array of card OBJECTS that each carry a string id: `[null]` or `[1]` stores fine and breaks the next card lookup.
+create or replace function public.uno_cards_malformed(p_cards jsonb)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $fn$
+  select case when jsonb_typeof(p_cards) = 'array' then
+    exists (select 1 from jsonb_array_elements(p_cards) c where jsonb_typeof(c) is distinct from 'object' or jsonb_typeof(c->'id') is distinct from 'string')
+  else false end
+$fn$;
+
+revoke execute on function public.uno_cards_malformed(jsonb) from public, anon, authenticated;
+grant execute on function public.uno_cards_malformed(jsonb) to service_role;
+
 -- A jsonb column holds ONE shape (an array of tiles / cards, an object): a number or a string stored there converts fine and only
 -- breaks the next move that spreads it. The functions reject a mistyped value as `invalid` before writing.
 create or replace function public.session_json_shapes_ok(p_table text, p_payload jsonb)
@@ -86,29 +101,14 @@ as $fn$
             else false end)
         and (not (p_payload ? 'last_move') or jsonb_typeof(p_payload->'last_move') in ('object', 'null'))
       when 'uno_sessions' then
-        (not (p_payload ? 'draw_pile') or jsonb_typeof(p_payload->'draw_pile') = 'array')
-        and (not (p_payload ? 'discard_pile') or jsonb_typeof(p_payload->'discard_pile') = 'array')
+        (not (p_payload ? 'draw_pile') or (jsonb_typeof(p_payload->'draw_pile') = 'array' and not public.uno_cards_malformed(p_payload->'draw_pile')))
+        and (not (p_payload ? 'discard_pile') or (jsonb_typeof(p_payload->'discard_pile') = 'array' and not public.uno_cards_malformed(p_payload->'discard_pile')))
         and (not (p_payload ? 'left_player_ids') or jsonb_typeof(p_payload->'left_player_ids') = 'array')
         and (not (p_payload ? 'last_play_cards') or jsonb_typeof(p_payload->'last_play_cards') in ('array', 'null'))
         and (not (p_payload ? 'top_card') or jsonb_typeof(p_payload->'top_card') in ('object', 'null'))
       else true end)
   end
 $fn$;
-
--- A hand is an array of card OBJECTS that each carry a string id: `[null]` or `[1]` stores fine and breaks the next card lookup.
-create or replace function public.uno_cards_malformed(p_cards jsonb)
-returns boolean
-language sql
-immutable
-set search_path = public, pg_temp
-as $fn$
-  select case when jsonb_typeof(p_cards) = 'array' then
-    exists (select 1 from jsonb_array_elements(p_cards) c where jsonb_typeof(c) is distinct from 'object' or jsonb_typeof(c->'id') is distinct from 'string')
-  else false end
-$fn$;
-
-revoke execute on function public.uno_cards_malformed(jsonb) from public, anon, authenticated;
-grant execute on function public.uno_cards_malformed(jsonb) to service_role;
 
 revoke execute on function public.session_json_shapes_ok(text, jsonb) from public, anon, authenticated;
 grant execute on function public.session_json_shapes_ok(text, jsonb) to service_role;
@@ -246,6 +246,7 @@ begin
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'uno_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
        );
   if v_bad is not null then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad, 'games_flipped', false);
@@ -338,6 +339,22 @@ begin
      and coalesce(v_game.uno_team_mode, false) and coalesce(v_game.uno_mode, 'classic') <> 'no_mercy'
      and p_session_patch ? 'turn_order'
      and (jsonb_populate_record(v_session, p_session_patch)).turn_order is distinct from v_session.turn_order then
+    return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed', 'games_flipped', false);
+  end if;
+
+  -- ...and its departure markers are exactly the locked ones plus the departing seat's own (the same rule as leave_uno_seat): a marker
+  -- for any other seat would let the later cleanup delete a retained seat, a dropped marker would orphan an earlier departure.
+  if p_remove_player_id is not null
+     and coalesce(v_game.uno_team_mode, false) and coalesce(v_game.uno_mode, 'classic') <> 'no_mercy'
+     and p_session_patch ? 'left_player_ids'
+     and (
+       not (p_session_patch->'left_player_ids' ? p_remove_player_id::text)
+       or not (p_session_patch->'left_player_ids' @> coalesce(v_session.left_player_ids, '[]'::jsonb))
+       or exists (
+         select 1 from jsonb_array_elements_text(p_session_patch->'left_player_ids') m
+         where m <> p_remove_player_id::text and not (coalesce(v_session.left_player_ids, '[]'::jsonb) ? m)
+       )
+     ) then
     return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed', 'games_flipped', false);
   end if;
 
@@ -462,6 +479,7 @@ begin
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'uno_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
        );
   if v_bad is not null then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad);
@@ -486,7 +504,8 @@ begin
   -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on
   v_next := jsonb_populate_record(v_session, p_session_patch);
   if v_next.current_turn_index is null or v_next.current_turn_index < 0
-     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0) then
+     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0)
+     or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
   if p_session_patch->>'phase' = 'finished' then
@@ -693,6 +712,7 @@ begin
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'uno_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
        );
   if v_bad is not null then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad);
@@ -719,7 +739,8 @@ begin
   -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on
   v_next := jsonb_populate_record(v_session, p_session_patch);
   if v_next.current_turn_index is null or v_next.current_turn_index < 0
-     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0) then
+     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0)
+     or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
 
@@ -751,6 +772,9 @@ begin
     end if;
   elsif p_player_id = any (v_next.turn_order) then
     return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed');
+  elsif v_next.turn_order is distinct from array_remove(v_session.turn_order, p_player_id) then
+    -- every OTHER seat keeps its place, once, in order: a seat dropped from the rotation would keep its rows but never get a turn
+    return jsonb_build_object('status', 'invalid', 'reason', 'rotation_changed');
   end if;
 
   select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;
@@ -920,6 +944,7 @@ begin
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'uno_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
        );
   if v_bad is not null then
     return jsonb_build_object('status', 'invalid', 'reason', 'session_column: ' || v_bad);

@@ -1119,6 +1119,42 @@ begin
     null, null, 4)->>'status', 'started');
 end $$;
 
+-- 6z. Writable columns only, card elements in the piles, a rotation without NULL seats, an ordinary leave keeps every other seat,
+--     and a Team-Up finishing leave marks exactly the locked departures plus its own.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXZ1', 88, false);
+  v_w timestamptz := pg_temp.mk('GXZ2', 89, false);
+  v_x timestamptz := pg_temp.mk('GXZ3', 90, false);
+begin
+  perform pg_temp.assert_eq('6z generated column', public.apply_uno_move('GXZ1', v_v, '{"draw_count":3}'::jsonb, '[]'::jsonb)->>'reason', 'patch_column: draw_count');
+  perform pg_temp.assert_eq('6z generated column (finish)', public.finish_uno_session('GXZ1', v_v, '{"discard_count":3}'::jsonb, '[]'::jsonb)->>'reason', 'patch_column: discard_count');
+  perform pg_temp.assert_eq('6z pile with a null card', public.apply_uno_move('GXZ1', v_v, '{"draw_pile":[null]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6z discard pile with a scalar', public.apply_uno_move('GXZ1', v_v, '{"discard_pile":[1]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6z valid and empty piles', public.apply_uno_move('GXZ1', v_v, '{"draw_pile":[{"id":"p"}],"discard_pile":[]}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6z null rotation seat', public.apply_uno_move('GXZ1', (pg_temp.sess('GXZ1')).updated_at, '{"turn_order":[null]}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
+  perform pg_temp.assert_eq('6z ordinary leave drops another seat from the rotation', public.leave_uno_seat('GXZ2', pg_temp.pid(893), v_w,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(891))))->>'reason', 'rotation_changed');
+  perform pg_temp.assert_eq('6z ordinary leave reorders', public.leave_uno_seat('GXZ2', pg_temp.pid(893), v_w,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(892), pg_temp.pid(891))))->>'reason', 'rotation_changed');
+  perform pg_temp.assert_eq('6z ordinary leave keeping the others', public.leave_uno_seat('GXZ2', pg_temp.pid(893), v_w,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(891), pg_temp.pid(892))))->>'status', 'left');
+  -- Team-Up finishing leave: A already left, C leaves: markers [A, C] only
+  update public.games set uno_team_mode = true where id = 'GXZ3';
+  update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(901)::text) where game_id = 'GXZ3';
+  v_x := (pg_temp.sess('GXZ3')).updated_at;
+  perform pg_temp.assert_eq('6z team-up finish: a marker for another seat', public.finish_uno_session('GXZ3', v_x,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(901)::text, pg_temp.pid(903)::text, pg_temp.pid(902)::text)),
+    '[]'::jsonb, null, null, pg_temp.pid(903))->>'reason', 'seat_not_removed');
+  perform pg_temp.assert_eq('6z team-up finish: a dropped marker', public.finish_uno_session('GXZ3', v_x,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(903)::text)), '[]'::jsonb, null, null, pg_temp.pid(903))->>'reason', 'seat_not_removed');
+  perform pg_temp.assert_eq('6z team-up finish: the departing seat is not marked', public.finish_uno_session('GXZ3', v_x,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(901)::text)), '[]'::jsonb, null, null, pg_temp.pid(903))->>'reason', 'seat_not_removed');
+  perform pg_temp.assert_eq('6z team-up finish: nothing written', ((pg_temp.sess('GXZ3')).phase, (select count(*) from public.players where game_id = 'GXZ3'))::text, '(playing,3)');
+  perform pg_temp.assert_eq('6z team-up finish: the exact markers', public.finish_uno_session('GXZ3', v_x,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(901)::text, pg_temp.pid(903)::text)), '[]'::jsonb, null, null, pg_temp.pid(903))->>'status', 'finished');
+end $$;
+
 select pg_temp.assert_eq('priv departure anon', has_function_privilege('anon', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv departure authenticated', has_function_privilege('authenticated', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv departure service_role', has_function_privilege('service_role', 'public.complete_uno_departure(text, uuid)', 'execute'), true);

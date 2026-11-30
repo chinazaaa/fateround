@@ -118,6 +118,17 @@ describe('initializeUnoGame — one transactional start', () => {
     expect(rpcCalls[0].args).toMatchObject({ p_uno_mode: 'classic', p_team_mode: false })
   })
 
+  it('the deal is bound to the counter of the snapshot that authorized the start, not to a later settings read', async () => {
+    const { supabase, rpcCalls } = makeMock({})
+    await initializeUnoGame(supabase, 'G', ['A', 'B'], { sessionsPlayed: 7 })
+    expect(rpcCalls[0].args.p_sessions_played).toBe(7)
+    const mapped = makeMock({ outcome: { status: 'round_changed' } })
+    expect(await initializeUnoGame(mapped.supabase, 'G', ['A', 'B'], { sessionsPlayed: 7 })).toEqual({
+      error: 'The game changed — please start again.',
+      conflict: true,
+    })
+  })
+
   it('a seat whose player left the lobby is the same retryable roster conflict as a join (nothing was started)', async () => {
     // start_uno_game answers invalid/roster_changed when a well-formed player id no longer belongs to a seated player
     const { supabase } = makeMock({ outcome: { status: 'invalid', reason: 'roster_changed' } })

@@ -322,7 +322,8 @@ function rackValue(rack: string[], values: Record<string, number>): number {
  * (null) or do not mention it are sent as they are.
  */
 function splitTurnClock<T extends Record<string, unknown>>(patch: T): { patch: T; startTurnClock: boolean } {
-  const startTurnClock = typeof patch.turn_deadline_at === 'string' || typeof patch.turn_started_at === 'string'
+  // the presence of either timing key (even a null deadline of an untimed room) marks a turn HANDOFF, whatever timer value was read
+  const startTurnClock = patch.turn_deadline_at !== undefined || patch.turn_started_at !== undefined
   if (!startTurnClock) return { patch, startTurnClock }
   const rest: Record<string, unknown> = { ...patch }
   delete rest.turn_deadline_at
@@ -611,6 +612,8 @@ export async function initializeScrabbleGame(
   opts?: {
     /** The room deals only its expected members (tournament rooms): seated strangers are not part of the round. */
     partialRoster?: boolean
+    /** The lobby counter of the snapshot that AUTHORIZED this start: the deal is bound to it (a stale request is a conflict). */
+    sessionsPlayed?: number | null
   }
 ): Promise<{ error?: string; conflict?: boolean }> {
   if (playerIds.length < SCRABBLE_MIN_PLAYERS || playerIds.length > SCRABBLE_MAX_PLAYERS) {
@@ -676,7 +679,7 @@ export async function initializeScrabbleGame(
       p_require_full_roster: opts?.partialRoster !== true,
       // the lobby (round counter) this deal was built for: a stale request must not activate a lobby that was started, finished and
       // reopened since
-      p_sessions_played: settings.sessionsPlayed,
+      p_sessions_played: opts?.sessionsPlayed ?? settings.sessionsPlayed,
     },
     gameId
   )

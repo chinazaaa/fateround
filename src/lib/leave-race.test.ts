@@ -3335,6 +3335,21 @@ describe('every Uno finish site is one finish_uno_session call', () => {
     expect((mover.stats as Record<string, number> | undefined)?.uno_uno_calls ?? 0).toBe(0)
   })
 
+  it('a 0-rotation that leaves the MOVER on the single card records the inline call in the session AND the stats', async () => {
+    const t = going({ uno_zero_seven: true })
+    t.uno_sessions[0].top_card = num('top', 'red', 3)
+    t.uno_player_hands[0].cards = [num('A0', 'red', 0), num('A2', 'blue', 9), num('A3', 'blue', 8)]
+    t.uno_player_hands[1].cards = [num('B1', 'blue', 1), num('B2', 'blue', 2)]
+    t.uno_player_hands[2].cards = [num('C1', 'blue', 4), num('C2', 'blue', 5)]
+    t.uno_player_hands[3].cards = [num('D1', 'blue', 6)]
+    // rotation: A receives D's single card, so A owes (and has made) the call
+    expect(await processUnoPlay(makeDb(t).supabase, 'G', 'A', 'A0', true)).toEqual({})
+    expect((t.uno_player_hands[0].cards as unknown[]).length).toBe(1)
+    expect(t.uno_sessions[0].uno_pending_player).toBe('A')
+    expect(t.uno_sessions[0].uno_called).toBe(true)
+    expect((t.uno_player_hands[0].stats as Record<string, number> | undefined)?.uno_uno_calls).toBe(1)
+  })
+
   it('a marked Team-Up leaver (still in turn_order, legacy hand row) cannot jump in', async () => {
     const mk = (marked: boolean) => {
       const t = going({ uno_jump_in: true })
@@ -3889,6 +3904,23 @@ describe('round identity and mover writes around a finish', () => {
       } as unknown as Parameters<typeof finishExpiredUnoGame>[1]
     )
     expect(liveRes.error).toBe(INTERNAL_ERROR_MESSAGE)
+  })
+
+  it('an untimed read still marks the handoff: the database decides the deadline (a timer set after the read gets one)', async () => {
+    const t = scrabbleTables()
+    t.games[0].timer_seconds = 0
+    Object.assign(t.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({})
+    const move = rec.rpcs.find((c) => c.name === 'apply_scrabble_move')!
+    expect(move.args.p_start_turn_clock).toBe(true)
+    const u = unoTables()
+    Object.assign(u.uno_sessions[0], { drawn_card_id: 'A1' })
+    const udb = makeDb(u)
+    const urec = recordWrites(udb)
+    expect(await processUnoPass(udb.supabase, 'G', 'A')).toEqual({})
+    expect(urec.rpcs.find((c) => c.name === 'apply_uno_move')!.args.p_restart_turn_timer).toBe(true)
   })
 
   it('an UNO move asks the database to restart the turn timer; an explicit null deadline or a kept deadline is left alone', async () => {

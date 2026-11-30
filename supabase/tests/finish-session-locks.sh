@@ -36,7 +36,9 @@ GATE=$((100000 + RANDOM))
 # Every database call is bounded: finite connect, statement and lock timeouts, so a conflicting lock held by some other
 # transaction (on startup, on exit, or in a poll) fails the call instead of hanging CI. (The gate worker and the case
 # workers are separate psql processes by design: their waits are exactly what the cases observe.)
-psqlq() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_timeout=30000" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
+# EVERY psql call also has an EXTERNAL deadline (timeout): a connection string that carries its own options (keyword / value form,
+# percent-encoded names) could disable the server-side timeouts, but it can never make a client wait forever.
+psqlq() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_timeout=30000" timeout -k 5 60 psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
 # The background clients (the gate and the case workers) are separate psql processes by design, but they are bounded too:
 # a finite connect deadline, a statement / lock deadline long enough for the intended gate wait (the gate itself sleeps at
 # most 120s), and their LOCAL pids are tracked so the exit handler can stop and reap them even when no backend of theirs
@@ -44,7 +46,7 @@ psqlq() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_tim
 WORKERS=()
 # The worker name is set IN the session (before the case SQL): an `application_name` carried by the connection URI in $DB would
 # otherwise win over PGAPPNAME and the polls could never find the worker.
-psqlw() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=150000 -c lock_timeout=150000" exec psql "$DB" -X -q -c "set application_name = '${PGAPPNAME:-psqlw}'" "$@"; }
+psqlw() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=150000 -c lock_timeout=150000" exec timeout -k 5 200 psql "$DB" -X -q -c "set application_name = '${PGAPPNAME:-psqlw}'" "$@"; }
 track() { WORKERS+=("$1"); }
 
 cleanup() {

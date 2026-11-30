@@ -36,6 +36,8 @@ type StartGame = {
   troll_run_rounds?: number
   troll_run_time_limit?: number
   troll_run_world?: string
+  /** the lobby counter the start was authorized against (UNO / Scrabble bind their deal to it) */
+  sessions_played?: number | null
 }
 
 export interface StartSpec {
@@ -101,7 +103,8 @@ export const GAME_START_SPECS: Partial<Record<GameType, StartSpec>> = {
     minPlayers: UNO_MIN_PLAYERS,
     maxPlayers: UNO_MAX_PLAYERS,
     activates: true,
-    initialize: (admin, code, ids) => initializeUnoGame(admin, code, ids),
+    initialize: (admin, code, ids, game) =>
+      initializeUnoGame(admin, code, ids, { sessionsPlayed: game.sessions_played ?? 0 }),
   },
   ludo: {
     minPlayers: LUDO_MIN_PLAYERS,
@@ -154,7 +157,8 @@ export const GAME_START_SPECS: Partial<Record<GameType, StartSpec>> = {
     minPlayers: SCRABBLE_MIN_PLAYERS,
     maxPlayers: SCRABBLE_MAX_PLAYERS,
     activates: true,
-    initialize: (admin, code, ids) => initializeScrabbleGame(admin, code, ids),
+    initialize: (admin, code, ids, game) =>
+      initializeScrabbleGame(admin, code, ids, { sessionsPlayed: game.sessions_played ?? 0 }),
   },
   mafia: {
     minPlayers: MAFIA_MIN_PLAYERS,

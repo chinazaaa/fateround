@@ -954,8 +954,18 @@ declare
 begin
   perform pg_temp.assert_eq('6k3 move: index past the rotation', public.apply_scrabble_move('GZK1', v_v, '{"current_turn_index":3}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
   perform pg_temp.assert_eq('6k3 move: negative index', public.apply_scrabble_move('GZK1', v_v, '{"current_turn_index":-1}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
-  perform pg_temp.assert_eq('6k3 leave: rotation shortened under a kept index', public.leave_scrabble_seat('GZK1', pg_temp.pid(913), v_v,
-    jsonb_build_object('current_turn_index', 2, 'turn_order', jsonb_build_array(pg_temp.pid(911), pg_temp.pid(912))))->>'reason', 'turn_index');
+  -- the STORED index is the third seat; the leave patch does not mention it: the validator reads the merged session
+  update public.scrabble_sessions set current_turn_index = 2 where game_id = 'GZK1';
+  v_v := (pg_temp.sess('GZK1')).updated_at;
+  perform pg_temp.assert_eq('6k3 leave: rotation shortened under the STORED index', public.leave_scrabble_seat('GZK1', pg_temp.pid(913), v_v,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(911), pg_temp.pid(912))))->>'reason', 'turn_index');
+  perform pg_temp.assert_eq('6k3 leave: another seat dropped from the rotation', public.leave_scrabble_seat('GZK1', pg_temp.pid(913), v_v,
+    jsonb_build_object('current_turn_index', 0, 'turn_order', jsonb_build_array(pg_temp.pid(911), pg_temp.pid(911))))->>'reason', 'seat_order');
+  perform pg_temp.assert_eq('6k3 move: replacing the dealt rotation', public.apply_scrabble_move('GZK1', v_v,
+    jsonb_build_object('current_turn_index', 0, 'turn_order', jsonb_build_array(pg_temp.pid(999), pg_temp.pid(912), pg_temp.pid(913))), '[]'::jsonb)->>'reason', 'turn_order');
+  perform pg_temp.assert_eq('6k3 move: null rotation seat', public.apply_scrabble_move('GZK1', v_v, '{"turn_order":[null,null,null]}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
+  update public.scrabble_sessions set current_turn_index = 0 where game_id = 'GZK1';
+  v_v := (pg_temp.sess('GZK1')).updated_at;
   perform pg_temp.assert_eq('6k3 nothing written', (pg_temp.sess('GZK1')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6k3 an omitted index that still names a seat is fine', public.apply_scrabble_move('GZK1', v_v, '{"status_message":"ok"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   -- start bound to the lobby read (round counter)

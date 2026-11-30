@@ -342,7 +342,9 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     const res = await recoverFinishBookkeeping(supabase, 'GAME')
     expect(calls).toContain('fail_finish_bookkeeping') // the failed step counts...
     expect(calls).not.toContain('release_finish_bookkeeping') // ...it is not released as a renewal-only blip
-    expect(res.state).toBe('done') // and the cap (attempt 5) is reached, so Play Again is not blocked forever
+    // the cap (attempt 5) is reached: the failure is recorded and the marker dropped (Play Again is not blocked forever), and the
+    // renewal DATABASE error is still reported, so a start does not simply retry onto the next round
+    expect(res).toEqual({ state: 'error', error: 'blip' })
     expect(recordFacts).not.toHaveBeenCalled() // the run still stopped at the unprovable renewal
   })
 

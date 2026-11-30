@@ -234,7 +234,8 @@ export async function recoverFinishBookkeeping(
     console.error(
       `finish bookkeeping for game ${gameId} gave up after ${FINISH_BOOKKEEPING_MAX_ATTEMPTS} attempts; recorded in finish_bookkeeping_failures`
     )
-    return { state: 'done' }
+    // the attempt, the failure record and the marker cleanup stand; a renewal DATABASE error that also happened is still surfaced
+    return renewalFailed ? { state: 'error', error: renewalMessage } : { state: 'done' }
   }
   if (data === 'not_owner') return { state: 'held' }
   // the failed step is recorded (the attempt is charged); a renewal DATABASE error that also happened is surfaced, not hidden

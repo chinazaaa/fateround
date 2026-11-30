@@ -169,6 +169,7 @@ begin
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'scrabble_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
        );
   if v_bad is not null then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad, 'games_flipped', false);
@@ -344,6 +345,7 @@ begin
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'scrabble_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
        );
   if v_bad is not null then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad);
@@ -372,8 +374,13 @@ begin
   -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on
   v_next := jsonb_populate_record(v_session, p_session_patch);
   if v_next.current_turn_index is null or v_next.current_turn_index < 0
-     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0) then
+     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0)
+     or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
+  end if;
+  -- an ordinary move never replaces the dealt rotation (a leave and a start are the only writers of it)
+  if p_session_patch ? 'turn_order' and v_next.turn_order is distinct from v_session.turn_order then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_order');
   end if;
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
@@ -533,6 +540,7 @@ begin
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'scrabble_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
        );
   if v_bad is not null then
     return jsonb_build_object('status', 'invalid', 'reason', 'session_column: ' || v_bad);
@@ -815,6 +823,7 @@ begin
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'scrabble_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
        );
   if v_bad is not null then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad);
@@ -849,7 +858,8 @@ begin
   -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on
   v_next := jsonb_populate_record(v_session, p_session_patch);
   if v_next.current_turn_index is null or v_next.current_turn_index < 0
-     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0) then
+     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0)
+     or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
 
@@ -857,6 +867,10 @@ begin
   v_next := jsonb_populate_record(v_session, p_session_patch);
   if p_player_id = any (v_next.turn_order) then
     return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed');
+  end if;
+  -- every OTHER seat keeps its place, once, in order
+  if v_next.turn_order is distinct from array_remove(v_session.turn_order, p_player_id) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'seat_order');
   end if;
 
   select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;

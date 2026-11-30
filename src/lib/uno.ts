@@ -756,7 +756,11 @@ function drawStarter(deck: UnoCard[]): { top: UnoCard; rest: UnoCard[] } {
 export async function initializeUnoGame(
   supabase: SupabaseClient,
   gameId: string,
-  playerIds: string[]
+  playerIds: string[],
+  opts?: {
+    /** The lobby counter of the snapshot that AUTHORIZED this start: the deal is bound to it (a stale request is a conflict). */
+    sessionsPlayed?: number | null
+  }
 ): Promise<{ error?: string; conflict?: boolean }> {
   const { data: gameRow, error: gameError } = await supabase
     .from('games')
@@ -850,7 +854,7 @@ export async function initializeUnoGame(
       p_team_mode: teamMode,
       // the lobby (round counter) this deal was built for: a stale request must not activate a lobby that was started, finished
       // and reopened since
-      p_sessions_played: gameRow?.sessions_played ?? 0,
+      p_sessions_played: opts?.sessionsPlayed ?? gameRow?.sessions_played ?? 0,
     },
     gameId
   )
@@ -1471,7 +1475,9 @@ async function persistSession(
   // room, a finishing patch and a kept deadline (the UNO call) send no restart.
   const { turn_deadline_at: _callerDeadline, ...patchWithoutDeadline } = patch
   void _callerDeadline
-  const restartTurnTimer = !writes?.keepDeadline && patch.phase !== 'finished' && timerSeconds > 0
+  // the restart is requested for EVERY handoff, whatever timer value this request read: the function decides under the lock (a
+  // timer set to 60 after our read still gets its deadline; 0 stays null)
+  const restartTurnTimer = !writes?.keepDeadline && patch.phase !== 'finished'
   const deadline = writes?.keepDeadline || restartTurnTimer ? {} : { turn_deadline_at: null }
   patch = patchWithoutDeadline
   // EVERY move (also one without hand or spectator writes: a pass, a UNO call) goes through the locked function, so the active-game
@@ -1896,6 +1902,8 @@ export async function processUnoPlay(
   )
   const isSeven = rules.zeroSeven && card.kind === 'number' && card.value === 7 && !wentOut && sevenHasTarget
   let rotatedWrites: { playerId: string; cards: UnoCard[] }[] | null = null
+  // after a 0-rotation: the ONE seat that owes the UNO call (null: nobody). The session and the stats read the same owner.
+  let zeroCallOwner: string | null = null
 
   // Double Stack chain: any Draw card played onto a pending Draw penalty extends the running
   // chain; a fresh Draw starts a new chain at 1; a non-Draw play breaks any pending chain.
@@ -2038,13 +2046,15 @@ export async function processUnoPlay(
       // owe an "UNO" call. (Single field, so if the pass leaves several on one card only the
       // first is tracked.)
       const zeroPending = isZero ? (rotatedWrites?.find((w) => w.cards.length === 1)?.playerId ?? null) : null
+      zeroCallOwner = zeroPending
       patch = {
         ...board,
         current_turn_index: advance.nextIndex,
         direction: advance.direction,
         phase: 'playing',
         status_message: status,
-        ...(isZero ? { uno_pending_player: zeroPending, uno_called: false } : unoPatch),
+        // the mover's inline call counts only when the rotation left THEM as the seat that owes it
+        ...(isZero ? { uno_pending_player: zeroPending, uno_called: zeroPending === playerId && callUno } : unoPatch),
       }
     }
   }
@@ -2053,9 +2063,8 @@ export async function processUnoPlay(
   if (missed && patch.status_message) patch.status_message = `${patch.status_message} · ${missed.note}`
 
   const moverStats = foldUnoPlay(currentUnoStats(hands, playerId), [card], hand, wentOut, {
-    // the call state AFTER a 0-rotation: the mover is credited only if they still hold the single card (another seat may owe it now)
-    calledUno:
-      (rotatedWrites ? rotatedWrites.find((w) => w.playerId === playerId)?.cards.length === 1 : owesUno) && callUno,
+    // the call state AFTER a 0-rotation, from the same owner the session records
+    calledUno: (rotatedWrites ? zeroCallOwner === playerId : owesUno) && callUno,
     caught: !!missed,
     stackedDraw2: card.kind === 'draw2' && session.draw_penalty_kind === 'draw2' && (session.draw_penalty ?? 0) > 0,
     stackedAnyDraw: _drewOntoPendingStack,

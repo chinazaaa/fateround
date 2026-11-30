@@ -78,11 +78,13 @@ describe('POST /api/games/[code]/start — a start that activates in the databas
     ['scrabble', initializeScrabbleGame],
     ['uno', initializeUnoGame],
   ])('%s: the deal is the whole start, the route writes no games flip of its own', async (type, init) => {
-    game = gameRow({ status: 'waiting', game_type: type })
+    game = gameRow({ status: 'waiting', game_type: type, sessions_played: 3 })
     const res = await post()
     expect(res.status).toBe(200)
     await expect(res.json()).resolves.toEqual({ success: true })
     expect(init).toHaveBeenCalledTimes(1)
+    // the deal is bound to the counter of the snapshot that authorized the start
+    expect(init.mock.calls[0][3]).toEqual({ sessionsPlayed: 3 })
     expect(gameWrites).toEqual([])
   })
 
