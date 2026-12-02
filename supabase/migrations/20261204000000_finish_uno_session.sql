@@ -374,6 +374,17 @@ begin
     end if;
   end if;
 
+  -- Only the validated Team-Up finishing leave (above) may write a departure marker. Any other finish keeps the LOCKED markers: a
+  -- gameplay finish that named a seat in left_player_ids would publish that seat as departed although it never left, and the cleanup
+  -- that follows the bookkeeping reads a marker as a committed departure and deletes the seat and its hand. An omitted or unchanged
+  -- list is the normal case.
+  if p_session_patch ? 'left_player_ids'
+     and not (p_remove_player_id is not null
+              and coalesce(v_game.uno_team_mode, false) and coalesce(v_game.uno_mode, 'classic') <> 'no_mercy')
+     and (jsonb_populate_record(v_session, p_session_patch)).left_player_ids is distinct from v_session.left_player_ids then
+    return jsonb_build_object('status', 'invalid', 'reason', 'departures_changed', 'games_flipped', false);
+  end if;
+
   -- ---- apply, atomically ----
   select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;
   if v_cols is not null then
@@ -1132,8 +1143,18 @@ begin
   if v_listed and v_session.phase <> 'finished' and v_status is distinct from 'waiting' then
     return jsonb_build_object('status', 'live');
   end if;
-  if v_listed and v_status is distinct from 'waiting'
-     and not (jsonb_typeof(v_session.left_player_ids) = 'array' and v_session.left_player_ids ? p_player_id::text) then
+  -- A PUBLISHED result keeps every seat that is not a MARKED departure, whether or not the roster lists it: a viewer whose leave read
+  -- `active` and lost the race to the finish is in neither turn_order nor finish_order, yet a fresh leave against the same published
+  -- game retains it. The decision is the locked games status and the departure markers, never roster membership alone.
+  -- (a seat that is not listed is retained only while its row still exists, and never when it is the FINISHING leaver the owed
+  -- bookkeeping is about to remove: a repeat leave of an already removed seat stays an idempotent `removed`, and the leaver waits
+  -- for the bookkeeping below)
+  if v_status is distinct from 'waiting'
+     and not (v_exists and jsonb_typeof(v_session.left_player_ids) = 'array' and v_session.left_player_ids ? p_player_id::text)
+     and (v_listed
+          or (v_status = 'finished'
+              and v_pending->>'leaver' is distinct from p_player_id::text
+              and exists (select 1 from public.players p where p.id = p_player_id and p.game_id = v_id))) then
     return jsonb_build_object('status', 'retained');
   end if;
 

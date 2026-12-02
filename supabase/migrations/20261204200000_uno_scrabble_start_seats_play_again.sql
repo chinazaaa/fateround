@@ -260,3 +260,73 @@ $$;
 
 revoke execute on function public.retire_scrabble_session(text, integer, text) from public, anon, authenticated;
 grant execute on function public.retire_scrabble_session(text, integer, text) to service_role;
+
+-- ---- Play Again: one claim at a time, and every destructive step bound to it ----
+
+-- The marker of a Play Again that has CLAIMED the finished round and has not finished resetting it (the claim's own timestamp, which
+-- doubles as the claim's identity). The claim update names an absent (or expired) marker, so a second request that reads the game
+-- after the first claim cannot stack a second claim on it; the final reset clears it; a request that dies mid-way leaves a lease the
+-- next claim may take over once it has expired.
+alter table public.games add column if not exists play_again_claimed_at timestamptz;
+
+-- The generic round wipe of Play Again (votes, confessions, rounds and everything keyed to them, the lobby-submitted names, the
+-- hot-seat entries) and, when the host swapped the name list, that swap. It is ONE transaction under the games row lock, bound to
+-- the exact claim the request holds (claimed round counter, status AND claim marker): a request that was overtaken (another claim
+-- took the lease over, a start opened the next round, a finish owes its bookkeeping) finds the identity changed and writes NOTHING,
+-- so a delayed Play Again can never delete a later round's rows.
+create or replace function public.play_again_clear_round(
+  p_game_id text,
+  p_sessions_played integer,
+  p_status text,
+  p_claim_token timestamptz,
+  p_replace_participants jsonb default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id text;
+  v_game public.games%rowtype;
+  v_host_ids uuid[];
+begin
+  if p_game_id is null or p_sessions_played is null or p_status is null or p_claim_token is null then
+    raise exception 'play_again_clear_round: game id, claimed round, status and claim marker are required';
+  end if;
+  v_id := upper(p_game_id);
+  select * into v_game from public.games where id = v_id for update;
+  if not found
+     or v_game.sessions_played is distinct from p_sessions_played
+     or v_game.status is distinct from p_status
+     or v_game.play_again_claimed_at is distinct from p_claim_token then
+    return jsonb_build_object('status', 'changed');
+  end if;
+  -- the same defence in depth as clear_uno_session: nothing is wiped while the finished round's bookkeeping is owed
+  if v_game.finish_bookkeeping is not null then
+    return jsonb_build_object('status', 'bookkeeping_pending');
+  end if;
+
+  if p_replace_participants is not null then
+    select coalesce(array_agg(id), '{}'::uuid[]) into v_host_ids
+      from public.participants where game_id = v_id and submitted_by_player_id is null;
+    update public.players set participant_id = null where game_id = v_id and participant_id = any (v_host_ids);
+    delete from public.participants where game_id = v_id and submitted_by_player_id is null;
+    insert into public.participants (game_id, name, gender, display_order)
+      select v_id, e.value ->> 'name', coalesce(e.value ->> 'gender', 'female'), (e.ordinality - 1)::integer
+        from jsonb_array_elements(p_replace_participants) with ordinality as e(value, ordinality);
+  end if;
+
+  delete from public.votes where game_id = v_id;
+  delete from public.confessions where game_id = v_id;
+  delete from public.rounds where game_id = v_id;
+  delete from public.wst_quote_pool where game_id = v_id;
+  delete from public.player_questions where game_id = v_id;
+  delete from public.participants where game_id = v_id and submitted_by_player_id is not null;
+  delete from public.hot_seat_submissions where game_id = v_id;
+  return jsonb_build_object('status', 'cleared');
+end;
+$$;
+
+revoke execute on function public.play_again_clear_round(text, integer, text, timestamptz, jsonb) from public, anon, authenticated;
+grant execute on function public.play_again_clear_round(text, integer, text, timestamptz, jsonb) to service_role;

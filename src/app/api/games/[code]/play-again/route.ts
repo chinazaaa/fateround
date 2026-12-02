@@ -75,7 +75,6 @@ import {
   parseHostPoolCustomQuestions,
   parseHostPoolTriviaQuestions,
   parseHostPoolParticipants,
-  replaceHostParticipantList,
 } from '@/lib/host-pool-update'
 import { WST_DECK_MIN_ENTRIES, type WstDeckEntry } from '@/lib/who-said-this'
 import type { WyrQuestion } from '@/lib/would-you-rather-questions'
@@ -194,10 +193,23 @@ const SESSION_CLEARERS: Record<ClearableSessionGameType, SessionClearer> = {
  * guarded update of `sessions_played` (the round identity), taken BEFORE the first destructive write; a request that loses it
  * answers 409 having touched nothing. If the request then fails, the wrapper below puts the identity back.
  */
-type RoundClaim = { revert: (() => Promise<void>) | null }
+type RoundClaim = {
+  revert: (() => Promise<void>) | null
+  /** the marker this request wrote with its claim: its identity for every later destructive step (set once claimed) */
+  token: string | null
+}
+
+/** A claim that is older than this was abandoned (the request died after claiming): the next Play Again may take it over. */
+const CLAIM_LEASE_MS = 2 * 60 * 1000
+const PLAY_AGAIN_IN_PROGRESS_ERROR = 'A Play Again is already in progress — please try again in a moment.'
+const claimIsLive = (claimedAt: unknown): boolean => {
+  if (typeof claimedAt !== 'string') return false
+  const at = Date.parse(claimedAt)
+  return Number.isFinite(at) ? Date.now() - at < CLAIM_LEASE_MS : true
+}
 
 async function handlePost(req: NextRequest, ctx: { params: Promise<{ code: string }> }) {
-  const claim: RoundClaim = { revert: null }
+  const claim: RoundClaim = { revert: null, token: null }
   try {
     const res = await handlePostInner(req, ctx, claim)
     if (!res.ok && claim.revert) await claim.revert()
@@ -411,10 +423,31 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
     if (claim.revert) return null
     // The owed bookkeeping is run first (so a request that merely came first is not refused for good). This read is only a
     // courtesy: the DECISION is the claim below, whose update refuses a row that still carries the marker.
+    // A Play Again that has claimed this round and not finished resetting it holds the game: a request that reads the game after that
+    // claim sees the NEXT counter on a still-`finished` row and must not stack a second claim on it. A lease the owner abandoned
+    // (it died after claiming) is cleared by a guarded update that names the very marker read, then the claim proceeds.
+    const observedMarker = game.play_again_claimed_at ?? null
+    if (observedMarker) {
+      if (claimIsLive(observedMarker))
+        return NextResponse.json({ error: PLAY_AGAIN_IN_PROGRESS_ERROR }, { status: 409 })
+      const { error: expireError } = await getSupabaseAdmin()
+        .from('games')
+        .update({ play_again_claimed_at: null })
+        .eq('id', gameId)
+        .eq('play_again_claimed_at', observedMarker)
+      if (expireError)
+        return NextResponse.json({ error: internalErrorMessage('games/code/play-again', expireError) }, { status: 500 })
+    }
     const owed = await refuseWhileBookkeepingOwed(getSupabaseAdmin(), gameId)
     if (owed.error) return NextResponse.json({ error: owed.error }, { status: owed.conflict ? 409 : 500 })
     const next = (game.sessions_played ?? 1) + 1
-    let claimQuery = getSupabaseAdmin().from('games').update({ sessions_played: next }).eq('id', gameId)
+    const token = new Date().toISOString()
+    let claimQuery = getSupabaseAdmin()
+      .from('games')
+      .update({ sessions_played: next, play_again_claimed_at: token })
+      .eq('id', gameId)
+      // ONE claim at a time, decided on the locked row: an owner that is still resetting holds the marker
+      .is('play_again_claimed_at', null)
     // The claim names the WHOLE state the request read: the round counter AND the status / start time a start changes (a start
     // activates a waiting game without touching the counter, so the counter alone would not notice it).
     claimQuery =
@@ -435,14 +468,20 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: internalErrorMessage('games/code/play-again', claimError) }, { status: 500 })
     if (!won) {
       // told apart from a plain lost race so the caller is told to wait for the bookkeeping rather than to retry blindly
-      const { data: now } = await getSupabaseAdmin()
+      const { data: now, error: nowError } = await getSupabaseAdmin()
         .from('games')
-        .select('finish_bookkeeping')
+        .select('finish_bookkeeping, play_again_claimed_at')
         .eq('id', gameId)
         .maybeSingle()
+      // a failed diagnostic read is a database error (500), never a guessed lost race
+      if (nowError)
+        return NextResponse.json({ error: internalErrorMessage('games/code/play-again', nowError) }, { status: 500 })
       if (now?.finish_bookkeeping) return NextResponse.json({ error: BOOKKEEPING_PENDING_ERROR }, { status: 409 })
+      if (now?.play_again_claimed_at && claimIsLive(now.play_again_claimed_at))
+        return NextResponse.json({ error: PLAY_AGAIN_IN_PROGRESS_ERROR }, { status: 409 })
       return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
     }
+    claim.token = token
     claim.revert = async () => {
       // Restoring the counter is what makes the failed request leave no trace: a transient failure is retried with the SAME
       // guards (the claimed counter and the status the claim read: a start that activated the game meanwhile keeps its counter);
@@ -452,10 +491,12 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
         try {
           const { error } = await getSupabaseAdmin()
             .from('games')
-            .update({ sessions_played: game.sessions_played ?? 1 })
+            .update({ sessions_played: game.sessions_played ?? 1, play_again_claimed_at: null })
             .eq('id', gameId)
             .eq('sessions_played', next)
             .eq('status', game.status)
+            // only the claim this request took: a takeover of an expired lease keeps its own counter and marker
+            .eq('play_again_claimed_at', token)
           if (!error) return
           lastError = error
         } catch (thrown) {
@@ -467,6 +508,7 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
     return null
   }
 
+  let participantsToReplace: { name: string; gender: string }[] | null = null
   if (rawParticipants !== undefined) {
     if (!canReplaceHostParticipantList(game)) {
       return NextResponse.json({ error: 'This game mode does not support replacing the name list' }, { status: 400 })
@@ -477,11 +519,8 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Add at least one valid name' }, { status: 400 })
     }
 
-    const lost = await claimRound()
-    if (lost) return lost
-    const { error: replaceError } = await replaceHostParticipantList(supabase, gameId, nextParticipants)
-    if (replaceError) return NextResponse.json({ error: replaceError }, { status: 500 })
-
+    // the swap itself runs inside the guarded wipe below (one transaction, bound to the claim)
+    participantsToReplace = nextParticipants.map((p) => ({ name: p.name, gender: p.gender }))
     poolUsage = applyParticipantListUpdate(game, nextParticipants, poolUsage).poolUsage
   }
 
@@ -492,14 +531,30 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
   const lostRound = await claimRound()
   if (lostRound) return lostRound
 
-  const { error: votesError } = await admin.from('votes').delete().eq('game_id', gameId)
-  if (votesError)
-    return NextResponse.json({ error: internalErrorMessage('games/code/play-again', votesError) }, { status: 500 })
-
-  const { error: confessionsError } = await admin.from('confessions').delete().eq('game_id', gameId)
-  if (confessionsError)
+  // EVERY generic destructive step is one database transaction bound, under the games lock, to the claim this request holds
+  // (claimed counter, status and marker): a request that was overtaken, or whose round a start has since replaced, writes nothing.
+  const { data: wipe, error: wipeError } = await admin.rpc('play_again_clear_round', {
+    p_game_id: gameId,
+    p_sessions_played: gameUpdate.sessions_played as number,
+    p_status: game.status,
+    p_claim_token: claim.token,
+    p_replace_participants: participantsToReplace,
+  })
+  if (wipeError)
+    return NextResponse.json({ error: internalErrorMessage('games/code/play-again', wipeError) }, { status: 500 })
+  const wipeStatus = (wipe as { status?: string } | null)?.status
+  if (wipeStatus === 'bookkeeping_pending')
+    return NextResponse.json({ error: BOOKKEEPING_PENDING_ERROR }, { status: 409 })
+  if (wipeStatus === 'changed')
+    return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
+  if (wipeStatus !== 'cleared')
     return NextResponse.json(
-      { error: internalErrorMessage('games/code/play-again', confessionsError) },
+      {
+        error: internalErrorMessage(
+          'games/code/play-again',
+          `play_again_clear_round answered ${wipeStatus ?? 'nothing'}`
+        ),
+      },
       { status: 500 }
     )
 
@@ -507,33 +562,6 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
     const { error: clearError } = await clearTriviaSessionData(getSupabaseAdmin(), gameId)
     if (clearError) return NextResponse.json({ error: clearError }, { status: 500 })
   }
-
-  const { error: roundsError } = await admin.from('rounds').delete().eq('game_id', gameId)
-  if (roundsError)
-    return NextResponse.json({ error: internalErrorMessage('games/code/play-again', roundsError) }, { status: 500 })
-
-  const { error: poolError } = await admin.from('wst_quote_pool').delete().eq('game_id', gameId)
-  if (poolError)
-    return NextResponse.json({ error: internalErrorMessage('games/code/play-again', poolError) }, { status: 500 })
-
-  const { error: pqError } = await admin.from('player_questions').delete().eq('game_id', gameId)
-  if (pqError)
-    return NextResponse.json({ error: internalErrorMessage('games/code/play-again', pqError) }, { status: 500 })
-
-  const { error: playerNamesError } = await admin
-    .from('participants')
-    .delete()
-    .eq('game_id', gameId)
-    .not('submitted_by_player_id', 'is', null)
-  if (playerNamesError)
-    return NextResponse.json(
-      { error: internalErrorMessage('games/code/play-again', playerNamesError) },
-      { status: 500 }
-    )
-
-  const { error: hotSeatError } = await admin.from('hot_seat_submissions').delete().eq('game_id', gameId)
-  if (hotSeatError)
-    return NextResponse.json({ error: internalErrorMessage('games/code/play-again', hotSeatError) }, { status: 500 })
 
   if (isAnonymousMessagesGame(gameType)) {
     const { error: clearError } = await clearAnonymousRoomSessionData(supabase, gameId)
@@ -543,6 +571,14 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
   if (isSecretMessageGame(gameType)) {
     const { error: reopenError } = await reopenSecretMessageBoard(supabase, gameId)
     if (reopenError) return NextResponse.json({ error: reopenError }, { status: 500 })
+    // this path ends here (no final reset): the claim is released so the next Play Again is not held off by its lease
+    const { error: releaseError } = await getSupabaseAdmin()
+      .from('games')
+      .update({ play_again_claimed_at: null })
+      .eq('id', gameId)
+      .eq('play_again_claimed_at', claim.token as string)
+    if (releaseError)
+      return NextResponse.json({ error: internalErrorMessage('games/code/play-again', releaseError) }, { status: 500 })
     const { data: updatedSecret, error: secretFetchError } = await supabase
       .from('games')
       .select()
@@ -601,10 +637,12 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
   // The reset applies only to the round this request CLAIMED (see claimRound): `sessions_played` already holds the claimed value.
   const { data: updated, error: gameError } = await getSupabaseAdmin()
     .from('games')
-    .update(gameUpdate)
+    // the reset also RELEASES the claim marker; it applies only while this request still holds the claim it took
+    .update({ ...gameUpdate, play_again_claimed_at: null })
     .eq('id', gameId)
     .eq('sessions_played', gameUpdate.sessions_played as number)
     .eq('status', game.status)
+    .eq('play_again_claimed_at', claim.token as string)
     .select()
     .maybeSingle()
 

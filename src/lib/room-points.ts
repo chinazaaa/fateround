@@ -415,15 +415,26 @@ export async function awardRoomGamePoints(
 ): Promise<'done' | 'lost_lease'> {
   const id = gameId.toUpperCase()
 
-  const { data: roomGame } = await supabase
+  const { data: roomGame, error: roomGameError } = await supabase
     .from('room_games')
     .select('id, room_id, points_awarded_at')
     .eq('game_id', id)
     .maybeSingle()
 
+  // A TRACKED finish (it holds the bookkeeping lease) must not read a failed lookup as "no room game": answering `done` would let the
+  // runner clear the marker (and a finishing leaver's seat) with the points never awarded. Throwing keeps the marker for the retry.
+  if (roomGameError && leaseOwner)
+    throw new Error(`awardRoomGamePoints: room game lookup failed: ${roomGameError.message}`)
+
   if (!roomGame || roomGame.points_awarded_at) return 'done'
 
-  const { data: game } = await supabase.from('games').select('game_type, status').eq('id', id).maybeSingle()
+  const { data: game, error: gameError } = await supabase
+    .from('games')
+    .select('game_type, status')
+    .eq('id', id)
+    .maybeSingle()
+
+  if (gameError && leaseOwner) throw new Error(`awardRoomGamePoints: game lookup failed: ${gameError.message}`)
 
   if (!game || game.status !== 'finished') return 'done'
 

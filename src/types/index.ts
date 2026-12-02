@@ -436,6 +436,8 @@ export interface Game {
   music_enabled?: boolean
   /** Play Again · same settings — true while the post-game ready-up ring is armed (Whot). */
   replay_pending?: boolean
+  /** Play Again — when a request claimed the finished round and is still resetting it (the claim's identity; null = free). */
+  play_again_claimed_at?: string | null
   current_round_number: number
   created_at: string
   /** When the game session ended (status set to finished). */

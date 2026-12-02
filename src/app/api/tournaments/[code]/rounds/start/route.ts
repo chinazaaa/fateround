@@ -47,7 +47,12 @@ async function reconcileNonWaitingGame(
   // resolveKnockoutGroupRoom scores a Scrabble knockout room and runs the field-wide
   // cut once its round is complete — so the round can advance either way.
   await resolveHeadToHeadMatch(admin, gameId)
-  await resolveKnockoutGroupRoom(admin, gameId)
+  try {
+    await resolveKnockoutGroupRoom(admin, gameId)
+  } catch (err) {
+    // a failed score read leaves the room unresolved (it throws instead of committing partial scores): the host retries
+    return { proceed: false, error: internalErrorMessage('tournaments/code/rounds/start', err) }
+  }
   return { proceed: false }
 }
 

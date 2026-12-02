@@ -360,6 +360,15 @@ declare
   v_out jsonb;
 begin
   update public.games set status = 'finished', finished_at = '2026-03-01T00:00:00Z' where id = 'GXE2';
+  -- each guard on its OWN: a patch-only finish and a hand-only finish are each refused after the Admin End (a function that stopped
+  -- checking either field would otherwise still be refused by the other one)
+  v_out := public.finish_uno_session('GXE2', v_v, '{"status_message":"late"}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6e2 patch only: lost', (v_out->>'status', v_out->>'reason')::text, '(lost,game_ended)');
+  perform pg_temp.assert_eq('6e2 patch only: nothing written', ((pg_temp.sess('GXE2')).phase, (pg_temp.sess('GXE2')).updated_at = v_v, (pg_temp.sess('GXE2')).status_message is distinct from 'late')::text, '(playing,t,t)');
+  v_out := public.finish_uno_session('GXE2', v_v, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(661), 'cards', '[]'::jsonb)));
+  perform pg_temp.assert_eq('6e2 hand only: lost', (v_out->>'status', v_out->>'reason')::text, '(lost,game_ended)');
+  perform pg_temp.assert_eq('6e2 hand only: the published hand is unchanged', ((pg_temp.sess('GXE2')).phase, pg_temp.hand('GXE2', 66, 1))::text, '(playing,"[{""id"": ""a1""}]")');
   v_out := public.finish_uno_session('GXE2', v_v, '{"status_message":"late"}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(661), 'cards', '[]'::jsonb)));
   perform pg_temp.assert_eq('6e2 lost', (v_out->>'status', v_out->>'reason')::text, '(lost,game_ended)');
@@ -367,6 +376,26 @@ begin
   update public.games set status = 'active' where id = 'GXE2';
   perform pg_temp.assert_eq('6e2 control: active', public.finish_uno_session('GXE2', v_v, '{"status_message":"late"}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(661), 'cards', '[]'::jsonb)))->>'status', 'finished');
+end $$;
+
+
+-- 6e3. A gameplay finish cannot publish a departure marker: only the validated Team-Up finishing leave writes one.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXE3', 67, false);
+  v_out jsonb;
+begin
+  v_out := public.finish_uno_session('GXE3', v_v,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(672)::text), 'status_message', 'x'), '[]'::jsonb);
+  perform pg_temp.assert_eq('6e3 a marker without a departing seat is invalid', (v_out->>'status', v_out->>'reason')::text, '(invalid,departures_changed)');
+  perform pg_temp.assert_eq('6e3 nothing written', ((pg_temp.sess('GXE3')).phase, (pg_temp.sess('GXE3')).updated_at = v_v, (pg_temp.sess('GXE3')).left_player_ids)::text, '(playing,t,[])');
+  -- an ordinary finishing leave (not Team-Up) cannot write one either
+  v_out := public.finish_uno_session('GXE3', v_v, jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(672)::text)),
+    '[]'::jsonb, null, null, pg_temp.pid(672));
+  perform pg_temp.assert_eq('6e3 an ordinary leave writes no marker', (v_out->>'status', v_out->>'reason')::text, '(invalid,departures_changed)');
+  -- control: an omitted marker list, and an unchanged one, are ordinary
+  perform pg_temp.assert_eq('6e3 control: unchanged list', public.finish_uno_session('GXE3', v_v,
+    jsonb_build_object('left_player_ids', (pg_temp.sess('GXE3')).left_player_ids, 'status_message', 'ok'), '[]'::jsonb)->>'status', 'finished');
 end $$;
 
 
@@ -625,6 +654,17 @@ begin
   update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(221)::text) where game_id = 'GUK';
   perform pg_temp.assert_eq('6k marked departure is removed', public.remove_uno_lobby_seat('GUK', pg_temp.pid(221))->>'status', 'removed');
   perform pg_temp.assert_eq('6k marked: rows gone', (select count(*) from public.players where id = pg_temp.pid(221)), 0::bigint);
+  -- a viewer in NEITHER turn_order nor finish_order of a PUBLISHED game (its leave read `active` and the finish won the race) is
+  -- retained exactly like a fresh leave would be: the locked finished status decides, not roster membership
+  insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(225), 'GUK', 'V', true);
+  perform pg_temp.assert_eq('6k unlisted viewer of a published game is retained', public.remove_uno_lobby_seat('GUK', pg_temp.pid(225))->>'status', 'retained');
+  perform pg_temp.assert_eq('6k unlisted viewer: row intact', (select count(*) from public.players where id = pg_temp.pid(225)), 1::bigint);
+  -- ... while the same viewer of a running (active) game is removed as before
+  update public.games set status = 'active' where id = 'GUK';
+  update public.uno_sessions set phase = 'playing' where game_id = 'GUK';
+  perform pg_temp.assert_eq('6k unlisted viewer of an active game is removed', public.remove_uno_lobby_seat('GUK', pg_temp.pid(225))->>'status', 'removed');
+  update public.uno_sessions set phase = 'finished' where game_id = 'GUK';
+  update public.games set status = 'finished' where id = 'GUK';
   -- a reopened lobby (game waiting): the seat leaves the stale turn order too
   -- (also an ORPHAN playing session under a waiting game: its listed seat is a lobby seat, never `live`)
   update public.uno_sessions set phase = 'playing', turn_order = array[pg_temp.pid(222), pg_temp.pid(223)], finish_order = '{}' where game_id = 'GUK';
@@ -973,6 +1013,27 @@ begin
   perform pg_temp.assert_eq('6r cleared', ((select count(*) from public.uno_sessions where game_id = 'GXR2'),
     (select count(*) from public.uno_player_hands where game_id = 'GXR2'))::text, '(0,0)');
   perform pg_temp.assert_eq('6r priv', has_function_privilege('anon', 'public.clear_uno_session(text, integer, text)', 'execute'), false);
+
+  -- play_again_clear_round: ONE transaction under the games lock, bound to the claim (counter, status AND marker). A request that was
+  -- overtaken - another claim took the lease over, a start opened the next round - deletes NOTHING of the newer round.
+  v_v := pg_temp.mk('GXP1', 82, false);
+  update public.games set sessions_played = 2, status = 'finished', play_again_claimed_at = '2026-05-01T10:00:00.123456Z' where id = 'GXP1';
+  insert into public.rounds (id, game_id, round_number) values ('00000000-0000-4000-8000-0000000000a1', 'GXP1', 1);
+  insert into public.confessions (game_id, text) values ('GXP1', 'old');
+  perform pg_temp.assert_eq('6r wipe: a moved counter is refused', public.play_again_clear_round('GXP1', 1, 'finished', '2026-05-01T10:00:00.123456Z')->>'status', 'changed');
+  perform pg_temp.assert_eq('6r wipe: a moved status is refused', public.play_again_clear_round('GXP1', 2, 'active', '2026-05-01T10:00:00.123456Z')->>'status', 'changed');
+  perform pg_temp.assert_eq('6r wipe: another claim marker is refused', public.play_again_clear_round('GXP1', 2, 'finished', '2026-05-01T10:05:00Z')->>'status', 'changed');
+  update public.games set play_again_claimed_at = null where id = 'GXP1';
+  perform pg_temp.assert_eq('6r wipe: a released marker is refused', public.play_again_clear_round('GXP1', 2, 'finished', '2026-05-01T10:00:00.123456Z')->>'status', 'changed');
+  perform pg_temp.assert_eq('6r wipe: refused calls delete nothing', ((select count(*) from public.rounds where game_id = 'GXP1'), (select count(*) from public.confessions where game_id = 'GXP1'))::text, '(1,1)');
+  update public.games set play_again_claimed_at = '2026-05-01T10:00:00.123456Z' where id = 'GXP1';
+  update public.games set finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0) where id = 'GXP1';
+  perform pg_temp.assert_eq('6r wipe: owed bookkeeping is refused', public.play_again_clear_round('GXP1', 2, 'finished', '2026-05-01T10:00:00.123456Z')->>'status', 'bookkeeping_pending');
+  update public.games set finish_bookkeeping = null where id = 'GXP1';
+  perform pg_temp.assert_eq('6r wipe: the claimed round is wiped', public.play_again_clear_round('GXP1', 2, 'finished', '2026-05-01T10:00:00.123456Z')->>'status', 'cleared');
+  perform pg_temp.assert_eq('6r wipe: wiped', ((select count(*) from public.rounds where game_id = 'GXP1'), (select count(*) from public.confessions where game_id = 'GXP1'))::text, '(0,0)');
+  perform pg_temp.assert_eq('6r wipe: unknown game', public.play_again_clear_round('NOPE', 1, 'finished', now())->>'status', 'changed');
+  perform pg_temp.assert_eq('6r wipe priv', has_function_privilege('anon', 'public.play_again_clear_round(text, integer, text, timestamptz, jsonb)', 'execute'), false);
 
   -- a non-object round is `invalid`, never a raised error
   v_v := pg_temp.mk('GXR3', 69, false);

@@ -355,6 +355,32 @@ describe('unoPlacementOrder / buildUnoStandings', () => {
     expect(standings.map((s) => s.name)).toEqual(['Ann', 'Cara', 'Bob'])
     expect(standings.map((s) => s.rank)).toEqual([1, 2, 3])
   })
+
+  it('Team-Up: the PUBLISHED winner decides the winning team when the finish named one without a finish_order entry', () => {
+    // a forfeit: team {b, d} was published as the winner, yet team {a, c} holds the lower hand total
+    const four = ['a', 'b', 'c', 'd'].map((id, i) => ({
+      id: `h${id}`,
+      game_id: 'G',
+      player_id: id,
+      cards: [card({ color: 'red', kind: 'number', value: id === 'a' || id === 'c' ? 1 : 9 })],
+      player_order: i,
+      created_at: '',
+    })) as UnoPlayerHand[]
+    const four4 = ['a', 'b', 'c', 'd'].map((id) => ({ id, name: id.toUpperCase() }))
+    const order = ['a', 'b', 'c', 'd']
+    expect(
+      buildUnoStandings(four, four4, order, [], true)
+        .slice(0, 2)
+        .map((s) => s.playerId)
+    ).toEqual(['a', 'c'])
+    const published = buildUnoStandings(four, four4, order, [], true, [], [], 'b')
+    expect(
+      published
+        .slice(0, 2)
+        .map((s) => s.playerId)
+        .sort()
+    ).toEqual(['b', 'd'])
+  })
 })
 
 describe('Team-Up helpers', () => {

@@ -55,11 +55,11 @@ describe('POST /api/games/[code]/expire-scrabble', () => {
     expect(state.calls[0][1]).toMatchObject({ sessions_played: 4, session_started_at: 'x', game_duration_seconds: 1 })
   })
 
-  it('a claim lost to a running round answers finished: false (not an error)', async () => {
+  it('a claim lost to a running round is the retryable 409 (not a 200, not a 500)', async () => {
     state.result = { finished: false }
     const res = await call()
-    expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({ expired: true, finished: false })
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'Game changed, please try again.' })
   })
 
   it('a real failure is a 500', async () => {

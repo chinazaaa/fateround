@@ -688,6 +688,16 @@ begin
   perform pg_temp.assert_eq('6i published result', public.remove_scrabble_lobby_seat('GSK', pg_temp.pid(211))->>'status', 'retained');
   perform pg_temp.assert_eq('6i published: rows and seat intact', ((select count(*) from public.players where game_id = 'GSK'),
     (select count(*) from public.scrabble_player_state where game_id = 'GSK'), array_length((select turn_order from public.scrabble_sessions where game_id = 'GSK'), 1))::text, '(2,2,2)');
+  -- a viewer in no turn_order of a PUBLISHED game (its leave read `active`, the finish won the race) is retained too: the locked status decides
+  alter table public.players disable trigger players_seat_only_while_waiting;
+  insert into public.players (id, game_id, name, spectator) values (pg_temp.pid(213), 'GSK', 'V', true);
+  alter table public.players enable trigger players_seat_only_while_waiting;
+  perform pg_temp.assert_eq('6i unlisted viewer of a published game', public.remove_scrabble_lobby_seat('GSK', pg_temp.pid(213))->>'status', 'retained');
+  perform pg_temp.assert_eq('6i unlisted viewer: row intact', (select count(*) from public.players where id = pg_temp.pid(213)), 1::bigint);
+  update public.games set status = 'active' where id = 'GSK';
+  update public.scrabble_sessions set phase = 'playing' where game_id = 'GSK';
+  perform pg_temp.assert_eq('6i unlisted viewer of an active game is removed', public.remove_scrabble_lobby_seat('GSK', pg_temp.pid(213))->>'status', 'removed');
+  update public.scrabble_sessions set phase = 'finished' where game_id = 'GSK';
   update public.games set status = 'waiting' where id = 'GSK';
   perform pg_temp.assert_eq('6i same session, reopened lobby', public.remove_scrabble_lobby_seat('GSK', pg_temp.pid(211))->>'status', 'removed');
   -- no session at all

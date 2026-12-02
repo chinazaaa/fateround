@@ -708,22 +708,30 @@ export function buildUnoStandings(
   finishOrder: string[] = [],
   teamMode = false,
   leftPlayerIds: string[] = [],
-  eliminatedPlayerIds: string[] = []
+  eliminatedPlayerIds: string[] = [],
+  /** the winner the finished round PUBLISHED (a forfeit / leave finish names one without a `finish_order` entry) */
+  publishedWinnerId: string | null = null
 ): UnoStanding[] {
   const activeIds = new Set(turnOrder ?? [])
   const byId = new Map(hands.filter((h) => activeIds.has(h.player_id)).map((h) => [h.player_id, h]))
-  return unoPlacementOrder(hands, turnOrder, finishOrder, teamMode, leftPlayerIds, eliminatedPlayerIds).map(
-    (playerId, index) => {
-      const cards = (byId.get(playerId)?.cards as UnoCard[]) ?? []
-      return {
-        playerId,
-        name: players.find((p) => p.id === playerId)?.name ?? 'Player',
-        cardCount: cards.length,
-        handSum: unoHandSum(cards),
-        rank: index + 1,
-      }
+  return unoPlacementOrder(
+    hands,
+    turnOrder,
+    finishOrder,
+    teamMode,
+    leftPlayerIds,
+    eliminatedPlayerIds,
+    publishedWinnerId
+  ).map((playerId, index) => {
+    const cards = (byId.get(playerId)?.cards as UnoCard[]) ?? []
+    return {
+      playerId,
+      name: players.find((p) => p.id === playerId)?.name ?? 'Player',
+      cardCount: cards.length,
+      handSum: unoHandSum(cards),
+      rank: index + 1,
     }
-  )
+  })
 }
 
 export function unoGameSessionExpired(
@@ -3821,12 +3829,14 @@ async function leaveUnoSeat(
   gameId: string,
   playerId: string,
   expectedUpdatedAt: string,
-  patch: Record<string, unknown>
+  patch: Record<string, unknown>,
+  // the turn moved on (a live turn was handed off): the database starts the next turn's deadline under its locks from the LOCKED timer
+  // setting when the leave publishes. The caller's flag, never "the deadline it computed from an earlier settings read": a timer
+  // enabled between that read and the leave must still be started for the next player.
+  restartTurnTimer: boolean
 ): Promise<{ error: string | null; retained?: boolean } | 'retry'> {
   const { updated_at: _updatedAt, turn_deadline_at: patchDeadline, ...sessionPatch } = patch
   void _updatedAt
-  // a non-null deadline means "the turn moved on": the database starts it under its locks when the leave publishes
-  const restartTurnTimer = typeof patchDeadline === 'string'
   const { data, error } = await supabase.rpc('leave_uno_seat', {
     p_game_id: gameId,
     p_player_id: playerId,
@@ -3994,7 +4004,8 @@ async function removeUnoPlayerOnce(
         return 'retry' // another request finished first: decide the seat again from the locked rows (remove_uno_lobby_seat)
       }
 
-      return leaveUnoSeat(supabase, gameId, playerId, session.updated_at, teamUpdate)
+      // the Team-Up pause clears the deadline explicitly (the patch's null): nothing is restarted
+      return leaveUnoSeat(supabase, gameId, playerId, session.updated_at, teamUpdate, false)
     }
 
     const turnOrder = order.filter((id) => id !== playerId)
@@ -4028,6 +4039,7 @@ async function removeUnoPlayerOnce(
     const activeRemaining = turnOrder.filter((id) => !outSet.has(id))
 
     const finishing = activeRemaining.length < 2
+    let restartTurnTimer = false
     if (finishing) {
       // First to empty wins (finish_order[0]); if nobody finished, the lone survivor wins.
       const winnerPlayerId = finishOrder[0] ?? activeRemaining[0] ?? null
@@ -4075,7 +4087,10 @@ async function removeUnoPlayerOnce(
       if (session.phase === 'playing' || cancelsDecision) {
         update.status_message = `${removedName} left. ${names.get(nextPlayerId) ?? 'Next player'}'s turn`
       }
-      if (turnHandedOff || cancelsDecision) update.turn_deadline_at = unoTurnDeadline(timerSeconds)
+      if (turnHandedOff || cancelsDecision) {
+        update.turn_deadline_at = unoTurnDeadline(timerSeconds)
+        restartTurnTimer = true
+      }
     }
 
     if (finishing) {
@@ -4093,7 +4108,7 @@ async function removeUnoPlayerOnce(
       return 'retry' // another request finished first: decide the seat again from the locked rows (remove_uno_lobby_seat)
     }
 
-    return leaveUnoSeat(supabase, gameId, playerId, session.updated_at, update)
+    return leaveUnoSeat(supabase, gameId, playerId, session.updated_at, update, restartTurnTimer)
   }
 
   // Not a live-round leave: the locked lobby decision (live / retained / removed).

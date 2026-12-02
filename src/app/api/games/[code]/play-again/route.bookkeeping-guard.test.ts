@@ -50,7 +50,7 @@ const stub = makeSupabaseStub({
         return { data: null, error: null }
       return { data: { ...game, ...(ctx.payload as object) }, error: null }
     }
-    if (ctx.selects.includes('finish_bookkeeping')) {
+    if (ctx.selects.some((c) => c?.includes('finish_bookkeeping'))) {
       markerReads += 1
       if (failMarkerRead === markerReads) return { data: null, error: { message: 'boom' } }
       return { data: { finish_bookkeeping: marker }, error: null }
@@ -80,6 +80,11 @@ const supabase = {
         return { data: { status: 'none' }, error: null }
       }
       return { data: { status: 'held' }, error: null }
+    }
+    if (name === 'play_again_clear_round') {
+      // the guarded wipe (one database transaction): its writes are logged as the deletes it performs
+      log.push('votes:delete', 'confessions:delete', 'rounds:delete')
+      return { data: { status: 'cleared' }, error: null }
     }
     rpcNames.push(name)
     return { data: { status: 'reset' }, error: null }
@@ -143,7 +148,7 @@ describe.each(['uno', 'scrabble'])('POST /api/games/[code]/play-again — %s rou
     await expect(res.json()).resolves.toMatchObject({ error: expect.stringContaining('still being finalised') })
     // the claim named an absent marker (decided at commit time), and it is the ONLY write the request attempted
     expect(updateConditions).toContain('is:finish_bookkeeping')
-    expect(log).toEqual(['games:update ["sessions_played"]'])
+    expect(log).toEqual(['games:update ["play_again_claimed_at","sessions_played"]'])
     expect(clearUnoSessionData).not.toHaveBeenCalled()
     expect(rpcNames).toEqual([])
   })
@@ -182,7 +187,7 @@ describe('POST /api/games/[code]/play-again — every game type is refused while
       const res = await post()
       expect(res.status).toBe(409)
       expect(updateConditions).toContain('is:finish_bookkeeping')
-      expect(log).toEqual(['games:update ["sessions_played"]'])
+      expect(log).toEqual(['games:update ["play_again_claimed_at","sessions_played"]'])
     }
   )
 })
@@ -193,7 +198,7 @@ describe.each(['uno', 'scrabble', 'trivia', 'monopoly', 'bingo', 'word_rush'])(
     it('the claim of the round is the FIRST write; no delete, clear or reset comes before it', async () => {
       game = gameRow({ status: 'finished', game_type: gameType, sessions_played: 1 })
       await post()
-      expect(log[0]).toBe('games:update ["sessions_played"]')
+      expect(log[0]).toBe('games:update ["play_again_claimed_at","sessions_played"]')
       const firstDestructive = log.findIndex((l) => !l.startsWith('games:update'))
       // everything that is not a games update (a delete, the spectator reset) comes after the claim at index 0
       expect(firstDestructive === -1 || firstDestructive > 0).toBe(true)

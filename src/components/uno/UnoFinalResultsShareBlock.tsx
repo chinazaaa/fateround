@@ -42,7 +42,9 @@ export function UnoFinalResultsShareBlock({
         game.uno_team_mode === true,
         session?.left_player_ids ?? [],
         // No Mercy — knocked-out seats always rank behind live players in the standings.
-        session?.eliminated_player_ids ?? []
+        session?.eliminated_player_ids ?? [],
+        // the winner the round published: a forfeit / leave finish names one with no finish_order entry
+        session?.winner_player_id ?? null
       ),
     [
       hands,
@@ -52,6 +54,7 @@ export function UnoFinalResultsShareBlock({
       game.uno_team_mode,
       session?.left_player_ids,
       session?.eliminated_player_ids,
+      session?.winner_player_id,
     ]
   )
 

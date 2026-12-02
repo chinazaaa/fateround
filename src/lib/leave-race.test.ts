@@ -4135,6 +4135,37 @@ describe('round identity and mover writes around a finish', () => {
     }
   })
 
+  it('an UNO leave that hands the turn off asks for a timer restart even when the app read the timer as off (enabled after the read)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-06-01T12:00:00.000Z') })
+    try {
+      const t = unoTables()
+      t.games[0].timer_seconds = 0
+      t.uno_sessions[0].current_turn_index = 0 // A holds the turn and leaves
+      const db = makeDb(t)
+      const real = db.supabase.rpc
+      db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+        // the host enables a 30 second timer after every read the app made, before the leave commits
+        if (name === 'leave_uno_seat') t.games[0].timer_seconds = 30
+        return real(name, args)
+      }
+      const rec = recordWrites(db)
+      expect(await removeUnoPlayer(db.supabase, 'G', 'A', 'A')).toEqual({ error: null })
+      const leave = rec.rpcs.find((c) => c.name === 'leave_uno_seat')!
+      expect(leave.args.p_restart_turn_timer).toBe(true)
+      expect(t.uno_sessions[0].turn_deadline_at).toBe(new Date('2026-06-01T12:00:30.000Z').toISOString())
+      // control: someone ELSE leaving keeps the running deadline (no restart asked)
+      const c = unoTables()
+      c.games[0].timer_seconds = 30
+      c.uno_sessions[0].current_turn_index = 0
+      const cdb = makeDb(c)
+      const crec = recordWrites(cdb)
+      expect(await removeUnoPlayer(cdb.supabase, 'G', 'C', 'C')).toEqual({ error: null })
+      expect(crec.rpcs.find((x) => x.name === 'leave_uno_seat')!.args.p_restart_turn_timer).toBeFalsy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('an UNO move asks the database to restart the turn timer; an explicit null deadline or a kept deadline is left alone', async () => {
     const t = unoTables()
     t.games[0].timer_seconds = 30
@@ -4572,11 +4603,21 @@ describe('a move commits with its hand / state writes (the root of the remaining
   it('the empty-deck finish ranks on the missed-UNO penalised hand and commits it with the finish', async () => {
     // nonmatching number cards: B cannot play them, B (1 + 9 + 9 = 19) falls behind A (5)
     const t = emptyDeck([num('p1', 'red', 9), num('p2', 'red', 9)])
-    expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
     expect(t.uno_sessions[0].phase).toBe('finished')
     expect(t.uno_sessions[0].winner_player_id).toBe('A')
     expect((t.uno_player_hands[1].cards as unknown[]).length).toBe(3)
     expect(t.uno_sessions[0].draw_pile).toEqual([])
+    // the penalised hand travels INSIDE the finish call (one transaction with the published winner), never as a separate write
+    const finish = rec.rpcs.filter((c) => c.name === 'finish_uno_session')
+    expect(finish).toHaveLength(1)
+    const bHand = (finish[0].args.p_hand_writes as { player_id: string; cards: unknown[] }[]).find(
+      (w) => w.player_id === 'B'
+    )
+    expect(bHand?.cards).toHaveLength(3)
+    expect(rec.mutations.filter((m) => m.endsWith(':uno_player_hands'))).toEqual([])
   })
 
   it('a Wild in the penalty cards is playable: the empty-deck round continues and commits the penalty hand', async () => {

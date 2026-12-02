@@ -12,6 +12,8 @@
 # Case G (two overlapping UNO starts): the second answers `not_waiting`; the first start's deal and activation stand.
 # Case H (a join racing a start): the late seat is refused (UF409), no seat without a hand exists.
 # Case I (a Play Again spectator reset racing a start): the reset answers `conflict` and writes nothing.
+# Case Q (a delayed Play Again wipe racing the Play Again that took its claim over): the wipe waits on the games lock, then refuses on
+# the locked row (`changed`): the rounds a newer round wrote survive.
 # Case P (a Play Again clear racing a finish that owes its bookkeeping): the clear waits on the games lock, then refuses on the locked row.
 # Case K (a Scrabble start racing a bookkeeping marker): a start that WAITS on the games lock decides on the locked row, so a marker
 # that became owed meanwhile refuses it (`bookkeeping_pending`) and the finished round's score rows are not replaced.
@@ -62,7 +64,7 @@ cleanup() {
   [ -n "$TMPD" ] && rm -rf "$TMPD"
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLS$S', 'FINLM$S', 'FINLV$S', 'FINLD$S', 'FINLF$S', 'FINLG$S', 'FINLK$S', 'FINLR$S', 'FINLH$S', 'FINLI$S', 'FINLP$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
+  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLS$S', 'FINLM$S', 'FINLV$S', 'FINLD$S', 'FINLF$S', 'FINLG$S', 'FINLK$S', 'FINLR$S', 'FINLH$S', 'FINLI$S', 'FINLP$S', 'FINLQ$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
   return 0
 }
 trap cleanup EXIT
@@ -538,5 +540,33 @@ reap "$W_P" "case P"
 reap "$W1" "case P first backend"
 [ "$(cat "$OUT_P")" = "bookkeeping_pending" ] || fail "case P: expected the clear to answer 'bookkeeping_pending', got '$(cat "$OUT_P")'"
 [ "$(psqlq -c "select (select count(*) from public.uno_sessions where game_id = 'FINLP$S') || '/' || (select count(*) from public.uno_player_hands where game_id = 'FINLP$S')")" = "1/2" ] || fail "case P: the clear deleted the session or hands of a round whose bookkeeping is owed"
+
+# ---- Case Q: a delayed Play Again wipe racing the request that took its claim over ---------------------------------
+CASE=Q
+# play_again_clear_round() decides on the locked games row, at the moment of deletion. Session 1 is the SECOND Play Again: it takes the
+# first one's (expired) claim over - a new round counter and a new marker - and keeps its transaction open (the row lock held). The
+# first request's wipe, bound to ITS claim (counter 2, its marker), is observed WAITING on it and, once the takeover commits, answers
+# `changed`: the round the newer claim's round wrote is not deleted.
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLQ$S', 'lock test Q', 'tok-finlq$S', 'uno', 'waiting');
+update public.games set status = 'finished', sessions_played = 2, play_again_claimed_at = '2026-05-01T10:00:00.5Z' where id = 'FINLQ$S';
+insert into public.rounds (game_id, round_number) values ('FINLQ$S', 7);
+SQL
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.games set sessions_played = 3, play_again_claimed_at = '2026-05-01T10:09:00Z' where id = 'FINLQ$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the takeover holds the games lock" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_Q="$TMPD/out_Q"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.play_again_clear_round('FINLQ$S', 2, 'finished', '2026-05-01T10:00:00.5Z')->>'status'" >"$OUT_Q" 2>&1 &
+W_Q=$!
+track $W_Q
+wait_for "the wipe waits on the takeover" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the wipe answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_Q" "case Q"
+reap "$W1" "case Q first backend"
+[ "$(cat "$OUT_Q")" = "changed" ] || fail "case Q: expected the delayed wipe to answer 'changed', got '$(cat "$OUT_Q")'"
+[ "$(psqlq -c "select count(*) from public.rounds where game_id = 'FINLQ$S'")" = "1" ] || fail "case Q: the delayed wipe deleted a round of the newer claim"
 
 echo "finish-session-locks: ok"

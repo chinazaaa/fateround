@@ -32,6 +32,8 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ co
   const result = await finishExpiredScrabbleGame(supabase, game)
   if (result.error) return NextResponse.json({ error: 'Failed to end game' }, { status: 500 })
 
-  // `finished: false` here means a play / pass won the claim and the round is still running (the client re-checks).
-  return NextResponse.json({ expired: true, finished: result.finished })
+  // `finished: false` here means a play / pass won the claim and the round is still running: nothing was finished, so the answer is
+  // the retryable 409 (the same as expire-uno), never a 200 that reads as a completed expiry.
+  if (!result.finished) return NextResponse.json({ error: 'Game changed, please try again.' }, { status: 409 })
+  return NextResponse.json({ expired: true, finished: true })
 }

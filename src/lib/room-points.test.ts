@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { getCompetitiveStandings, isCompetitiveRoomGame, ROOM_POINTS } from './room-points'
+import { awardRoomGamePoints, getCompetitiveStandings, isCompetitiveRoomGame, ROOM_POINTS } from './room-points'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { GameType } from '@/types'
 
@@ -126,5 +126,43 @@ describe('getCompetitiveStandings: UNO Team-Up is effective only outside No Merc
       players as never
     )
     expect(undecided[0]).toBe('C')
+  })
+})
+
+describe('awardRoomGamePoints: a failed lookup of a TRACKED finish is retried, never read as "nothing to award"', () => {
+  const db = (rows: Record<string, { data: unknown; error: { message: string } | null }>) =>
+    ({
+      from: (table: string) => {
+        const chain: Record<string, unknown> = {}
+        for (const m of ['select', 'eq']) chain[m] = () => chain
+        chain.maybeSingle = async () => rows[table] ?? { data: null, error: null }
+        return chain
+      },
+    }) as unknown as SupabaseClient
+
+  it('throws on a room lookup error when the finish holds the lease (the marker and the leaver seat stay for the retry)', async () => {
+    const supabase = db({ room_games: { data: null, error: { message: 'boom' } } })
+    await expect(awardRoomGamePoints(supabase, 'abcd', 'lease-owner')).rejects.toThrow(/room game lookup failed/)
+  })
+
+  it('throws on a game lookup error when the finish holds the lease', async () => {
+    const supabase = db({
+      room_games: { data: { id: 'rg', room_id: 'r', points_awarded_at: null }, error: null },
+      games: { data: null, error: { message: 'boom' } },
+    })
+    await expect(awardRoomGamePoints(supabase, 'abcd', 'lease-owner')).rejects.toThrow(/game lookup failed/)
+  })
+
+  it('a successful lookup with no room game, or an existing award stamp, is done', async () => {
+    expect(await awardRoomGamePoints(db({}), 'abcd', 'lease-owner')).toBe('done')
+    const stamped = db({
+      room_games: { data: { id: 'rg', room_id: 'r', points_awarded_at: '2026-01-01' }, error: null },
+    })
+    expect(await awardRoomGamePoints(stamped, 'abcd', 'lease-owner')).toBe('done')
+  })
+
+  it('an untracked finish keeps the legacy best-effort answer on a lookup error', async () => {
+    const supabase = db({ room_games: { data: null, error: { message: 'boom' } } })
+    expect(await awardRoomGamePoints(supabase, 'abcd')).toBe('done')
   })
 })

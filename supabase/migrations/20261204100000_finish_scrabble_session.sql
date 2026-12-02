@@ -784,8 +784,15 @@ begin
   end if;
   -- A PUBLISHED result (finished round, game not `waiting`) keeps its seats and rows; only a reopened lobby
   -- (game `waiting`) drops the seat of a finished session.
-  if v_exists and v_session.phase = 'finished' and p_player_id = any (v_session.turn_order)
-     and v_status is distinct from 'waiting' then
+  -- (decided from the locked games status too, not roster membership alone: a viewer whose leave read `active` and lost the race to
+  -- the finish is in no turn_order, yet a fresh leave against the same published game retains it)
+  -- (a seat that is not listed is retained only while its row exists, and never when it is the FINISHING leaver the owed bookkeeping
+  -- is about to remove)
+  if v_status is distinct from 'waiting'
+     and ((v_exists and v_session.phase = 'finished' and p_player_id = any (v_session.turn_order))
+          or (v_status = 'finished'
+              and v_pending->>'leaver' is distinct from p_player_id::text
+              and exists (select 1 from public.players p where p.id = p_player_id and p.game_id = v_id))) then
     return jsonb_build_object('status', 'retained');
   end if;
   -- The finished round's post-finish bookkeeping (placements, facts) still has to read its score rows: removing a seat of a
