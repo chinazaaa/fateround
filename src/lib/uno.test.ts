@@ -355,6 +355,32 @@ describe('unoPlacementOrder / buildUnoStandings', () => {
     expect(standings.map((s) => s.name)).toEqual(['Ann', 'Cara', 'Bob'])
     expect(standings.map((s) => s.rank)).toEqual([1, 2, 3])
   })
+
+  it('Team-Up: the PUBLISHED winner decides the winning team when the finish named one without a finish_order entry', () => {
+    // a forfeit: team {b, d} was published as the winner, yet team {a, c} holds the lower hand total
+    const four = ['a', 'b', 'c', 'd'].map((id, i) => ({
+      id: `h${id}`,
+      game_id: 'G',
+      player_id: id,
+      cards: [card({ color: 'red', kind: 'number', value: id === 'a' || id === 'c' ? 1 : 9 })],
+      player_order: i,
+      created_at: '',
+    })) as UnoPlayerHand[]
+    const four4 = ['a', 'b', 'c', 'd'].map((id) => ({ id, name: id.toUpperCase() }))
+    const order = ['a', 'b', 'c', 'd']
+    expect(
+      buildUnoStandings(four, four4, order, [], true)
+        .slice(0, 2)
+        .map((s) => s.playerId)
+    ).toEqual(['a', 'c'])
+    const published = buildUnoStandings(four, four4, order, [], true, [], [], 'b')
+    expect(
+      published
+        .slice(0, 2)
+        .map((s) => s.playerId)
+        .sort()
+    ).toEqual(['b', 'd'])
+  })
 })
 
 describe('Team-Up helpers', () => {
@@ -782,6 +808,29 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       }
       return builder
     },
+    // apply_uno_move: the move's session claim and hand / stats writes in one step.
+    rpc(name: string, args: Record<string, unknown>) {
+      if (name !== 'apply_uno_move') return Promise.resolve({ data: null, error: null })
+      const sess = (tables.uno_sessions ?? []).find((r) => r.game_id === args.p_game_id)
+      if (!sess) return Promise.resolve({ data: { status: 'invalid', reason: 'session_missing' }, error: null })
+      if (sess.phase === 'finished' || sess.updated_at !== args.p_expected_updated_at) {
+        return Promise.resolve({ data: { status: 'lost' }, error: null })
+      }
+      // a move applies only to an ACTIVE game (Admin End leaves the session row and its version untouched)
+      const moveGame = (tables.games ?? []).find((g) => g.id === args.p_game_id)
+      // a `waiting` game (Play Again reopened the lobby under a session it left in place) is `invalid/game_waiting`, as in the SQL
+      if (moveGame?.status === 'waiting')
+        return Promise.resolve({ data: { status: 'invalid', reason: 'game_waiting' }, error: null })
+      if (moveGame && moveGame.status !== 'active') return Promise.resolve({ data: { status: 'lost' }, error: null })
+      Object.assign(sess, args.p_session_patch as Row, { updated_at: `${String(sess.updated_at)}+m` })
+      for (const w of args.p_hand_writes as Row[]) {
+        const row = (tables.uno_player_hands ?? []).find(
+          (r) => r.game_id === args.p_game_id && r.player_id === w.player_id
+        )
+        if (row) Object.assign(row, { ...w, player_id: row.player_id })
+      }
+      return Promise.resolve({ data: { status: 'applied' }, error: null })
+    },
   }
   return api as unknown as SupabaseClient
 }
@@ -832,6 +881,7 @@ function challengeWorld(aHand: UnoCard[], bHand: UnoCard[]) {
         uno_stacking: false,
         uno_multi_play_mode: 'off',
         uno_team_mode: false,
+        status: 'active',
       },
     ],
     players: [
@@ -847,6 +897,18 @@ const handOf = (tables: Record<string, Row[]>, id: string) =>
 const sess = (tables: Record<string, Row[]>) => tables.uno_sessions[0] as unknown as UnoSession
 
 describe('processUnoChallenge (turn + hands)', () => {
+  it('a challenge against a game that was ended otherwise (finished) leaves the hands and the session untouched', async () => {
+    const { tables, supabase } = challengeWorld(
+      [card({ id: 'r5', color: 'red', kind: 'number', value: 5 })],
+      [card({ id: 'b2', color: 'blue', kind: 'number', value: 2 })]
+    )
+    tables.games[0].status = 'finished'
+    const before = JSON.stringify([tables.uno_player_hands, tables.uno_sessions])
+    const out = await processUnoChallenge(supabase, 'G', 'B', true)
+    expect(out).toMatchObject({ skipped: true })
+    expect(JSON.stringify([tables.uno_player_hands, tables.uno_sessions])).toBe(before)
+  })
+
   it('challenge SUCCEEDS (bluff caught): WD4 player draws 4, challenger keeps the turn', async () => {
     // A illegally held a red card → guilty.
     const { tables, supabase } = challengeWorld(
@@ -961,6 +1023,7 @@ describe('High Stakes stacking (server flow)', () => {
           uno_jump_in: false,
           uno_mode: 'no_mercy',
           uno_no_mercy_win: 'first_out',
+          status: 'active',
         },
       ],
       players: [

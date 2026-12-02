@@ -229,8 +229,11 @@ export async function resolveKnockoutGroupRoom(supabase: SupabaseClient, gameId:
   // since a score-less player ranks at the top of the cut (never eliminated), that
   // would let a legitimately low-scoring player survive — with no path to redo it.
   if (gamePlayersRes.error || statesRes.error || tpsRes.error) {
+    // THROWN, not just logged: a caller that sees a normal return reads it as settled. The post-finish bookkeeping runner would then
+    // clear its marker (and cron would never select the game again) while the room stays active and the round cut waits on it;
+    // a throw makes it record the failure and keep the marker for a retry.
     console.error(`resolveKnockoutGroupRoom: failed to load scoring data for room ${room.id}`)
-    return
+    throw new Error(`resolveKnockoutGroupRoom: failed to load scoring data for room ${room.id}`)
   }
   const scoreByPlayerId = new Map((statesRes.data ?? []).map((s) => [s.player_id as string, Number(s.score ?? 0)]))
   const tpByName = new Map((tpsRes.data ?? []).map((t) => [t.player_name.toLowerCase(), t.id as string]))

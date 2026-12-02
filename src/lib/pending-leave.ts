@@ -1,7 +1,16 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
 import { completePendingRummyRemoval } from '@/lib/rummy'
-import { isCheckersGame, isChessGame, isDraughts10Game, isRummyGame, isWhotGame, parseGameType } from '@/lib/game-types'
+import { BOOKKEEPING_PENDING_ERROR, recoverOwedBookkeeping } from '@/lib/finish-session'
+import {
+  isCheckersGame,
+  isChessGame,
+  isDraughts10Game,
+  isRummyGame,
+  isUnoGame,
+  isWhotGame,
+  parseGameType,
+} from '@/lib/game-types'
 
 /**
  * A forfeiting leave commits the finished session (and the games row) BEFORE the leaver's seat is
@@ -27,7 +36,9 @@ export async function completePendingFinishedLeave(
   gameTypeRaw: string | null | undefined,
   gameId: string,
   playerId: string,
-  playerName: string
+  playerName: string,
+  /** The finish time of the finished round the caller's request was authorized against (`games.finished_at` as it read it). */
+  observedFinishedAt?: string | null
 ): Promise<PendingLeaveResult | null> {
   const gameType = parseGameType(gameTypeRaw ?? undefined)
 
@@ -38,6 +49,7 @@ export async function completePendingFinishedLeave(
   }
 
   if (isWhotGame(gameType)) return completePendingWhotLeave(supabase, gameId, playerId)
+  if (isUnoGame(gameType)) return completePendingUnoLeave(supabase, gameId, playerId, observedFinishedAt ?? null)
 
   if (isChessGame(gameType)) {
     return completePendingForfeit(supabase, 'chess_sessions', ['player_white_id', 'player_black_id'], {
@@ -137,4 +149,49 @@ async function completePendingForfeit(
 
   const { error } = await supabase.from('players').delete().eq('id', ctx.playerId).eq('game_id', ctx.gameId)
   return error ? fail(ctx.scope, error) : { error: null }
+}
+
+/**
+ * Uno Team-Up: a leave keeps the leaver's seat in turn_order and COMMITS the departure as membership in left_player_ids
+ * before it deletes the rows. `complete_uno_departure` finishes a failed cleanup in one transaction that re-checks, under
+ * the games / session locks, that the marked departure still belongs to the finished round (a rematch replaces the
+ * session, so it never deletes a new round's rows). Unmarked seats (finishers, winners) stay retained (`none` -> null).
+ */
+async function completePendingUnoLeave(
+  supabase: SupabaseClient,
+  gameId: string,
+  playerId: string,
+  observedFinishedAt: string | null
+): Promise<PendingLeaveResult | null> {
+  // The finish identity the request observed travels with the call: the database compares it with the locked games row and
+  // answers `not_published` (409) when another round has finished since, instead of deciding from that round's seat.
+  const call = () =>
+    supabase.rpc('complete_uno_departure', {
+      p_game_id: gameId,
+      p_player_id: playerId,
+      p_observed_finished_at: observedFinishedAt,
+    })
+  let { data, error } = await call()
+  if (error) return fail('uno', error)
+  // The finished round's post-finish bookkeeping still reads this seat's rows: run it and try once more. If it is still owed
+  // the repeat leave is answered retryably (the seat and its rows stay).
+  if ((data as { status?: string } | null)?.status === 'bookkeeping_pending') {
+    const recovered = await recoverOwedBookkeeping(supabase, gameId)
+    if (recovered.state === 'error') return fail('uno', { message: recovered.error })
+    ;({ data, error } = await call())
+    if (error) return fail('uno', error)
+    if ((data as { status?: string } | null)?.status === 'bookkeeping_pending') {
+      return { error: BOOKKEEPING_PENDING_ERROR, status: 409 }
+    }
+  }
+  const status = (data as { status?: string } | null)?.status
+  // the game itself is gone: there is no seat to report as retained (and nothing to unsubscribe)
+  if (status === 'none' && (data as { reason?: string } | null)?.reason === 'game_missing')
+    return { error: 'Game not found', status: 404 }
+  // `already_removed`: a concurrent repeat leave completed this marked departure first: the seat is gone, which is what the caller wanted
+  if (status === 'completed' || status === 'already_removed') return { error: null }
+  // The round this request saw as published was replaced or reopened (a rematch started): its result is not what the caller's
+  // snapshot says, so the seat is NOT reported as retained (and nothing is unsubscribed): the caller retries on a fresh read.
+  if (status === 'not_published') return { error: 'The game changed — please try again.', status: 409 }
+  return null
 }
