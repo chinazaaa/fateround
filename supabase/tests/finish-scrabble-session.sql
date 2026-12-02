@@ -142,13 +142,14 @@ begin
   perform pg_temp.assert_eq('5l missing game', public.finish_scrabble_session('NOPE', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
 end $$;
 
--- 6. A leaver's state + player rows are removed in the same step.
+-- 6. A leaver's score row is removed in the same step; the SEAT is carried in the marker owed by the finish (see 6aa).
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GS6', 6);
 begin
   perform public.finish_scrabble_session('GS6', v_v, '{"status_message":"C left"}'::jsonb, '[]'::jsonb, pg_temp.pid(63));
-  perform pg_temp.assert_eq('6 player removed', (select count(*) from public.players where id = pg_temp.pid(63)), 0::bigint);
+  perform pg_temp.assert_eq('6 seat awaits the bookkeeping that credits it', (select count(*) from public.players where id = pg_temp.pid(63)), 1::bigint);
+  perform pg_temp.assert_eq('6 the marker carries the leaver', (pg_temp.g('GS6')).finish_bookkeeping->>'leaver', pg_temp.pid(63)::text);
   perform pg_temp.assert_eq('6 state removed', (select count(*) from public.scrabble_player_state where player_id = pg_temp.pid(63)), 0::bigint);
   perform pg_temp.assert_eq('6 finished', (pg_temp.g('GS6')).status, 'finished');
   -- the status-only patch still listed the leaver: the published rotation drops exactly that seat
@@ -726,6 +727,84 @@ begin
   update public.scrabble_sessions set current_turn_index = 0 where game_id = 'GZK1';
   v_v := (pg_temp.sess('GZK1')).updated_at;
   perform pg_temp.assert_eq('6k3 an omitted index that still names a seat is fine', public.apply_scrabble_move('GZK1', v_v, '{"status_message":"ok"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+end $$;
+
+-- 6aa. A finishing leave is credited exactly once (the same rule as Uno): the leaver's SEAT outlives the finish transaction, is read
+--      by the room-points bookkeeping and goes together with the marker (complete_finish_bookkeeping / fail_finish_bookkeeping).
+--      pg_temp.bk_award stands in for awardRoomGamePoints' read (every non-spectator seat linked to a room member earns the 25
+--      party-completion points of a non-competitive game) and applies it through the REAL fenced writer.
+create function pg_temp.mem(n int, k int) returns uuid language sql as $$ select ('10000000-0000-0000-0000-' || lpad((n * 10 + k)::text, 12, '0'))::uuid $$;
+create function pg_temp.pts(n int, k int) returns text language sql as $$
+  select room_points || '/' || games_played from public.room_members where id = pg_temp.mem(n, k) $$;
+create function pg_temp.mkroom(gid text, n int) returns void language plpgsql as $$
+begin
+  insert into public.rooms (id, name) values ('RM' || gid, 'room ' || gid);
+  for k in 1..3 loop
+    insert into public.room_members (id, room_id, member_code, display_name) values (pg_temp.mem(n, k), 'RM' || gid, 'MC' || gid || k, 'M' || k);
+    update public.players set room_member_id = pg_temp.mem(n, k) where id = pg_temp.pid(n * 10 + k);
+  end loop;
+  insert into public.room_games (room_id, game_id) values ('RM' || gid, gid);
+end $$;
+create function pg_temp.bk_award(gid text, owner uuid) returns text language plpgsql as $$
+declare v_awards jsonb;
+begin
+  select coalesce(jsonb_agg(jsonb_build_object('member_id', p.room_member_id, 'points', 25)), '[]'::jsonb) into v_awards
+    from public.players p where p.game_id = gid and coalesce(p.spectator, false) = false and p.room_member_id is not null;
+  return public.award_room_game_points_fenced(gid, owner, v_awards);
+end $$;
+create function pg_temp.seat(n int, k int) returns bigint language sql as $$ select count(*) from public.players where id = pg_temp.pid(n * 10 + k) $$;
+
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GSC1', 81);
+  v_o1 uuid := '00000000-0000-0000-0000-0000000000a1';
+  v_o2 uuid := '00000000-0000-0000-0000-0000000000a2';
+  v_o3 uuid := '00000000-0000-0000-0000-0000000000a3';
+begin
+  perform pg_temp.mkroom('GSC1', 81);
+  perform public.finish_scrabble_session('GSC1', v_v, '{"status_message":"C left"}'::jsonb, '[]'::jsonb, pg_temp.pid(813));
+  perform pg_temp.assert_eq('6aa score row gone, seat still there', ((select count(*) from public.scrabble_player_state where player_id = pg_temp.pid(813)), pg_temp.seat(81, 3))::text, '(0,1)');
+  perform pg_temp.assert_eq('6aa rotation without the leaver', (pg_temp.sess('GSC1')).turn_order, array[pg_temp.pid(811), pg_temp.pid(812)]);
+  perform pg_temp.assert_eq('6aa the marker names the leaver', (pg_temp.g('GSC1')).finish_bookkeeping->>'leaver', pg_temp.pid(813)::text);
+  perform pg_temp.assert_eq('6aa a repeat leave waits', public.remove_scrabble_lobby_seat('GSC1', pg_temp.pid(813))->>'status', 'bookkeeping_pending');
+  -- first runner fails, the retry still reads the seat
+  perform public.claim_finish_bookkeeping('GSC1', 300, v_o1);
+  perform pg_temp.assert_eq('6aa failed run retries', public.fail_finish_bookkeeping('GSC1', v_o1, 5), 'retry');
+  perform pg_temp.assert_eq('6aa seat kept for the retry', pg_temp.seat(81, 3), 1::bigint);
+  -- a second runner stalls, a third takes over; the stalled one is fenced everywhere
+  perform public.claim_finish_bookkeeping('GSC1', 300, v_o2);
+  update public.games set finish_bookkeeping = jsonb_set(finish_bookkeeping, '{lease_until}', to_jsonb('2020-01-01T00:00:00.000Z'::text)) where id = 'GSC1';
+  perform pg_temp.assert_eq('6aa takeover', public.claim_finish_bookkeeping('GSC1', 300, v_o3)->>'status', 'claimed');
+  perform pg_temp.assert_eq('6aa stale award fenced', pg_temp.bk_award('GSC1', v_o2), 'not_owner');
+  perform pg_temp.assert_eq('6aa stale completion fenced', public.complete_finish_bookkeeping('GSC1', v_o2), 'not_owner');
+  perform pg_temp.assert_eq('6aa stale: nothing deleted or credited', (pg_temp.seat(81, 3), pg_temp.pts(81, 3))::text, '(1,0/0)');
+  perform pg_temp.assert_eq('6aa award by the owner', pg_temp.bk_award('GSC1', v_o3), 'awarded');
+  perform pg_temp.assert_eq('6aa the LEAVER is credited', pg_temp.pts(81, 3), '25/1');
+  perform pg_temp.assert_eq('6aa the others are credited', (pg_temp.pts(81, 1), pg_temp.pts(81, 2))::text, '(25/1,25/1)');
+  perform pg_temp.assert_eq('6aa completed', public.complete_finish_bookkeeping('GSC1', v_o3), 'completed');
+  perform pg_temp.assert_eq('6aa the seat went with the marker', (pg_temp.seat(81, 3), (pg_temp.g('GSC1')).finish_bookkeeping is null)::text, '(0,t)');
+  perform pg_temp.assert_eq('6aa credited exactly once', (pg_temp.bk_award('GSC1', null), pg_temp.pts(81, 1), pg_temp.pts(81, 2), pg_temp.pts(81, 3))::text, '(already_awarded,25/1,25/1,25/1)');
+  perform pg_temp.assert_eq('6aa repeated completion', public.complete_finish_bookkeeping('GSC1', v_o3), 'none');
+  perform pg_temp.assert_eq('6aa a repeat leave afterwards', public.remove_scrabble_lobby_seat('GSC1', pg_temp.pid(813))->>'status', 'removed');
+end $$;
+
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GSC2', 82);
+  v_o1 uuid := '00000000-0000-0000-0000-0000000000b1';
+begin
+  perform pg_temp.mkroom('GSC2', 82);
+  perform public.finish_scrabble_session('GSC2', v_v, '{"status_message":"B left"}'::jsonb, '[]'::jsonb, pg_temp.pid(822));
+  perform public.claim_finish_bookkeeping('GSC2', 300, v_o1);
+  perform pg_temp.assert_eq('6aa gave up', public.fail_finish_bookkeeping('GSC2', v_o1, 1), 'gave_up');
+  perform pg_temp.assert_eq('6aa gave up: seat released with the marker', (pg_temp.seat(82, 2), (pg_temp.g('GSC2')).finish_bookkeeping is null)::text, '(0,t)');
+  -- a finish without a leaver: no leaver key, no seat ever deleted by the completion
+  perform pg_temp.mk('GSC3', 83);
+  perform public.finish_scrabble_session('GSC3', (pg_temp.sess('GSC3')).updated_at, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6aa no leaver key', (pg_temp.g('GSC3')).finish_bookkeeping ? 'leaver', false);
+  perform public.claim_finish_bookkeeping('GSC3', 300, v_o1);
+  perform pg_temp.assert_eq('6aa completes without a leaver', public.complete_finish_bookkeeping('GSC3', v_o1), 'completed');
+  perform pg_temp.assert_eq('6aa all seats kept', (select count(*) from public.players where game_id = 'GSC3'), 3::bigint);
 end $$;
 
 rollback;

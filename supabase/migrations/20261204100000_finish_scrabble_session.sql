@@ -21,8 +21,10 @@
 --     session and the round is still running".
 --   * otherwise, atomically: the session patch (+ phase finished, turn_deadline_at / turn_started_at null), the
 --     player state writes (final scores, the mover's rack / clock / stats), the optional removal of a leaver's
---     state + player rows, and the games-row flip (status finished, finished_at, and the durable
---     finish_bookkeeping marker owed by exactly this finish) -> `finished`.
+--     state row, and the games-row flip (status finished, finished_at, and the durable
+--     finish_bookkeeping marker owed by exactly this finish) -> `finished`. A leaver's SEAT (the players row) is
+--     carried in that marker (`leaver`) and deleted with it by complete_finish_bookkeeping (20261204000000): the
+--     room-points bookkeeping reads players to find the members to credit.
 --   * a malformed payload (a null, mistyped, duplicated or not-in-this-game player id, an unknown key, ...) ->
 --     `invalid` with a `reason`, nothing written.
 -- jsonb outcome: { status: finished | already_finished | lost | invalid, games_flipped: bool, finished_at?, reason? }
@@ -259,17 +261,25 @@ begin
   if p_remove_player_id is not null then
     -- the published rotation never lists the removed seat, whatever the patch said
     update public.scrabble_sessions set turn_order = array_remove(turn_order, p_remove_player_id) where game_id = v_id;
-    delete from public.players where id = p_remove_player_id and game_id = v_id;
+    -- The leaver's score row goes with the finish (as it always did, ahead of the bookkeeping), but the SEAT (the players row) is
+    -- still the leaver's room credit: awardRoomGamePoints finds the room members to credit through players. It is carried in the
+    -- marker below and deleted by the bookkeeping that reads it (complete_finish_bookkeeping, 20261204000000).
+    delete from public.scrabble_player_state where game_id = v_id and player_id = p_remove_player_id;
   end if;
 
-  -- the instant the result is PUBLISHED: taken after the final row writes (scores, hands, the leaver's rows), right before the games write
+  -- the instant the result is PUBLISHED: taken after the final row writes (scores, the leaver's score row), right before the games write
   v_now := clock_timestamp();
   update public.games
     set status = 'finished',
         finished_at = v_now,
         finish_bookkeeping = jsonb_build_object('finished_at', v_now, 'attempts', 0)
+          || case when p_remove_player_id is not null then jsonb_build_object('leaver', p_remove_player_id) else '{}'::jsonb end
     where id = v_id and status in ('waiting', 'active');
   v_flipped := found;
+  -- no marker was written (nothing is owed by this call): the seat has nothing to wait for
+  if p_remove_player_id is not null and not v_flipped then
+    delete from public.players where id = p_remove_player_id and game_id = v_id;
+  end if;
 
   -- the publication time of THIS call only when it published the game; otherwise the time already stored on the game row
   return jsonb_build_object('status', 'finished', 'games_flipped', v_flipped,

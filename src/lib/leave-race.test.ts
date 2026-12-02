@@ -61,8 +61,63 @@ function stampTurnClock(tables: Tables, gameId: string, sess: Row, args: Record<
   }
 }
 
+/**
+ * The lease functions of the owed post-finish bookkeeping (claim / renew / release / complete / fail_finish_bookkeeping), as the
+ * database applies them to `games.finish_bookkeeping`: every call is decided against the LOCKED marker, a call from any other lease
+ * owner is `not_owner`, and the marker's `leaver` (the seat of a finishing leave) is deleted together with the marker
+ * (complete) or when the bookkeeping gives up (fail), never earlier.
+ */
+function bookkeepingRpc(tables: Tables, name: string, args: Record<string, unknown>): unknown {
+  const game = tables.games.find((g) => g.id === String(args.p_game_id).toUpperCase())
+  const marker = (game?.finish_bookkeeping ?? null) as Row | null
+  if (!game || !marker) return name === 'claim_finish_bookkeeping' ? { status: 'none' } : 'none'
+  const removeLeaver = () => {
+    const leaver = marker.leaver as string | undefined
+    if (leaver && game.status === 'finished')
+      tables.players = tables.players.filter((p) => !(p.id === leaver && p.game_id === game.id))
+  }
+  if (name === 'claim_finish_bookkeeping') {
+    if (marker.owner !== undefined && marker.lease_until === 'live') return { status: 'held' }
+    game.finish_bookkeeping = { ...marker, owner: args.p_owner, lease_until: 'live' }
+    return { status: 'claimed', finished_at: marker.finished_at, attempts: marker.attempts ?? 0 }
+  }
+  const p_owner = args.p_owner
+  if (marker.owner !== p_owner) return 'not_owner'
+  if (name === 'renew_finish_bookkeeping') return 'renewed'
+  if (name === 'release_finish_bookkeeping') {
+    const { owner: _o, lease_until: _l, ...rest } = marker
+    void _o
+    void _l
+    game.finish_bookkeeping = rest
+    return 'released'
+  }
+  if (name === 'complete_finish_bookkeeping') {
+    removeLeaver()
+    game.finish_bookkeeping = null
+    return 'completed'
+  }
+  const attempts = Number(marker.attempts ?? 0) + 1
+  if (attempts >= Number(args.p_max_attempts)) {
+    removeLeaver()
+    game.finish_bookkeeping = null
+    return 'gave_up'
+  }
+  const { owner: _o, lease_until: _l, ...rest } = marker
+  void _o
+  void _l
+  game.finish_bookkeeping = { ...rest, attempts }
+  return 'retry'
+}
+
 function finishRpc(tables: Tables, name: string, args: Record<string, unknown>): unknown {
-  if (name === 'claim_finish_bookkeeping') return { status: 'none' }
+  if (
+    name === 'claim_finish_bookkeeping' ||
+    name === 'renew_finish_bookkeeping' ||
+    name === 'release_finish_bookkeeping' ||
+    name === 'complete_finish_bookkeeping' ||
+    name === 'fail_finish_bookkeeping'
+  )
+    return bookkeepingRpc(tables, name, args)
   if (name === 'remove_scrabble_lobby_seat') {
     // One transaction under the games lock: a round that is playing and lists the player is a live leave (nothing
     // deleted); a published result keeps its seat; otherwise the seat leaves turn_order and its rows go.
@@ -73,6 +128,8 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     if (sess && sess.phase === 'playing' && order.includes(pid) && game?.status !== 'waiting') return { status: 'live' }
     if (sess && sess.phase === 'finished' && order.includes(pid) && game?.status !== 'waiting')
       return { status: 'retained' }
+    // the finished round's bookkeeping still reads the seat: nothing is removed while the marker is owed
+    if (sess && sess.phase === 'finished' && game?.finish_bookkeeping) return { status: 'bookkeeping_pending' }
     if (sess && order.includes(pid)) sess.turn_order = order.filter((id) => id !== pid)
     tables.scrabble_player_state = tables.scrabble_player_state.filter((x) => x.player_id !== pid)
     tables.players = tables.players.filter((x) => x.id !== pid)
@@ -114,6 +171,8 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     if (sess && order.includes(pid) && sess.phase !== 'finished' && game?.status !== 'waiting')
       return { status: 'live' }
     if (sess && order.includes(pid) && game?.status !== 'waiting' && !marked) return { status: 'retained' }
+    // the finished round's bookkeeping still reads the seat: nothing is removed while the marker is owed
+    if (sess && sess.phase === 'finished' && game?.finish_bookkeeping) return { status: 'bookkeeping_pending' }
     if (sess && order.includes(pid) && game?.status === 'waiting') sess.turn_order = order.filter((id) => id !== pid)
     tables.uno_player_hands = tables.uno_player_hands.filter((x) => x.player_id !== pid)
     tables.players = tables.players.filter((x) => x.id !== pid)
@@ -166,6 +225,25 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     }
     return { status: 'applied' }
   }
+  if (name === 'award_room_game_points_fenced' || name === 'upsert_round_facts_fenced') {
+    // the lease-fenced writers: decided against the LOCKED marker (a call from another lease owner writes nothing)
+    const game = tables.games.find((g) => g.id === String(args.p_game_id).toUpperCase())
+    const marker = (game?.finish_bookkeeping ?? null) as Row | null
+    if (!marker || marker.owner !== args.p_owner) return 'not_owner'
+    if (name === 'upsert_round_facts_fenced') return 'written'
+    const roomGame = (tables.room_games ?? []).find((r) => r.game_id === game?.id)
+    if (!roomGame) return 'no_room_game'
+    if (roomGame.points_awarded_at) return 'already_awarded'
+    for (const award of args.p_awards as { member_id: string; points: number }[]) {
+      const member = (tables.room_members ?? []).find((m) => m.id === award.member_id)
+      if (member) {
+        member.room_points = Number(member.room_points ?? 0) + award.points
+        member.games_played = Number(member.games_played ?? 0) + 1
+      }
+    }
+    roomGame.points_awarded_at = '2026-01-01T00:00:01.000Z'
+    return 'awarded'
+  }
   // Only the two finish functions are emulated below: an unknown RPC name must never pass as a Scrabble finish.
   if (name !== 'finish_uno_session' && name !== 'finish_scrabble_session') {
     return { status: 'invalid', reason: `unknown rpc ${name}`, games_flipped: false }
@@ -195,11 +273,14 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
   ) {
     return { status: 'lost', reason: 'round', games_flipped: false }
   }
-  const remove = () => {
+  // The leaver's hand / score row goes with the finish; the SEAT is carried in the marker the flip writes and deleted by the
+  // bookkeeping that reads it (complete_finish_bookkeeping), or at once when this call writes no marker.
+  const remove = (flipped: boolean) => {
     const id = (args.p_remove_player_id as string | null) ?? null
     if (!id) return
-    tables.players = tables.players.filter((p) => p.id !== id)
     tables[rows] = tables[rows].filter((r) => r.player_id !== id)
+    if (flipped) game.finish_bookkeeping = { ...((game.finish_bookkeeping as Row | null) ?? {}), leaver: id }
+    else tables.players = tables.players.filter((p) => p.id !== id)
   }
   {
     // The function rejects a payload that names a player twice (nothing is written).
@@ -208,7 +289,9 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
   }
   if (session.phase === 'finished') {
     // Never removes anyone from a published result; only an ACTIVE game is flipped.
-    return { status: 'already_finished', games_flipped: flip(true) }
+    const completed = flip(true)
+    if (completed) game.finish_bookkeeping = { finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }
+    return { status: 'already_finished', games_flipped: completed }
   }
   if (session.updated_at !== args.p_expected_updated_at) return { status: 'lost', games_flipped: false }
   // a `waiting` game has no live round: nothing is published for it
@@ -243,8 +326,10 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     const player = tables.players.find((p) => p.id === id)
     if (player) player.spectator = true
   }
-  remove()
-  return { status: 'finished', games_flipped: flip(false) }
+  const flipped = flip(false)
+  if (flipped) game.finish_bookkeeping = { finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }
+  remove(flipped)
+  return { status: 'finished', games_flipped: flipped }
 }
 
 function makeDb(
@@ -4686,5 +4771,156 @@ describe('a marked Team-Up departure while the finished round still owes its boo
     }
     expect(await removeUnoPlayer(db.supabase, 'G', 'A', 'A')).toEqual({ error: INTERNAL_ERROR_MESSAGE })
     expect(t.players.map((p) => p.id)).toContain('A')
+  })
+})
+
+describe('a finishing leave keeps its room credit (the seat outlives the finish until the bookkeeping that reads it ran)', () => {
+  /** A finished-by-leave game that belongs to a room: every seat is linked to a member who starts with no points. */
+  const roomed = (t: Tables, gameType: string) => {
+    Object.assign(t.games[0], { game_type: gameType })
+    t.room_games = [{ id: 'rg', room_id: 'R', game_id: 'G', points_awarded_at: null }]
+    t.room_members = t.players.map((p) => ({
+      id: `m${String(p.id)}`,
+      room_id: 'R',
+      display_name: String(p.name),
+      room_points: 0,
+      games_played: 0,
+    }))
+    for (const p of t.players) p.room_member_id = `m${String(p.id)}`
+    return t
+  }
+  const credit = (t: Tables, id: string) =>
+    (t.room_members ?? [])
+      .map((m) => [m.id, m.room_points, m.games_played])
+      .find((m) => m[0] === `m${id}`)
+      ?.slice(1)
+  const unoTwoSeats = () => {
+    const t = roomed(unoTables(), 'uno')
+    t.uno_sessions[0].turn_order = ['A', 'B']
+    return t
+  }
+  const scrabbleTwoSeats = () => {
+    const t = roomed(scrabbleTables(), 'scrabble')
+    t.scrabble_sessions[0].turn_order = ['A', 'B']
+    return t
+  }
+
+  it('uno: the leaver is credited exactly once and the seat goes only after the award', async () => {
+    const t = unoTwoSeats()
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    const seatAtAward: boolean[] = []
+    const real = db.supabase.rpc
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      if (name === 'award_room_game_points_fenced') seatAtAward.push(t.players.some((p) => p.id === 'B'))
+      return real(name, args)
+    }
+    expect(await removeUnoPlayer(db.supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(t.games[0].status).toBe('finished')
+    // the finish call itself deletes no seat, the app never deletes one directly, and the award found the seat
+    expect(rec.mutations).toEqual([])
+    expect(seatAtAward).toEqual([true])
+    expect(credit(t, 'B')).toEqual([15, 1])
+    expect(credit(t, 'A')).toEqual([100, 1])
+    // ... and the seat (with the marker that carried it) is gone once the bookkeeping completed
+    expect(t.players.map((p) => p.id)).not.toContain('B')
+    expect(t.games[0].finish_bookkeeping).toBeNull()
+    expect(rec.rpcs.map((c) => c.name).filter((n) => n.endsWith('_finish_bookkeeping'))).toEqual([
+      'claim_finish_bookkeeping',
+      'renew_finish_bookkeeping',
+      'renew_finish_bookkeeping',
+      'renew_finish_bookkeeping',
+      'renew_finish_bookkeeping',
+      'renew_finish_bookkeeping',
+      'complete_finish_bookkeeping',
+    ])
+  })
+
+  it('scrabble: the leaver is credited exactly once and the seat goes only after the award', async () => {
+    const t = scrabbleTwoSeats()
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    const seatAtAward: boolean[] = []
+    const real = db.supabase.rpc
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      if (name === 'award_room_game_points_fenced') seatAtAward.push(t.players.some((p) => p.id === 'B'))
+      return real(name, args)
+    }
+    expect(await removeScrabblePlayer(db.supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(t.games[0].status).toBe('finished')
+    expect(rec.mutations).toEqual([])
+    expect(seatAtAward).toEqual([true])
+    expect(credit(t, 'B')).toEqual([25, 1])
+    expect(credit(t, 'A')).toEqual([25, 1])
+    expect(t.players.map((p) => p.id)).not.toContain('B')
+    expect(t.scrabble_player_state.map((x) => x.player_id)).not.toContain('B')
+    expect(t.games[0].finish_bookkeeping).toBeNull()
+  })
+
+  it('a failed bookkeeping keeps the seat; the retry credits the leaver once and only then deletes it', async () => {
+    const t = unoTwoSeats()
+    const db = makeDb(t)
+    let awards = 0
+    const real = db.supabase.rpc
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      if (name === 'award_room_game_points_fenced' && ++awards === 1)
+        return Promise.resolve({ data: null, error: { message: 'boom' } })
+      return real(name, args)
+    }
+    // the leave itself succeeded (the finish landed); the first bookkeeping run failed and stays owed
+    expect(await removeUnoPlayer(db.supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(t.players.map((p) => p.id)).toContain('B')
+    expect(t.games[0].finish_bookkeeping).toMatchObject({ leaver: 'B', attempts: 1 })
+    expect(credit(t, 'B')).toEqual([0, 0])
+    // a repeat leave runs the owed bookkeeping first, then decides the seat again
+    expect(await removeUnoPlayer(db.supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(awards).toBe(2)
+    expect(credit(t, 'B')).toEqual([15, 1])
+    expect(t.players.map((p) => p.id)).not.toContain('B')
+    expect(t.games[0].finish_bookkeeping).toBeNull()
+    // exactly once: a further recovery changes nothing
+    expect(await removeUnoPlayer(db.supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(awards).toBe(2)
+    expect(credit(t, 'B')).toEqual([15, 1])
+  })
+
+  it('a runner whose lease was taken over is fenced: it neither credits nor deletes the seat', async () => {
+    const t = unoTwoSeats()
+    const db = makeDb(t)
+    const real = db.supabase.rpc
+    let tookOver = false
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      // another runner takes the lease over right before this runner's award lands
+      if (name === 'award_room_game_points_fenced' && !tookOver) {
+        tookOver = true
+        t.games[0].finish_bookkeeping = {
+          ...(t.games[0].finish_bookkeeping as Row),
+          owner: 'someone-else',
+          lease_until: 'live',
+        }
+      }
+      return real(name, args)
+    }
+    expect(await removeUnoPlayer(db.supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(credit(t, 'B')).toEqual([0, 0])
+    expect(t.players.map((p) => p.id)).toContain('B')
+    expect(t.games[0].finish_bookkeeping).toMatchObject({ leaver: 'B', owner: 'someone-else' })
+  })
+
+  it('a bookkeeping that gives up releases the seat with the marker (nothing reads it any more)', async () => {
+    const t = unoTwoSeats()
+    const db = makeDb(t)
+    const real = db.supabase.rpc
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) =>
+      name === 'award_room_game_points_fenced'
+        ? Promise.resolve({ data: null, error: { message: 'boom' } })
+        : real(name, args)
+    // every run fails: the seat stays while the marker is owed, and goes together with it when the cap (5 attempts) is reached
+    expect(await removeUnoPlayer(db.supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(t.players.map((p) => p.id)).toContain('B')
+    for (let i = 0; i < 8 && t.games[0].finish_bookkeeping; i += 1) await removeUnoPlayer(db.supabase, 'G', 'B', 'B')
+    expect(credit(t, 'B')).toEqual([0, 0])
+    expect(t.players.map((p) => p.id)).not.toContain('B')
+    expect(t.games[0].finish_bookkeeping).toBeNull()
   })
 })

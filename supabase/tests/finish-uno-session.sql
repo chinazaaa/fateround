@@ -198,7 +198,8 @@ begin
     jsonb_build_object('abcdef00-0000-0000-0000-0000000000ab', 15));
 end $$;
 
--- 6. Reaching the series target records the series winner; a leaver's rows are removed in the same step.
+-- 6. Reaching the series target records the series winner; a leaver's hand is removed in the same step (the SEAT is carried in the
+--    marker owed by the finish and deleted with it: see 6aa).
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GU6', 6, true);
@@ -210,7 +211,8 @@ begin
   perform pg_temp.assert_eq('6 status', v_out->>'status', 'finished');
   perform pg_temp.assert_eq('6 total', (pg_temp.g('GU6')).uno_series_scores->>(pg_temp.pid(61)::text), '110');
   perform pg_temp.assert_eq('6 series winner', (pg_temp.g('GU6')).uno_series_winner_id, pg_temp.pid(61)::text);
-  perform pg_temp.assert_eq('6 leaver player removed', (select count(*) from public.players where id = pg_temp.pid(62)), 0::bigint);
+  perform pg_temp.assert_eq('6 leaver seat awaits the bookkeeping that credits it', (select count(*) from public.players where id = pg_temp.pid(62)), 1::bigint);
+  perform pg_temp.assert_eq('6 the marker carries the leaver', (pg_temp.g('GU6')).finish_bookkeeping->>'leaver', pg_temp.pid(62)::text);
   perform pg_temp.assert_eq('6 leaver hand removed', (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(62)), 0::bigint);
   -- a series that is already won is not extended
   perform pg_temp.mk('GU7', 7, true);
@@ -769,8 +771,9 @@ begin
   perform pg_temp.assert_eq('6u team-up: the seat stays in the rotation', (pg_temp.sess('GXU2')).turn_order,
     array[pg_temp.pid(731), pg_temp.pid(732), pg_temp.pid(733)]);
   perform pg_temp.assert_eq('6u team-up: still marked', (pg_temp.sess('GXU2')).left_player_ids, jsonb_build_array(pg_temp.pid(733)::text));
-  perform pg_temp.assert_eq('6u team-up: rows deleted', ((select count(*) from public.players where id = pg_temp.pid(733)),
-    (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(733)))::text, '(0,0)');
+  perform pg_temp.assert_eq('6u team-up: hand deleted, seat carried by the owed marker', ((select count(*) from public.players where id = pg_temp.pid(733)),
+    (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(733)),
+    (pg_temp.g('GXU2')).finish_bookkeeping->>'leaver')::text, '(1,0,' || pg_temp.pid(733)::text || ')');
 end $$;
 
 -- 6v. Malformed elements are `invalid` (never a raised error) in the finish and the move; an already-published game
@@ -914,5 +917,190 @@ select pg_temp.assert_eq('priv leave service_role', has_function_privilege('serv
 select pg_temp.assert_eq('priv lobby anon', has_function_privilege('anon', 'public.remove_uno_lobby_seat(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv lobby authenticated', has_function_privilege('authenticated', 'public.remove_uno_lobby_seat(text, uuid)', 'execute'), false);
 select pg_temp.assert_eq('priv lobby service_role', has_function_privilege('service_role', 'public.remove_uno_lobby_seat(text, uuid)', 'execute'), true);
+
+-- 6aa. A finishing leave is credited exactly once. The post-finish bookkeeping finds the room members to credit through the game's
+--      players rows, so the leaver's SEAT must outlive the finish transaction and go together with the marker that is owed: it is
+--      carried in finish_bookkeeping.leaver and deleted by complete_finish_bookkeeping / fail_finish_bookkeeping (the lease owner,
+--      under the games lock). pg_temp.bk_award stands in for the TS read of awardRoomGamePoints (every non-spectator seat linked to a
+--      room member earns 15) and applies it through the REAL fenced writer.
+create function pg_temp.mem(n int, k int) returns uuid language sql as $$ select ('10000000-0000-0000-0000-' || lpad((n * 10 + k)::text, 12, '0'))::uuid $$;
+create function pg_temp.pts(n int, k int) returns text language sql as $$
+  select room_points || '/' || games_played from public.room_members where id = pg_temp.mem(n, k) $$;
+create function pg_temp.mkroom(gid text, n int) returns void language plpgsql as $$
+begin
+  insert into public.rooms (id, name) values ('RM' || gid, 'room ' || gid);
+  for k in 1..3 loop
+    insert into public.room_members (id, room_id, member_code, display_name) values (pg_temp.mem(n, k), 'RM' || gid, 'MC' || gid || k, 'M' || k);
+    update public.players set room_member_id = pg_temp.mem(n, k) where id = pg_temp.pid(n * 10 + k);
+  end loop;
+  insert into public.room_games (room_id, game_id) values ('RM' || gid, gid);
+end $$;
+create function pg_temp.bk_award(gid text, owner uuid) returns text language plpgsql as $$
+declare v_awards jsonb;
+begin
+  select coalesce(jsonb_agg(jsonb_build_object('member_id', p.room_member_id, 'points', 15)), '[]'::jsonb) into v_awards
+    from public.players p where p.game_id = gid and coalesce(p.spectator, false) = false and p.room_member_id is not null;
+  return public.award_room_game_points_fenced(gid, owner, v_awards);
+end $$;
+create function pg_temp.seat(n int, k int) returns bigint language sql as $$ select count(*) from public.players where id = pg_temp.pid(n * 10 + k) $$;
+
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUC1', 91, false);
+  v_o1 uuid := '00000000-0000-0000-0000-0000000000a1';
+  v_o2 uuid := '00000000-0000-0000-0000-0000000000a2';
+  v_o3 uuid := '00000000-0000-0000-0000-0000000000a3';
+  v_out jsonb;
+  v_claim jsonb;
+begin
+  perform pg_temp.mkroom('GUC1', 91);
+  -- B (seat 2) leaves and that ends the round: A wins
+  v_out := public.finish_uno_session('GUC1', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(911), 'status_message', 'B left'),
+    '[]'::jsonb, null, null, pg_temp.pid(912));
+  perform pg_temp.assert_eq('6aa finished', v_out->>'status', 'finished');
+  perform pg_temp.assert_eq('6aa the leaver hand is gone', (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(912)), 0::bigint);
+  perform pg_temp.assert_eq('6aa the leaver SEAT is still there for the bookkeeping', pg_temp.seat(91, 2), 1::bigint);
+  perform pg_temp.assert_eq('6aa the rotation drops the leaver', (pg_temp.sess('GUC1')).turn_order, array[pg_temp.pid(911), pg_temp.pid(913)]);
+  perform pg_temp.assert_eq('6aa the marker names the leaver and this finish', ((pg_temp.g('GUC1')).finish_bookkeeping->>'leaver', ((pg_temp.g('GUC1')).finish_bookkeeping->>'finished_at')::timestamptz = (pg_temp.g('GUC1')).finished_at)::text,
+    '(' || pg_temp.pid(912)::text || ',t)');
+  -- the lease functions only merge into the marker: the leaver survives claim / renew / release
+  v_claim := public.claim_finish_bookkeeping('GUC1', 300, v_o1);
+  perform pg_temp.assert_eq('6aa claimed', v_claim->>'status', 'claimed');
+  perform pg_temp.assert_eq('6aa renewed', public.renew_finish_bookkeeping('GUC1', 300, v_o1), 'renewed');
+  perform pg_temp.assert_eq('6aa released', public.release_finish_bookkeeping('GUC1', v_o1), 'released');
+  perform pg_temp.assert_eq('6aa marker still carries the leaver', (pg_temp.g('GUC1')).finish_bookkeeping->>'leaver', pg_temp.pid(912)::text);
+  -- a repeat leave of the leaver, and a Team-Up style cleanup, wait for the bookkeeping that reads the seat
+  perform pg_temp.assert_eq('6aa a repeat leave waits', public.remove_uno_lobby_seat('GUC1', pg_temp.pid(912))->>'status', 'bookkeeping_pending');
+  perform pg_temp.assert_eq('6aa still seated', pg_temp.seat(91, 2), 1::bigint);
+  -- the real run: claim, award (reads the seat), complete
+  perform pg_temp.assert_eq('6aa claimed again', public.claim_finish_bookkeeping('GUC1', 300, v_o2)->>'status', 'claimed');
+  perform pg_temp.assert_eq('6aa award', pg_temp.bk_award('GUC1', v_o2), 'awarded');
+  perform pg_temp.assert_eq('6aa the LEAVER is credited', pg_temp.pts(91, 2), '15/1');
+  perform pg_temp.assert_eq('6aa the others are credited', (pg_temp.pts(91, 1), pg_temp.pts(91, 3))::text, '(15/1,15/1)');
+  perform pg_temp.assert_eq('6aa seat survives the award until completion', pg_temp.seat(91, 2), 1::bigint);
+  -- a STALE completion (another owner: the lease was taken over / never held) neither clears the marker nor deletes the seat
+  perform pg_temp.assert_eq('6aa stale owner is refused', public.complete_finish_bookkeeping('GUC1', v_o1), 'not_owner');
+  perform pg_temp.assert_eq('6aa stale owner: seat kept', pg_temp.seat(91, 2), 1::bigint);
+  perform pg_temp.assert_eq('6aa stale owner: marker kept', (pg_temp.g('GUC1')).finish_bookkeeping is not null, true);
+  perform pg_temp.assert_eq('6aa the owner completes', public.complete_finish_bookkeeping('GUC1', v_o2), 'completed');
+  perform pg_temp.assert_eq('6aa the seat goes with the marker', (pg_temp.seat(91, 2), (pg_temp.g('GUC1')).finish_bookkeeping is null)::text, '(0,t)');
+  perform pg_temp.assert_eq('6aa the others keep their seats', (pg_temp.seat(91, 1), pg_temp.seat(91, 3))::text, '(1,1)');
+  -- exactly once: a replayed award and a repeated completion change nothing
+  perform pg_temp.assert_eq('6aa nothing owed any more', public.claim_finish_bookkeeping('GUC1', 300, v_o3)->>'status', 'none');
+  perform pg_temp.assert_eq('6aa a replayed award is refused', pg_temp.bk_award('GUC1', null), 'already_awarded');
+  perform pg_temp.assert_eq('6aa credited exactly once', (pg_temp.pts(91, 1), pg_temp.pts(91, 2), pg_temp.pts(91, 3))::text, '(15/1,15/1,15/1)');
+  perform pg_temp.assert_eq('6aa a repeated completion is a no-op', public.complete_finish_bookkeeping('GUC1', v_o2), 'none');
+  -- the departed seat is gone for good: a repeat leave is a plain (idempotent) removal
+  perform pg_temp.assert_eq('6aa a repeat leave after completion', public.remove_uno_lobby_seat('GUC1', pg_temp.pid(912))->>'status', 'removed');
+end $$;
+
+-- 6ab. Retry / recovery: a bookkeeping that fails keeps the seat (the retry still reads it), a takeover after a stalled runner
+--      still credits the leaver once, and a stale runner's late write is fenced; giving up releases the seat with the marker.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUC2', 92, false);
+  v_o1 uuid := '00000000-0000-0000-0000-0000000000b1';
+  v_o2 uuid := '00000000-0000-0000-0000-0000000000b2';
+  v_o3 uuid := '00000000-0000-0000-0000-0000000000b3';
+begin
+  perform pg_temp.mkroom('GUC2', 92);
+  perform public.finish_uno_session('GUC2', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(921), 'status_message', 'C left'),
+    '[]'::jsonb, null, null, pg_temp.pid(923));
+  -- first runner: claims, then its step fails
+  perform public.claim_finish_bookkeeping('GUC2', 300, v_o1);
+  perform pg_temp.assert_eq('6ab a failed run retries', public.fail_finish_bookkeeping('GUC2', v_o1, 5), 'retry');
+  perform pg_temp.assert_eq('6ab the seat stays for the retry', pg_temp.seat(92, 3), 1::bigint);
+  perform pg_temp.assert_eq('6ab the marker keeps the leaver and counts the attempt', ((pg_temp.g('GUC2')).finish_bookkeeping->>'leaver', (pg_temp.g('GUC2')).finish_bookkeeping->>'attempts')::text,
+    '(' || pg_temp.pid(923)::text || ',1)');
+  -- second runner stalls past its lease; a third takes over
+  perform public.claim_finish_bookkeeping('GUC2', 300, v_o2);
+  update public.games set finish_bookkeeping = jsonb_set(finish_bookkeeping, '{lease_until}', to_jsonb('2020-01-01T00:00:00.000Z'::text)) where id = 'GUC2';
+  perform pg_temp.assert_eq('6ab takeover', public.claim_finish_bookkeeping('GUC2', 300, v_o3)->>'status', 'claimed');
+  -- the stalled runner wakes up: its award, its completion and its failure are all fenced and delete nothing
+  perform pg_temp.assert_eq('6ab stale award fenced', pg_temp.bk_award('GUC2', v_o2), 'not_owner');
+  perform pg_temp.assert_eq('6ab stale completion fenced', public.complete_finish_bookkeeping('GUC2', v_o2), 'not_owner');
+  perform pg_temp.assert_eq('6ab stale failure fenced', public.fail_finish_bookkeeping('GUC2', v_o2, 1), 'not_owner');
+  perform pg_temp.assert_eq('6ab nothing changed for the stale runner', (pg_temp.seat(92, 3), pg_temp.pts(92, 3))::text, '(1,0/0)');
+  -- the new owner credits the leaver and completes
+  perform pg_temp.assert_eq('6ab award by the new owner', pg_temp.bk_award('GUC2', v_o3), 'awarded');
+  perform pg_temp.assert_eq('6ab leaver credited', pg_temp.pts(92, 3), '15/1');
+  perform pg_temp.assert_eq('6ab completed', public.complete_finish_bookkeeping('GUC2', v_o3), 'completed');
+  perform pg_temp.assert_eq('6ab seat gone, credited once', (pg_temp.seat(92, 3), pg_temp.pts(92, 3), pg_temp.bk_award('GUC2', null))::text, '(0,15/1,already_awarded)');
+end $$;
+
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUC3', 93, false);
+  v_o1 uuid := '00000000-0000-0000-0000-0000000000c1';
+begin
+  perform pg_temp.mkroom('GUC3', 93);
+  perform public.finish_uno_session('GUC3', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(931), 'status_message', 'B left'),
+    '[]'::jsonb, null, null, pg_temp.pid(932));
+  -- the bookkeeping gives up (a step that never succeeds): nothing will read the seat again, so it goes with the marker
+  perform public.claim_finish_bookkeeping('GUC3', 300, v_o1);
+  perform pg_temp.assert_eq('6ab gave up', public.fail_finish_bookkeeping('GUC3', v_o1, 1), 'gave_up');
+  perform pg_temp.assert_eq('6ab gave up: seat released with the marker', (pg_temp.seat(93, 2), (pg_temp.g('GUC3')).finish_bookkeeping is null)::text, '(0,t)');
+  perform pg_temp.assert_eq('6ab the failure is recorded', (select count(*) from public.finish_bookkeeping_failures where game_id = 'GUC3'), 1::bigint);
+end $$;
+
+-- 6ac. The completion deletes only the marked seat of THIS finished game: a marker for another game's player, a malformed leaver,
+--      a game that is no longer finished, and a finish without a leaver delete nothing.
+do $$
+declare
+  v_o1 uuid := '00000000-0000-0000-0000-0000000000d1';
+begin
+  perform pg_temp.mk('GUC4', 94, false);
+  perform pg_temp.mk('GUC5', 95, false);
+  perform pg_temp.mk('GUC6', 96, false);
+  perform pg_temp.mk('GUC7', 97, false);
+  -- a marker naming a player of ANOTHER game
+  update public.games set status = 'finished', finished_at = now(),
+    finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0, 'owner', v_o1::text, 'leaver', pg_temp.pid(951)) where id = 'GUC4';
+  perform pg_temp.assert_eq('6ac completes', public.complete_finish_bookkeeping('GUC4', v_o1), 'completed');
+  perform pg_temp.assert_eq('6ac another game seat untouched', (pg_temp.seat(95, 1), (select count(*) from public.players where game_id = 'GUC4'))::text, '(1,3)');
+  -- a malformed leaver deletes nothing and does not raise
+  update public.games set status = 'finished', finished_at = now(),
+    finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0, 'owner', v_o1::text, 'leaver', 'not-a-uuid') where id = 'GUC5';
+  perform pg_temp.assert_eq('6ac malformed leaver', public.complete_finish_bookkeeping('GUC5', v_o1), 'completed');
+  perform pg_temp.assert_eq('6ac malformed leaver deletes nothing', (select count(*) from public.players where game_id = 'GUC5'), 3::bigint);
+  -- a game that is no longer finished (reopened): the marker is cleared, the seat (a lobby seat now) is left to the lobby functions
+  update public.games set status = 'waiting',
+    finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0, 'owner', v_o1::text, 'leaver', pg_temp.pid(961)) where id = 'GUC6';
+  perform pg_temp.assert_eq('6ac reopened game', public.complete_finish_bookkeeping('GUC6', v_o1), 'completed');
+  perform pg_temp.assert_eq('6ac reopened game: seat kept', pg_temp.seat(96, 1), 1::bigint);
+  -- a finish WITHOUT a leaver carries no leaver and deletes no seat
+  perform public.finish_uno_session('GUC7', (pg_temp.sess('GUC7')).updated_at, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6ac no leaver key', (pg_temp.g('GUC7')).finish_bookkeeping ? 'leaver', false);
+  perform public.claim_finish_bookkeeping('GUC7', 300, v_o1);
+  perform pg_temp.assert_eq('6ac completes without a leaver', public.complete_finish_bookkeeping('GUC7', v_o1), 'completed');
+  perform pg_temp.assert_eq('6ac all seats kept', (select count(*) from public.players where game_id = 'GUC7'), 3::bigint);
+  -- the helper is not callable from the API roles
+  perform pg_temp.assert_eq('6ac helper anon', has_function_privilege('anon', 'public.finish_bookkeeping_remove_leaver(text, jsonb)', 'execute'), false);
+  perform pg_temp.assert_eq('6ac helper authenticated', has_function_privilege('authenticated', 'public.finish_bookkeeping_remove_leaver(text, jsonb)', 'execute'), false);
+  perform pg_temp.assert_eq('6ac helper service_role', has_function_privilege('service_role', 'public.finish_bookkeeping_remove_leaver(text, jsonb)', 'execute'), false);
+  perform pg_temp.assert_eq('6ac complete service_role', has_function_privilege('service_role', 'public.complete_finish_bookkeeping(text, uuid)', 'execute'), true);
+  perform pg_temp.assert_eq('6ac complete anon', has_function_privilege('anon', 'public.complete_finish_bookkeeping(text, uuid)', 'execute'), false);
+  perform pg_temp.assert_eq('6ac fail authenticated', has_function_privilege('authenticated', 'public.fail_finish_bookkeeping(text, uuid, integer)', 'execute'), false);
+end $$;
+
+-- 6ad. Team-Up: the finishing leave is credited the same way, and the departure cleanup waits for the owed bookkeeping.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUC8', 98, false);
+  v_o1 uuid := '00000000-0000-0000-0000-0000000000e1';
+begin
+  update public.games set uno_team_mode = true where id = 'GUC8';
+  perform pg_temp.mkroom('GUC8', 98);
+  perform public.finish_uno_session('GUC8', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(981), 'status_message', 'C left',
+    'left_player_ids', jsonb_build_array(pg_temp.pid(983)::text)), '[]'::jsonb, null, null, pg_temp.pid(983));
+  perform pg_temp.assert_eq('6ad seat waits', pg_temp.seat(98, 3), 1::bigint);
+  perform pg_temp.assert_eq('6ad departure cleanup waits', public.complete_uno_departure('GUC8', pg_temp.pid(983))->>'status', 'bookkeeping_pending');
+  perform public.claim_finish_bookkeeping('GUC8', 300, v_o1);
+  perform pg_temp.assert_eq('6ad award', pg_temp.bk_award('GUC8', v_o1), 'awarded');
+  perform pg_temp.assert_eq('6ad leaver credited', pg_temp.pts(98, 3), '15/1');
+  perform pg_temp.assert_eq('6ad completed', public.complete_finish_bookkeeping('GUC8', v_o1), 'completed');
+  perform pg_temp.assert_eq('6ad seat gone', pg_temp.seat(98, 3), 0::bigint);
+  perform pg_temp.assert_eq('6ad cleanup after completion', public.complete_uno_departure('GUC8', pg_temp.pid(983))->>'status', 'already_removed');
+end $$;
 
 rollback;

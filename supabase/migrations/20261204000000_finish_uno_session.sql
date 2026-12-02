@@ -21,9 +21,11 @@
 --     function: a stale caller changes nothing).
 --   * otherwise, atomically: the session patch (+ phase finished, turn_deadline_at null), the final hand rows /
 --     stats, the series points (added in SQL, only while scoring is on and no series winner exists), the
---     spectator flags, the optional removal of a leaver's hand + player rows, and the games-row flip (status
+--     spectator flags, the optional removal of a leaver's hand row, and the games-row flip (status
 --     finished, finished_at, and the durable finish_bookkeeping marker owed by exactly this finish, the same
---     tracked mechanism game-finish.ts / settle_host_leave use) -> `finished`.
+--     tracked mechanism game-finish.ts / settle_host_leave use) -> `finished`. A leaver's SEAT (the players row) is
+--     NOT deleted here: the post-finish bookkeeping (room points, round facts) reads players to find the room members
+--     to credit, so the seat is carried in that marker (`leaver`) and deleted together with it, see the end of this file.
 --   * a malformed payload (non-object patch, unknown / protected column, a hand / series / spectator / removal entry
 --     that is null, mistyped, duplicated or not part of THIS game) -> `invalid` with a `reason`, nothing written.
 -- jsonb outcome: { status: finished | already_finished | lost | invalid, games_flipped: bool, finished_at?, reason? }
@@ -40,7 +42,8 @@
 -- A hand write for a player who has since left matches no row and is ignored (the move is not rejected for it);
 -- null / mistyped / duplicated ids are rejected exactly as in the finish function.
 --
--- Everything here is new functions; no existing table or function is altered.
+-- Everything here is new functions, except complete_finish_bookkeeping / fail_finish_bookkeeping, which are re-created at the end of
+-- this file (unchanged unless the marker carries a `leaver`).
 
 -- A JSON null aimed at a NOT NULL column is a malformed payload: it converts fine, and the UPDATE / INSERT would then
 -- RAISE (outside any handler) instead of answering `invalid`. The functions below reject it first, before writing.
@@ -402,18 +405,27 @@ begin
     if not (coalesce(v_game.uno_team_mode, false) and coalesce(v_game.uno_mode, 'classic') <> 'no_mercy') then
       update public.uno_sessions set turn_order = array_remove(turn_order, p_remove_player_id) where game_id = v_id;
     end if;
+    -- The leaver's hand goes with the finish (the ranking never counted it), but the SEAT (the players row) is still the leaver's
+    -- room credit: awardRoomGamePoints / the trophy snapshot read players to find the room members to credit. It is therefore
+    -- deleted by the bookkeeping that reads it, in the same statement that clears the owed marker (see below).
     delete from public.uno_player_hands where game_id = v_id and player_id = p_remove_player_id;
-    delete from public.players where id = p_remove_player_id and game_id = v_id;
   end if;
 
-  -- the instant the result is PUBLISHED: taken after the final row writes (scores, hands, the leaver's rows), right before the games write
+  -- the instant the result is PUBLISHED: taken after the final row writes (scores, hands, the leaver's hand), right before the games write
   v_now := clock_timestamp();
   update public.games
     set status = 'finished',
         finished_at = v_now,
+        -- the departing seat travels in the marker owed by exactly this finish: complete_finish_bookkeeping / fail_finish_bookkeeping
+        -- delete it, under the games lock and the lease, once the bookkeeping no longer needs it
         finish_bookkeeping = jsonb_build_object('finished_at', v_now, 'attempts', 0)
+          || case when p_remove_player_id is not null then jsonb_build_object('leaver', p_remove_player_id) else '{}'::jsonb end
     where id = v_id and status in ('waiting', 'active');
   v_flipped := found;
+  -- no marker was written (nothing is owed by this call): the seat has nothing to wait for
+  if p_remove_player_id is not null and not v_flipped then
+    delete from public.players where id = p_remove_player_id and game_id = v_id;
+  end if;
 
   -- the publication time of THIS call only when it published the game; otherwise the time already stored on the game row
   return jsonb_build_object('status', 'finished', 'games_flipped', v_flipped,
@@ -881,3 +893,109 @@ $$;
 
 revoke execute on function public.remove_uno_lobby_seat(text, uuid) from public, anon, authenticated;
 grant execute on function public.remove_uno_lobby_seat(text, uuid) to service_role;
+
+-- ---------------------------------------------------------------------------------------------------------------------
+-- A finishing LEAVE must not take the leaver's seat away from the bookkeeping that credits the round.
+--
+-- Room points and the trophy snapshot find the room members to credit through the game's `players` rows. A leave that ends the
+-- round used to delete its leaver's seat inside the finish transaction, i.e. BEFORE that bookkeeping ran, so the leaver lost
+-- the room credit they had always received (the old order was: hand row, flip + bookkeeping, then the seat). The seat is now
+-- carried in the marker the finish writes in the same statement that flips the game (`finish_bookkeeping.leaver`), and is
+-- deleted by whichever function ends that marker: complete_finish_bookkeeping (the bookkeeping ran) or fail_finish_bookkeeping
+-- when it gives up (nothing reads the seat any more). Both already lock the games row and require the lease owner, so:
+--   * the locked marker decides, never an earlier read of the caller: a runner that lost its lease (`not_owner`) or finds the
+--     marker gone (`none`) deletes nothing;
+--   * the marker belongs to exactly one finish (it is replaced by the next one and no rematch can start while it is owed), and the
+--     delete is scoped to this game and applies only while the game is `finished`;
+--   * lock order stays games row, then players (the session row is not touched).
+-- Every other marker key is carried unchanged by claim / renew / release / fail-retry (they only merge keys into it).
+-- ---------------------------------------------------------------------------------------------------------------------
+create or replace function public.finish_bookkeeping_remove_leaver(p_game_id text, p_marker jsonb)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_removed boolean;
+begin
+  -- the caller holds the games row lock (it read the marker FOR UPDATE); a marker without a well-formed leaver deletes nothing
+  if p_marker is null or jsonb_typeof(p_marker->'leaver') is distinct from 'string'
+     or (p_marker->>'leaver') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+    return false;
+  end if;
+  delete from public.players p
+    where p.id = (p_marker->>'leaver')::uuid and p.game_id = p_game_id
+      and exists (select 1 from public.games g where g.id = p_game_id and g.status = 'finished');
+  v_removed := found;
+  return v_removed;
+end;
+$$;
+
+revoke execute on function public.finish_bookkeeping_remove_leaver(text, jsonb) from public, anon, authenticated, service_role;
+
+-- The bookkeeping ran to completion: delete the finishing leaver's seat (if the marker carries one) and clear the marker, in ONE
+-- transaction. 'completed', 'none' or 'not_owner'.
+create or replace function public.complete_finish_bookkeeping(p_game_id text, p_owner uuid)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_marker jsonb;
+begin
+  select g.finish_bookkeeping into v_marker from public.games g where g.id = p_game_id for update;
+  if v_marker is null then
+    return 'none';
+  end if;
+  if v_marker->>'owner' is distinct from p_owner::text then
+    return 'not_owner';
+  end if;
+  perform public.finish_bookkeeping_remove_leaver(p_game_id, v_marker);
+  update public.games set finish_bookkeeping = null where id = p_game_id;
+  return 'completed';
+end;
+$$;
+
+-- The bookkeeping did not complete: hand the lease back and count the attempt so it is retried (the seat stays: the retry still
+-- reads it). After p_max_attempts the failure is recorded in finish_bookkeeping_failures and the marker is dropped together with the
+-- leaver's seat ('gave_up'). 'retry', 'gave_up', 'none' or 'not_owner'.
+create or replace function public.fail_finish_bookkeeping(p_game_id text, p_owner uuid, p_max_attempts integer)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_marker jsonb;
+  v_attempts integer;
+begin
+  select g.finish_bookkeeping into v_marker from public.games g where g.id = p_game_id for update;
+  if v_marker is null then
+    return 'none';
+  end if;
+  if v_marker->>'owner' is distinct from p_owner::text then
+    return 'not_owner';
+  end if;
+  v_attempts := coalesce((v_marker->>'attempts')::integer, 0) + 1;
+  if v_attempts >= greatest(p_max_attempts, 1) then
+    insert into public.finish_bookkeeping_failures (game_id, finished_at, attempts)
+    values (p_game_id, (v_marker->>'finished_at')::timestamptz, v_attempts)
+    on conflict (game_id, finished_at) do update set attempts = excluded.attempts, failed_at = now();
+    -- nothing will read the seat again: a leaver's seat must not outlive the marker that was the only thing keeping it
+    perform public.finish_bookkeeping_remove_leaver(p_game_id, v_marker);
+    update public.games set finish_bookkeeping = null where id = p_game_id;
+    return 'gave_up';
+  end if;
+  update public.games
+     set finish_bookkeeping = (v_marker - 'lease_until' - 'owner') || jsonb_build_object('attempts', v_attempts)
+   where id = p_game_id;
+  return 'retry';
+end;
+$$;
+
+revoke execute on function public.complete_finish_bookkeeping(text, uuid) from public, anon, authenticated;
+grant execute on function public.complete_finish_bookkeeping(text, uuid) to service_role;
+revoke execute on function public.fail_finish_bookkeeping(text, uuid, integer) from public, anon, authenticated;
+grant execute on function public.fail_finish_bookkeeping(text, uuid, integer) to service_role;
