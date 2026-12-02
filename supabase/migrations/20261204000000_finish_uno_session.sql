@@ -520,6 +520,7 @@ begin
   v_next := jsonb_populate_record(v_session, p_session_patch);
   if v_next.current_turn_index is null or v_next.current_turn_index < 0
      or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0)
+     or array_lower(v_next.turn_order, 1) is distinct from 1
      or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
@@ -634,10 +635,20 @@ begin
     return jsonb_build_object('status', 'none', 'reason', 'game_missing');
   end if;
   select * into v_session from public.uno_sessions where game_id = v_id for update;
+  -- a finishing leave records its leaver only in the finish marker (not in left_player_ids): while that bookkeeping is still owed the
+  -- seat stays and the caller must run / wait for it, never be told the seat is merely retained
+  if v_status = 'finished' and v_pending is not null and v_pending->>'leaver' = p_player_id::text
+     and exists (select 1 from public.players p where p.id = p_player_id and p.game_id = v_id) then
+    return jsonb_build_object('status', 'bookkeeping_pending');
+  end if;
   if not found or jsonb_typeof(v_session.left_player_ids) is distinct from 'array'
      or not (v_session.left_player_ids ? p_player_id::text) then
     -- no marked departure for this player: in a still PUBLISHED round that is an ordinary (retained) seat; in any other state
     -- (a rematch replaced or reopened the round) the caller's view of a published result is stale
+    -- (a finishing leaver whose owed bookkeeping just ran has no seat any more: that is a completed departure, not a retained seat)
+    if v_status = 'finished' and not exists (select 1 from public.players p where p.id = p_player_id and p.game_id = v_id) then
+      return jsonb_build_object('status', 'already_removed');
+    end if;
     return jsonb_build_object('status', case when v_status = 'finished' then 'none' else 'not_published' end);
   end if;
   -- a marker identifies its round while that round is the PUBLISHED one or the RUNNING one (a start replaces the whole session, so a
@@ -755,6 +766,7 @@ begin
   v_next := jsonb_populate_record(v_session, p_session_patch);
   if v_next.current_turn_index is null or v_next.current_turn_index < 0
      or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0)
+     or array_lower(v_next.turn_order, 1) is distinct from 1
      or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
@@ -949,7 +961,8 @@ begin
   if v_marker is null then
     return 'none';
   end if;
-  if v_marker->>'owner' is distinct from p_owner::text then
+  -- a NULL token never settles anything (a marker without an owner is unclaimed)
+  if p_owner is null or v_marker->>'owner' is distinct from p_owner::text then
     return 'not_owner';
   end if;
   perform public.finish_bookkeeping_remove_leaver(p_game_id, v_marker);
@@ -975,7 +988,8 @@ begin
   if v_marker is null then
     return 'none';
   end if;
-  if v_marker->>'owner' is distinct from p_owner::text then
+  -- a NULL token never settles anything (a marker without an owner is unclaimed)
+  if p_owner is null or v_marker->>'owner' is distinct from p_owner::text then
     return 'not_owner';
   end if;
   v_attempts := coalesce((v_marker->>'attempts')::integer, 0) + 1;

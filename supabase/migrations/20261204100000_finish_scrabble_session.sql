@@ -197,6 +197,13 @@ begin
      and array_ndims((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order) > 1 then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
   end if;
+  -- a supplied rotation names real seats and is one-based: a null element or a [2:n] lower bound would publish a rotation the
+  -- one-based turn lookups cannot read
+  if p_session_patch ? 'turn_order' and (
+       exists (select 1 from unnest((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order) t where t is null)
+       or array_lower((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order, 1) > 1) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end if;
 
   -- Every state write: an object, a non-null uuid-shaped player_id that has a state row in THIS game, only known keys
   -- with the right types, and no player twice.
@@ -385,6 +392,7 @@ begin
   v_next := jsonb_populate_record(v_session, p_session_patch);
   if v_next.current_turn_index is null or v_next.current_turn_index < 0
      or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0)
+     or array_lower(v_next.turn_order, 1) is distinct from 1
      or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
@@ -626,6 +634,7 @@ begin
   v_next := jsonb_populate_record(v_session, p_session_patch);
   if v_next.current_turn_index is null or v_next.current_turn_index < 0
      or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0)
+     or array_lower(v_next.turn_order, 1) is distinct from 1
      or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;

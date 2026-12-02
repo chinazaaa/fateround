@@ -328,12 +328,17 @@ end $$;
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GZR4', 65);
+  t0 timestamptz;
+  t1 timestamptz;
 begin
   v_v := pg_temp.mk('GZR5', 66);
   perform pg_temp.assert_eq('6e4 round array', public.finish_scrabble_session('GZR5', v_v, '{}'::jsonb, '[]'::jsonb, null, '[]'::jsonb)->>'reason', 'round');
   perform pg_sleep(0.05);
+  t0 := clock_timestamp();
   perform public.finish_scrabble_session('GZR5', v_v, '{}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6e4 finished_at is the publication time', (pg_temp.g('GZR5')).finished_at > now(), true);
+  t1 := clock_timestamp();
+  -- statement_timestamp() (or now()) would be EARLIER than t0: only a stamp taken while the RPC runs falls inside the bounds
+  perform pg_temp.assert_eq('6e4 finished_at is the publication time', (pg_temp.g('GZR5')).finished_at between t0 and t1, true);
 end $$;
 
 -- 6e5. Malformed elements are `invalid` (never a raised error) in the finish and the move; an already-published game
@@ -380,7 +385,9 @@ begin
   perform pg_temp.assert_eq('6e6 chess: no deadline', (pg_temp.sess('GZW1')).turn_deadline_at is null, true);
   -- an unflagged move leaves the running clock exactly as it is
   v_v := (pg_temp.sess('GZW1')).turn_started_at;
-  perform public.apply_scrabble_move('GZW1', (pg_temp.sess('GZW1')).updated_at, '{}'::jsonb, '[]'::jsonb, false);
+  perform pg_temp.assert_eq('6e6 unflagged move applies', public.apply_scrabble_move('GZW1', (pg_temp.sess('GZW1')).updated_at,
+    '{"status_message":"unflagged"}'::jsonb, '[]'::jsonb, false)->>'status', 'applied');
+  perform pg_temp.assert_eq('6e6 unflagged move stores its patch', (pg_temp.sess('GZW1')).status_message, 'unflagged');
   perform pg_temp.assert_eq('6e6 unflagged move keeps the clock', (pg_temp.sess('GZW1')).turn_started_at, v_v);
   t0 := clock_timestamp();
   perform pg_temp.assert_eq('6e6 leave restarts the clock', public.leave_scrabble_seat('GZW2', pg_temp.pid(702), v_w,
@@ -722,6 +729,12 @@ begin
   perform pg_temp.assert_eq('6k3 move: replacing the dealt rotation', public.apply_scrabble_move('GZK1', v_v,
     jsonb_build_object('current_turn_index', 0, 'turn_order', jsonb_build_array(pg_temp.pid(999), pg_temp.pid(912), pg_temp.pid(913))), '[]'::jsonb)->>'reason', 'turn_order');
   perform pg_temp.assert_eq('6k3 move: null rotation seat', public.apply_scrabble_move('GZK1', v_v, '{"turn_order":[null,null,null]}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
+  -- the FINISH validates a supplied rotation too: null seats and a [2:n] lower bound are `invalid`; an omitted or valid one is fine
+  perform pg_temp.assert_eq('6k3 finish: null rotation seats', public.finish_scrabble_session('GZK1', v_v, '{"turn_order":[null,null,null]}'::jsonb, '[]'::jsonb)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6k3 finish: nonstandard lower bound', public.finish_scrabble_session('GZK1', v_v,
+    jsonb_build_object('turn_order', '[2:4]={' || pg_temp.pid(911) || ',' || pg_temp.pid(912) || ',' || pg_temp.pid(913) || '}'), '[]'::jsonb)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6k3 move: nonstandard lower bound', public.apply_scrabble_move('GZK1', v_v,
+    jsonb_build_object('turn_order', '[2:4]={' || pg_temp.pid(911) || ',' || pg_temp.pid(912) || ',' || pg_temp.pid(913) || '}'), '[]'::jsonb)->>'reason', 'turn_index');
   -- checked BEFORE the fixture is rewritten: none of the rejected calls advanced the version it was claimed against
   perform pg_temp.assert_eq('6k3 nothing written', (pg_temp.sess('GZK1')).updated_at = v_rejected, true);
   update public.scrabble_sessions set current_turn_index = 0 where game_id = 'GZK1';

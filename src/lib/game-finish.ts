@@ -237,7 +237,8 @@ export async function recoverFinishBookkeeping(
     // the attempt, the failure record and the marker cleanup stand; a renewal DATABASE error that also happened is still surfaced
     return renewalFailed ? { state: 'error', error: renewalMessage } : { state: 'done' }
   }
-  if (data === 'not_owner') return { state: 'held' }
+  // Taken over: the new owner completes the work, but a renewal DATABASE error from this run is still reported.
+  if (data === 'not_owner') return renewalFailed ? { state: 'error', error: renewalMessage } : { state: 'held' }
   // the failed step is recorded (the attempt is charged); a renewal DATABASE error that also happened is surfaced, not hidden
   // behind a retryable state
   return renewalFailed ? { state: 'error', error: renewalMessage } : { state: 'retry' }

@@ -134,7 +134,13 @@ async function finalizeScrabbleSession(
       if (nowRound.error) return { error: nowRound.error }
       const { session: after, error: afterError } = await loadSession(supabase, gameId)
       if (afterError) return { error: afterError }
+      // the round the caller's DECISION was made about (`round`) must still be the live one: claimedRound was read just now, so
+      // it alone would compare a replaced round with itself
+      const authorizedRound =
+        (round?.sessionsPlayed === undefined || round.sessionsPlayed === nowRound.sessionsPlayed) &&
+        (round?.sessionStartedAt === undefined || round.sessionStartedAt === nowRound.startedAt)
       const sameRound =
+        authorizedRound &&
         nowRound.sessionsPlayed === claimedRound.sessionsPlayed &&
         nowRound.startedAt === claimedRound.startedAt &&
         after?.phase === 'playing' &&
@@ -868,9 +874,6 @@ async function advanceScorelessTurn(
   // and written together with the finish (or, for a non-finishing move, right after the claim).
   newRack?: string[]
 ): Promise<{ error?: string; won: boolean; finished?: boolean }> {
-  const settings = await loadScrabbleSettings(supabase, gameId)
-  if (settings.error) return { won: false, error: settings.error }
-  const timerSeconds = settings.timerSeconds
   const now = Date.now()
   const isChess = session.clock_mode === 'chess'
 
@@ -905,6 +908,9 @@ async function advanceScorelessTurn(
       if (!after || after.phase !== 'playing' || after.updated_at !== session.updated_at) return { won: false }
       return { won: false, error: internalErrorMessage('scrabble', 'no seated players to finalize') }
     }
+    // only a scoreless FINISH needs the settings (dictionary values); a continuing handoff never depends on this read
+    const settings = await loadScrabbleSettings(supabase, gameId)
+    if (settings.error) return { won: false, error: settings.error }
     const tileSet = tileSetForDictionary(settings.dictionaryId)
     const result = finalizeScores(states, names, null, tileSet.values)
 
@@ -932,7 +938,7 @@ async function advanceScorelessTurn(
   const nextPlayerId = session.turn_order[nextIndex]
   const advance = isChess
     ? { turn_started_at: new Date(now).toISOString(), turn_deadline_at: null }
-    : { turn_deadline_at: computeDeadline(timerSeconds, now) }
+    : { turn_deadline_at: null } // marks the handoff: the database stamps the deadline under the lock (p_start_turn_clock)
   const persisted = await persistSession(
     supabase,
     gameId,
@@ -1277,9 +1283,8 @@ async function removeScrabblePlayerOnce(
       // deadline is left alone (below), so the leave must not depend on a settings read.
       const staysOnTurn = session.turn_order[session.current_turn_index] === nextPlayerId
       if (!staysOnTurn) {
-        const settings = await loadScrabbleSettings(supabase, gameId)
-        if (settings.error) return { error: settings.error }
-        update.turn_deadline_at = computeDeadline(settings.timerSeconds, Date.now())
+        // marks the handoff: the database stamps the deadline under the lock (p_start_turn_clock) from the timer it reads there
+        update.turn_deadline_at = null
       }
     }
 

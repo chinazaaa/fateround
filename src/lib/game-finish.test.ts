@@ -369,6 +369,33 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     const res = await recoverFinishBookkeeping(supabase, 'GAME')
     expect(calls).toContain('fail_finish_bookkeeping') // the attempt is still charged
     expect(res).toEqual({ state: 'error', error: 'blip' })
+    // a takeover (not_owner) after a renewal DATABASE error still reports that error; without one it is `held`
+    award.mockRejectedValueOnce(new Error('room points down'))
+    renewals = 0
+    const taken = {
+      rpc: vi.fn(async (fn: string) => {
+        if (fn === 'claim_finish_bookkeeping')
+          return { data: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }, error: null }
+        if (fn === 'renew_finish_bookkeeping') {
+          renewals += 1
+          return renewals >= 2 ? { data: null, error: { message: 'blip' } } : { data: 'renewed', error: null }
+        }
+        if (fn === 'fail_finish_bookkeeping') return { data: 'not_owner', error: null }
+        return { data: 'released', error: null }
+      }),
+    } as never
+    expect(await recoverFinishBookkeeping(taken, 'GAME')).toEqual({ state: 'error', error: 'blip' })
+    award.mockRejectedValueOnce(new Error('room points down'))
+    const takenPlain = {
+      rpc: vi.fn(async (fn: string) => {
+        if (fn === 'claim_finish_bookkeeping')
+          return { data: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }, error: null }
+        if (fn === 'renew_finish_bookkeeping') return { data: 'renewed', error: null }
+        if (fn === 'fail_finish_bookkeeping') return { data: 'not_owner', error: null }
+        return { data: 'released', error: null }
+      }),
+    } as never
+    expect(await recoverFinishBookkeeping(takenPlain, 'GAME')).toEqual({ state: 'held' })
     // a plain step failure with NO renewal error stays a retry
     award.mockRejectedValueOnce(new Error('room points down'))
     const plain = {

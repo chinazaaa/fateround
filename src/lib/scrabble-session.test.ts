@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import {
   clampScrabbleTimer,
   clampScrabbleGameDuration,
@@ -211,7 +211,10 @@ function makeChessSupabase(init: {
         if (session.clock_mode === 'chess') {
           session.turn_started_at = new Date().toISOString()
           session.turn_deadline_at = null
-        } else session.turn_deadline_at = null
+        } else {
+          const timer = Number(games.timer_seconds ?? 0)
+          session.turn_deadline_at = timer > 0 ? new Date(Date.now() + timer * 1000).toISOString() : null
+        }
       }
       session.updated_at = `u${++bump}`
       for (const w of args.p_state_writes as Row[]) {
@@ -465,6 +468,42 @@ describe('chess-clock deduction on a scoreless turn (pass)', () => {
     expect(session.phase).toBe('playing')
     expect(session.turn_started_at).not.toBe(chessSession({}).turn_started_at) // Bob's clock (re)started
     expect(session.turn_deadline_at).toBeNull()
+  })
+
+  it('a standard-clock pass asks the database to start the next timer: the deadline is set from the commit time (control: untimed stays null)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-06-01T12:00:00.000Z') })
+    try {
+      for (const timer of [30, 0]) {
+        const { supabase, session, games, rpcCalls } = makeChessSupabase({
+          clockSeconds: 300,
+          players: [
+            { id: 'A', name: 'Alice' },
+            { id: 'B', name: 'Bob' },
+          ],
+          session: chessSession({ current_turn_index: 0, clock_mode: 'standard', turn_started_at: null, bag: ['E'] }),
+          states: ['A', 'B'].map((id, i) => ({
+            id: `s${id}`,
+            game_id: 'G',
+            player_id: id,
+            rack: ['A'],
+            score: 0,
+            player_order: i,
+            clock_ms_remaining: null,
+            timed_out: false,
+          })),
+        })
+        games.scrabble_clock_mode = 'standard'
+        games.timer_seconds = timer
+        await processScrabblePass(supabase, 'G', 'A')
+        const move = rpcCalls.find((c) => c.name === 'apply_scrabble_move')!
+        expect(move.args.p_start_turn_clock).toBe(true)
+        expect(move.args.p_session_patch).not.toHaveProperty('turn_deadline_at')
+        expect(session.current_turn_index).toBe(1)
+        expect(session.turn_deadline_at).toBe(timer > 0 ? '2026-06-01T12:00:30.000Z' : null)
+      }
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('flags the mover out when the pass drains their last time, skipping to the next seat', async () => {

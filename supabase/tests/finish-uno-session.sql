@@ -881,6 +881,11 @@ begin
   perform pg_temp.assert_eq('6z discard pile with a scalar', public.apply_uno_move('GXZ1', v_v, '{"discard_pile":[1]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
   perform pg_temp.assert_eq('6z valid and empty piles', public.apply_uno_move('GXZ1', v_v, '{"draw_pile":[{"id":"p"}],"discard_pile":[]}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6z null rotation seat', public.apply_uno_move('GXZ1', (pg_temp.sess('GXZ1')).updated_at, '{"turn_order":[null]}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
+  -- a string-form array literal may carry a [2:4] lower bound: the one-based lookups cannot read it, so it is not a rotation
+  perform pg_temp.assert_eq('6z rotation with a nonstandard lower bound', public.apply_uno_move('GXZ1', (pg_temp.sess('GXZ1')).updated_at,
+    jsonb_build_object('turn_order', '[2:4]={' || pg_temp.pid(881) || ',' || pg_temp.pid(882) || ',' || pg_temp.pid(883) || '}'), '[]'::jsonb)->>'reason', 'turn_index');
+  perform pg_temp.assert_eq('6z an ordinary JSON rotation is fine', public.apply_uno_move('GXZ1', (pg_temp.sess('GXZ1')).updated_at,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(881), pg_temp.pid(882), pg_temp.pid(883))), '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6z ordinary leave drops another seat from the rotation', public.leave_uno_seat('GXZ2', pg_temp.pid(893), v_w,
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(891))))->>'reason', 'rotation_changed');
   perform pg_temp.assert_eq('6z ordinary leave reorders', public.leave_uno_seat('GXZ2', pg_temp.pid(893), v_w,
@@ -1101,6 +1106,30 @@ begin
   perform pg_temp.assert_eq('6ad completed', public.complete_finish_bookkeeping('GUC8', v_o1), 'completed');
   perform pg_temp.assert_eq('6ad seat gone', pg_temp.seat(98, 3), 0::bigint);
   perform pg_temp.assert_eq('6ad cleanup after completion', public.complete_uno_departure('GUC8', pg_temp.pid(983))->>'status', 'already_removed');
+end $$;
+
+-- 6ae. A finishing (non Team-Up) leave is recorded only in the finish marker: the repeat leave waits for the owed bookkeeping and,
+--      once it ran, finds the seat gone (never "retained"). A NULL owner token settles nothing (a marker without an owner is unclaimed).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUC9', 99, false);
+  v_o1 uuid := '00000000-0000-0000-0000-0000000000f1';
+begin
+  perform pg_temp.mkroom('GUC9', 99);
+  perform public.finish_uno_session('GUC9', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(991), 'status_message', 'C left'),
+    '[]'::jsonb, null, null, pg_temp.pid(993));
+  perform pg_temp.assert_eq('6ae not in left_player_ids', (pg_temp.sess('GUC9')).left_player_ids ? pg_temp.pid(993)::text, false);
+  perform pg_temp.assert_eq('6ae repeat leave waits for the owed bookkeeping', public.complete_uno_departure('GUC9', pg_temp.pid(993))->>'status', 'bookkeeping_pending');
+  perform pg_temp.assert_eq('6ae another seat is an ordinary retained one', public.complete_uno_departure('GUC9', pg_temp.pid(992))->>'status', 'none');
+  -- unclaimed marker + NULL token: nothing is deleted and the marker stays
+  perform pg_temp.assert_eq('6ae null token completion', public.complete_finish_bookkeeping('GUC9', null), 'not_owner');
+  perform pg_temp.assert_eq('6ae null token failure at the cap', public.fail_finish_bookkeeping('GUC9', null, 1), 'not_owner');
+  perform pg_temp.assert_eq('6ae seat and marker untouched', (pg_temp.seat(99, 3), (pg_temp.g('GUC9')).finish_bookkeeping is not null)::text, '(1,t)');
+  perform public.claim_finish_bookkeeping('GUC9', 300, v_o1);
+  perform pg_temp.assert_eq('6ae the owner completes', public.complete_finish_bookkeeping('GUC9', v_o1), 'completed');
+  perform pg_temp.assert_eq('6ae repeat leave after the bookkeeping: the seat is gone, not retained', public.complete_uno_departure('GUC9', pg_temp.pid(993))->>'status', 'already_removed');
+  perform pg_temp.assert_eq('6ae no marker: a null token is `none`', public.complete_finish_bookkeeping('GUC9', null), 'none');
+  perform pg_temp.assert_eq('6ae no marker: a null token is `none` (fail)', public.fail_finish_bookkeeping('GUC9', null, 1), 'none');
 end $$;
 
 rollback;

@@ -195,6 +195,9 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     )
       return { status: 'not_published' }
     if (!tables.players.some((x) => x.id === pid)) return { status: 'already_removed' }
+    // like the SQL: the finished round's bookkeeping still reads the seat, so neither the hand nor the seat is deleted while owed
+    if (tables.games.find((x) => x.id === String(args.p_game_id).toUpperCase())?.finish_bookkeeping)
+      return { status: 'bookkeeping_pending' }
     tables.uno_player_hands = tables.uno_player_hands.filter((x) => x.player_id !== pid)
     tables.players = tables.players.filter((x) => x.id !== pid)
     return { status: 'completed' }
@@ -3200,6 +3203,32 @@ describe('scrabble host end-game and finished-session repair', () => {
     expect(res.error).toBe(INTERNAL_ERROR_MESSAGE)
   })
 
+  it('an expiry decided about round A reads an empty tally of round B: skipped; the same round stays an internal error', async () => {
+    const mk = () => {
+      const t = scrabbleTables()
+      Object.assign(t.games[0], { session_started_at: '2026-02-01T00:00:00.000Z', game_duration_seconds: 60 })
+      t.scrabble_player_state = []
+      return t
+    }
+    const gameOf = (startedAt: string) =>
+      ({
+        id: 'G',
+        status: 'active',
+        session_started_at: startedAt,
+        game_duration_seconds: 60,
+      }) as unknown as Parameters<typeof finishExpiredScrabbleGame>[1]
+    // the snapshot named another round than the live one: nothing to finish, nothing wrong
+    const other = mk()
+    expect(await finishExpiredScrabbleGame(makeDb(other).supabase, gameOf('2020-01-01T00:00:00.000Z'))).toEqual({
+      finished: false,
+    })
+    // the snapshot IS the live round: an empty tally is an error
+    const same = mk()
+    expect((await finishExpiredScrabbleGame(makeDb(same).supabase, gameOf('2026-02-01T00:00:00.000Z'))).error).toBe(
+      INTERNAL_ERROR_MESSAGE
+    )
+  })
+
   it('the timer path observes the same unresolved flip failure and repairs a healthy one', async () => {
     const mk = () => {
       const t = scrabbleTables()
@@ -3934,7 +3963,7 @@ describe('round identity and mover writes around a finish', () => {
     }
   })
 
-  it('a leave that keeps the same player on turn needs no settings read (standard round)', async () => {
+  it('a standard leave needs no settings read, hand-off or not (the database reads the timer under its lock)', async () => {
     const t = scrabbleTables()
     t.games[0].timer_seconds = 30
     Object.assign(t.scrabble_sessions[0], { current_turn_index: 0, bag: ['E', 'E', 'E'] })
@@ -3945,11 +3974,12 @@ describe('round identity and mover writes around a finish', () => {
         return false
       },
     })
+    const rec = recordWrites(db)
     expect(await removeScrabblePlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
     const withoutSettings = settingsReads
     // the same-turn leave makes NO settings read at all (not merely fewer than a hand-off)
     expect(withoutSettings).toBe(0)
-    // a hand-off (the player on turn leaves) still reads the settings for the new deadline
+    // a hand-off (the player on turn leaves) needs none either: it sends the clock-start flag and the database picks the timer
     const handoff = scrabbleTables()
     handoff.games[0].timer_seconds = 30
     Object.assign(handoff.scrabble_sessions[0], { current_turn_index: 2, bag: ['E', 'E', 'E'] })
@@ -3960,8 +3990,12 @@ describe('round identity and mover writes around a finish', () => {
         return false
       },
     })
+    const hrec = recordWrites(hdb)
     expect(await removeScrabblePlayer(hdb.supabase, 'G', 'C', 'C')).toEqual({ error: null })
-    expect(handoffReads).toBeGreaterThan(withoutSettings)
+    expect(handoffReads).toBe(0)
+    expect(hrec.rpcs.find((c) => c.name === 'leave_scrabble_seat')!.args.p_start_turn_clock).toBe(true)
+    // the same player staying on turn keeps their running deadline: no flag
+    expect(rec.rpcs.find((c) => c.name === 'leave_scrabble_seat')!.args.p_start_turn_clock).toBe(false)
   })
 
   it('an expiry of an already-finished UNO round repairs the publication even when the hands cannot be read', async () => {
@@ -4001,17 +4035,20 @@ describe('round identity and mover writes around a finish', () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-06-01T12:00:00.000Z') })
     try {
       const deadline = new Date('2026-06-01T12:00:30.000Z').toISOString()
-      // the timer is switched on AFTER the session was read (it was untimed then), right before the move call is handled
-      const enableAfterRead = (t: Tables) => {
-        let reads = 0
-        return (tb: string) => {
-          if (tb.endsWith('_sessions') && ++reads === 1) t.games[0].timer_seconds = 30
+      // the timer is switched on AFTER every read the app makes (it was untimed then): right before the fake database handles
+      // the move RPC, so the app's settings snapshot says 0 while the database reads 30
+      const enableBeforeMove = (db: ReturnType<typeof makeDb>, t: Tables) => {
+        const real = db.supabase.rpc
+        db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+          if (name === 'apply_uno_move' || name === 'apply_scrabble_move') t.games[0].timer_seconds = 30
+          return real(name, args)
         }
       }
       const t = scrabbleTables()
       t.games[0].timer_seconds = 0
       Object.assign(t.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
-      const db = makeDb(t, { afterSessionRead: enableAfterRead(t) })
+      const db = makeDb(t)
+      enableBeforeMove(db, t)
       const rec = recordWrites(db)
       expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({})
       const move = rec.rpcs.find((c) => c.name === 'apply_scrabble_move')!
@@ -4020,7 +4057,8 @@ describe('round identity and mover writes around a finish', () => {
       const u = unoTables()
       u.games[0].timer_seconds = 0
       Object.assign(u.uno_sessions[0], { drawn_card_id: 'A1' })
-      const udb = makeDb(u, { afterSessionRead: enableAfterRead(u) })
+      const udb = makeDb(u)
+      enableBeforeMove(udb, u)
       const urec = recordWrites(udb)
       expect(await processUnoPass(udb.supabase, 'G', 'A')).toEqual({})
       expect(urec.rpcs.find((c) => c.name === 'apply_uno_move')!.args.p_restart_turn_timer).toBe(true)
@@ -4761,16 +4799,18 @@ describe('a marked Team-Up departure while the finished round still owes its boo
     const t = unoTables()
     t.games[0].uno_team_mode = true
     Object.assign(t.uno_sessions[0], { phase: 'playing', left_player_ids: ['A'] })
+    // the finished round still owes its bookkeeping: the RPC double itself answers `bookkeeping_pending` and keeps both rows
+    t.games[0].finish_bookkeeping = { finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }
+    const handsBefore = t.uno_player_hands.length
     const db = makeDb(t)
     const real = db.supabase.rpc
     db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
-      if (name === 'complete_uno_departure')
-        return Promise.resolve({ data: { status: 'bookkeeping_pending' }, error: null })
       if (name === 'claim_finish_bookkeeping') return Promise.resolve({ data: null, error: { message: 'boom' } })
       return real(name, args)
     }
     expect(await removeUnoPlayer(db.supabase, 'G', 'A', 'A')).toEqual({ error: INTERNAL_ERROR_MESSAGE })
     expect(t.players.map((p) => p.id)).toContain('A')
+    expect(t.uno_player_hands.length).toBe(handsBefore)
   })
 })
 
