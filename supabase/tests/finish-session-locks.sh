@@ -223,6 +223,8 @@ reap "$W_M" "case M"
 reap "$W1" "case M first backend"
 [ "$(cat "$OUT_M")" = "lost" ] || fail "case C: expected the move to be 'lost', got '$(cat "$OUT_M")'"
 [ "$(psqlq -c "select score from public.scrabble_player_state where game_id = 'FINLM$S' and player_id = '$P5'")" = "7" ] || fail "case C: the published score was changed after the finish"
+# the first RPC PUBLISHED the round (a stale move would also be `lost` if the finish had only written the score)
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLM$S') || '/' || (select phase from public.scrabble_sessions where game_id = 'FINLM$S')")" = "finished/finished" ] || fail "case C: the finish did not publish the round (game and session finished)"
 
 # ---- Case D: an Uno move racing a finish ------------------------------------------------------------------------
 CASE=D
@@ -252,6 +254,7 @@ reap "$W_V" "case V"
 reap "$W1" "case V first backend"
 [ "$(cat "$OUT_V")" = "lost" ] || fail "case D: expected the move to be 'lost', got '$(cat "$OUT_V")'"
 [ "$(psqlq -c "select cards::text from public.uno_player_hands where game_id = 'FINLV$S' and player_id = '$P7'")" = "[]" ] || fail "case D: the move overwrote the finished hand"
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLV$S') || '/' || (select phase from public.uno_sessions where game_id = 'FINLV$S')")" = "finished/finished" ] || fail "case D: the finish did not publish the round (game and session finished)"
 
 # ---- Case E: a lobby leave racing a deal --------------------------------------------------------------------
 CASE=E
@@ -318,5 +321,7 @@ reap "$W1" "case F first backend"
 [ "$(psqlq -c "select (select count(*) from public.players where game_id = 'FINLF$S') || '/' || (select count(*) from public.scrabble_player_state where game_id = 'FINLF$S')")" = "2/2" ] || fail "case F: the leave deleted rows of the finished round"
 # the published result itself is preserved (the finish committed: game and session finished, P11's score written)
 [ "$(psqlq -c "select (select status from public.games where id = 'FINLF$S') || '/' || (select phase from public.scrabble_sessions where game_id = 'FINLF$S') || '/' || (select score from public.scrabble_player_state where game_id = 'FINLF$S' and player_id = '$P11')")" = "finished/finished/7" ] || fail "case F: the published result (finished game and session, P11 score 7) was not preserved"
+# the leave's patch ([P11] only) was NOT applied: the finished session keeps the exact rotation
+[ "$(psqlq -c "select turn_order = array['$P11'::uuid, '$P12'::uuid] from public.scrabble_sessions where game_id = 'FINLF$S'")" = "t" ] || fail "case F: the finished session's turn order is no longer exactly [P11, P12]"
 
 echo "finish-session-locks: ok"

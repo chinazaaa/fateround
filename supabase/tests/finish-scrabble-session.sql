@@ -216,6 +216,10 @@ begin
   perform pg_temp.assert_eq('6d text sessions_played', public.finish_scrabble_session('GSD', v_v, '{}'::jsonb, '[]'::jsonb, null, '{"sessions_played":"bad"}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6d fractional sessions_played', public.finish_scrabble_session('GSD', v_v, '{}'::jsonb, '[]'::jsonb, null, '{"sessions_played":1.5}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6d huge sessions_played', public.finish_scrabble_session('GSD', v_v, '{}'::jsonb, '[]'::jsonb, null, '{"sessions_played":99999999999}'::jsonb)->>'status', 'invalid');
+  -- a value that fits the 32-bit column is a well-formed round field: it names another round (`lost`), it is never `invalid`
+  perform pg_temp.assert_eq('6d ten-digit sessions_played (fits int4)', public.finish_scrabble_session('GSD', v_v, '{}'::jsonb, '[]'::jsonb, null, '{"sessions_played":1000000000}'::jsonb)->>'reason', 'round');
+  perform pg_temp.assert_eq('6d ten-digit sessions_played is lost, not invalid', public.finish_scrabble_session('GSD', v_v, '{}'::jsonb, '[]'::jsonb, null, '{"sessions_played":1000000000}'::jsonb)->>'status', 'lost');
+  perform pg_temp.assert_eq('6d ten-digit duration is lost, not invalid', public.finish_scrabble_session('GSD', v_v, '{}'::jsonb, '[]'::jsonb, null, '{"game_duration_seconds":1000000000}'::jsonb)->>'status', 'lost');
   perform pg_temp.assert_eq('6d unparsable started_at', public.finish_scrabble_session('GSD', v_v, '{}'::jsonb, '[]'::jsonb, null, '{"session_started_at":"not a date"}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6d numeric started_at', public.finish_scrabble_session('GSD', v_v, '{}'::jsonb, '[]'::jsonb, null, '{"session_started_at":5}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6d text duration', public.finish_scrabble_session('GSD', v_v, '{}'::jsonb, '[]'::jsonb, null, '{"game_duration_seconds":"x"}'::jsonb)->>'status', 'invalid');
@@ -702,12 +706,14 @@ declare
   v_v timestamptz := pg_temp.mk('GZK1', 91);
   v_row jsonb;
   v_states jsonb;
+  v_rejected timestamptz;
 begin
   perform pg_temp.assert_eq('6k3 move: index past the rotation', public.apply_scrabble_move('GZK1', v_v, '{"current_turn_index":3}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
   perform pg_temp.assert_eq('6k3 move: negative index', public.apply_scrabble_move('GZK1', v_v, '{"current_turn_index":-1}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
   -- the STORED index is the third seat; the leave patch does not mention it: the validator reads the merged session
   update public.scrabble_sessions set current_turn_index = 2 where game_id = 'GZK1';
   v_v := (pg_temp.sess('GZK1')).updated_at;
+  v_rejected := v_v;
   perform pg_temp.assert_eq('6k3 leave: rotation shortened under the STORED index', public.leave_scrabble_seat('GZK1', pg_temp.pid(913), v_v,
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(911), pg_temp.pid(912))))->>'reason', 'turn_index');
   perform pg_temp.assert_eq('6k3 leave: another seat dropped from the rotation', public.leave_scrabble_seat('GZK1', pg_temp.pid(913), v_v,
@@ -715,9 +721,10 @@ begin
   perform pg_temp.assert_eq('6k3 move: replacing the dealt rotation', public.apply_scrabble_move('GZK1', v_v,
     jsonb_build_object('current_turn_index', 0, 'turn_order', jsonb_build_array(pg_temp.pid(999), pg_temp.pid(912), pg_temp.pid(913))), '[]'::jsonb)->>'reason', 'turn_order');
   perform pg_temp.assert_eq('6k3 move: null rotation seat', public.apply_scrabble_move('GZK1', v_v, '{"turn_order":[null,null,null]}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
+  -- checked BEFORE the fixture is rewritten: none of the rejected calls advanced the version it was claimed against
+  perform pg_temp.assert_eq('6k3 nothing written', (pg_temp.sess('GZK1')).updated_at = v_rejected, true);
   update public.scrabble_sessions set current_turn_index = 0 where game_id = 'GZK1';
   v_v := (pg_temp.sess('GZK1')).updated_at;
-  perform pg_temp.assert_eq('6k3 nothing written', (pg_temp.sess('GZK1')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6k3 an omitted index that still names a seat is fine', public.apply_scrabble_move('GZK1', v_v, '{"status_message":"ok"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
 end $$;
 

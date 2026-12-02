@@ -2320,8 +2320,12 @@ describe('Mercy knockout — committed in the same transaction as the move that 
     const t = swapTables()
     const db = makeDb(t)
     const calls = spy(db)
+    const rec = recordWrites(db)
     expect(await processUnoSwap(db.supabase, 'G', 'A', 'B')).toEqual({})
     expect(calls.filter((c) => c.name === 'apply_uno_move')).toHaveLength(1)
+    // the knockout's spectator flag travels IN the move call: a separate players update could not make the same final state atomic
+    expect(rec.rpcs.find((c) => c.name === 'apply_uno_move')!.args.p_spectator_ids).toEqual(['A'])
+    expect(rec.mutations).toEqual([])
     expect(t.uno_player_hands[0].cards).toEqual([])
     expect(t.uno_sessions[0].eliminated_player_ids).toEqual(['A'])
     expect(t.players.find((p) => p.id === 'A')!.spectator).toBe(true)
@@ -3858,6 +3862,8 @@ describe('round identity and mover writes around a finish', () => {
     })
     expect(await removeScrabblePlayer(db.supabase, 'G', 'C', 'C')).toEqual({ error: null })
     const withoutSettings = settingsReads
+    // the same-turn leave makes NO settings read at all (not merely fewer than a hand-off)
+    expect(withoutSettings).toBe(0)
     // a hand-off (the player on turn leaves) still reads the settings for the new deadline
     const handoff = scrabbleTables()
     handoff.games[0].timer_seconds = 30
@@ -3907,20 +3913,42 @@ describe('round identity and mover writes around a finish', () => {
   })
 
   it('an untimed read still marks the handoff: the database decides the deadline (a timer set after the read gets one)', async () => {
-    const t = scrabbleTables()
-    t.games[0].timer_seconds = 0
-    Object.assign(t.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
-    const db = makeDb(t)
-    const rec = recordWrites(db)
-    expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({})
-    const move = rec.rpcs.find((c) => c.name === 'apply_scrabble_move')!
-    expect(move.args.p_start_turn_clock).toBe(true)
-    const u = unoTables()
-    Object.assign(u.uno_sessions[0], { drawn_card_id: 'A1' })
-    const udb = makeDb(u)
-    const urec = recordWrites(udb)
-    expect(await processUnoPass(udb.supabase, 'G', 'A')).toEqual({})
-    expect(urec.rpcs.find((c) => c.name === 'apply_uno_move')!.args.p_restart_turn_timer).toBe(true)
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-06-01T12:00:00.000Z') })
+    try {
+      const deadline = new Date('2026-06-01T12:00:30.000Z').toISOString()
+      // the timer is switched on AFTER the session was read (it was untimed then), right before the move call is handled
+      const enableAfterRead = (t: Tables) => {
+        let reads = 0
+        return (tb: string) => {
+          if (tb.endsWith('_sessions') && ++reads === 1) t.games[0].timer_seconds = 30
+        }
+      }
+      const t = scrabbleTables()
+      t.games[0].timer_seconds = 0
+      Object.assign(t.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
+      const db = makeDb(t, { afterSessionRead: enableAfterRead(t) })
+      const rec = recordWrites(db)
+      expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({})
+      const move = rec.rpcs.find((c) => c.name === 'apply_scrabble_move')!
+      expect(move.args.p_start_turn_clock).toBe(true)
+      expect(t.scrabble_sessions[0].turn_deadline_at).toBe(deadline)
+      const u = unoTables()
+      u.games[0].timer_seconds = 0
+      Object.assign(u.uno_sessions[0], { drawn_card_id: 'A1' })
+      const udb = makeDb(u, { afterSessionRead: enableAfterRead(u) })
+      const urec = recordWrites(udb)
+      expect(await processUnoPass(udb.supabase, 'G', 'A')).toEqual({})
+      expect(urec.rpcs.find((c) => c.name === 'apply_uno_move')!.args.p_restart_turn_timer).toBe(true)
+      expect(u.uno_sessions[0].turn_deadline_at).toBe(deadline)
+      // control: a timer that stays off leaves no deadline
+      const c = scrabbleTables()
+      c.games[0].timer_seconds = 0
+      Object.assign(c.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
+      expect(await processScrabblePass(makeDb(c).supabase, 'G', 'A')).toEqual({})
+      expect(c.scrabble_sessions[0].turn_deadline_at ?? null).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('an UNO move asks the database to restart the turn timer; an explicit null deadline or a kept deadline is left alone', async () => {

@@ -539,15 +539,21 @@ begin
   -- ...and the rotation must be exactly the locked one: a reordered rotation flips the teams even when the leaver is marked
   perform pg_temp.assert_eq('6j team-up: reordered rotation', public.leave_uno_seat('GUJ', pg_temp.pid(212), (pg_temp.sess('GUJ')).updated_at,
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(213), pg_temp.pid(212)), 'left_player_ids', jsonb_build_array(pg_temp.pid(212)::text)))->>'reason', 'seat_not_removed');
+  -- a PLAYING round must not keep the turn on the departing seat (index 0 is 212): nobody could act once its rows are gone
+  perform pg_temp.assert_eq('6j team-up: turn left on the departing seat', public.leave_uno_seat('GUJ', pg_temp.pid(212), (pg_temp.sess('GUJ')).updated_at,
+    jsonb_build_object('current_turn_index', 0, 'left_player_ids', jsonb_build_array(pg_temp.pid(212)::text)))->>'reason', 'turn_on_departed');
   perform pg_temp.assert_eq('6j team-up departure (marked)', public.leave_uno_seat('GUJ', pg_temp.pid(212), (pg_temp.sess('GUJ')).updated_at,
-    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(212)::text)))->>'status', 'left');
+    jsonb_build_object('current_turn_index', 1, 'left_player_ids', jsonb_build_array(pg_temp.pid(212)::text)))->>'status', 'left');
   perform pg_temp.assert_eq('6j team-up: seat kept, rows gone', (array_length((pg_temp.sess('GUJ')).turn_order, 1),
     (select count(*) from public.players where id = pg_temp.pid(212)))::text, '(2,0)');
   -- a later Team-Up leave must KEEP the earlier departure's marker: a patch that drops it is refused, one carrying both is accepted
+  perform pg_temp.assert_eq('6j team-up: turn on an already departed seat', public.leave_uno_seat('GUJ', pg_temp.pid(213), (pg_temp.sess('GUJ')).updated_at,
+    jsonb_build_object('current_turn_index', 0, 'left_player_ids', jsonb_build_array(pg_temp.pid(212)::text, pg_temp.pid(213)::text)))->>'reason', 'turn_on_departed');
   perform pg_temp.assert_eq('6j team-up: the earlier marker may not be dropped', public.leave_uno_seat('GUJ', pg_temp.pid(213), (pg_temp.sess('GUJ')).updated_at,
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(213)::text)))->>'reason', 'seat_not_removed');
+  -- the team_leave_decision phase (the teammate decides) is not a playing turn: it is unaffected
   perform pg_temp.assert_eq('6j team-up: both markers', public.leave_uno_seat('GUJ', pg_temp.pid(213), (pg_temp.sess('GUJ')).updated_at,
-    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(212)::text, pg_temp.pid(213)::text)))->>'status', 'left');
+    jsonb_build_object('phase', 'team_leave_decision', 'left_player_ids', jsonb_build_array(pg_temp.pid(212)::text, pg_temp.pid(213)::text)))->>'status', 'left');
   perform pg_temp.assert_eq('6j other game intact', (select count(*) from public.players where id = pg_temp.pid(111)), 1::bigint);
   begin perform public.leave_uno_seat(null, pg_temp.pid(212), v_v, '{}'::jsonb); raise exception 'FAIL 6j: null game id accepted';
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
@@ -889,6 +895,10 @@ begin
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(903)::text)), '[]'::jsonb, null, null, pg_temp.pid(903))->>'reason', 'seat_not_removed');
   perform pg_temp.assert_eq('6z team-up finish: the departing seat is not marked', public.finish_uno_session('GXZ3', v_x,
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(901)::text)), '[]'::jsonb, null, null, pg_temp.pid(903))->>'reason', 'seat_not_removed');
+  perform pg_temp.assert_eq('6z team-up finish: markers omitted (the locked ones lack the departing seat)', public.finish_uno_session('GXZ3', v_x,
+    jsonb_build_object('status_message', 'C left'), '[]'::jsonb, null, null, pg_temp.pid(903))->>'reason', 'seat_not_removed');
+  perform pg_temp.assert_eq('6z team-up finish: a JSON null marker element', public.finish_uno_session('GXZ3', v_x,
+    jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(901)::text, pg_temp.pid(903)::text, null)), '[]'::jsonb, null, null, pg_temp.pid(903))->>'reason', 'seat_not_removed');
   perform pg_temp.assert_eq('6z team-up finish: nothing written', ((pg_temp.sess('GXZ3')).phase, (select count(*) from public.players where game_id = 'GXZ3'))::text, '(playing,3)');
   perform pg_temp.assert_eq('6z team-up finish: the exact markers', public.finish_uno_session('GXZ3', v_x,
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(901)::text, pg_temp.pid(903)::text)), '[]'::jsonb, null, null, pg_temp.pid(903))->>'status', 'finished');

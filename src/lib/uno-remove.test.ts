@@ -27,8 +27,10 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
     // A finishing leave is ONE finish_uno_session call: record its patch (the function forces phase = finished).
     rpc(name: string, args: { p_session_patch?: Record<string, unknown>; p_expected_updated_at?: unknown }) {
       // both leave functions REQUIRE the session version the caller read: a call without it records nothing and is rejected
+      if (args.p_expected_updated_at == null) return Promise.resolve({ data: { status: 'invalid' }, error: null })
+      // a stale (non-null) token is a lost claim, not an invalid call: the app retries it
       if (args.p_expected_updated_at !== SESSION_VERSION)
-        return Promise.resolve({ data: { status: 'invalid' }, error: null })
+        return Promise.resolve({ data: { status: 'lost' }, error: null })
       if (name === 'finish_uno_session') {
         sessionUpdates.push({ ...args.p_session_patch, phase: 'finished', turn_deadline_at: null })
         return Promise.resolve({ data: { status: 'finished', games_flipped: false }, error: null })

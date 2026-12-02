@@ -99,10 +99,10 @@ begin
        )
        or (p_round ? 'sessions_played' and not (
             jsonb_typeof(p_round->'sessions_played') = 'null'
-            or (jsonb_typeof(p_round->'sessions_played') = 'number' and (p_round->>'sessions_played') ~ '^-?[0-9]{1,9}$')))
+            or (jsonb_typeof(p_round->'sessions_played') = 'number' and public.scrabble_is_int4(p_round->>'sessions_played'))))
        or (p_round ? 'game_duration_seconds' and not (
             jsonb_typeof(p_round->'game_duration_seconds') = 'null'
-            or (jsonb_typeof(p_round->'game_duration_seconds') = 'number' and (p_round->>'game_duration_seconds') ~ '^-?[0-9]{1,9}$')))
+            or (jsonb_typeof(p_round->'game_duration_seconds') = 'number' and public.scrabble_is_int4(p_round->>'game_duration_seconds'))))
        or (p_round ? 'session_started_at' and jsonb_typeof(p_round->'session_started_at') not in ('null', 'string')) then
       return jsonb_build_object('status', 'invalid', 'reason', 'round', 'games_flipped', false);
     end if;

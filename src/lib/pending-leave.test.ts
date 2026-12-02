@@ -288,7 +288,7 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
     ).toEqual({ error: 'The game changed — please try again.', status: 409 })
   })
 
-  it('a marked departure of a RUNNING round is completed; in a reopened lobby (waiting) it is a retryable conflict and nothing is deleted', async () => {
+  it('a marked departure of a RUNNING round is completed; in a reopened lobby (waiting) it is a retryable 409 and only the departure call is made (the SQL suite asserts the rows)', async () => {
     const live = build({ phase: 'playing', left_player_ids: ['a'] }, { status: 'active', pending: false })
     expect(await completePendingFinishedLeave(live.client, 'uno', 'G', 'a', 'Ann')).toEqual({ error: null })
     // the status check comes before the bookkeeping check
@@ -297,7 +297,7 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
     expect(lobby.calls.map((c) => c.name)).toEqual(['complete_uno_departure'])
   })
 
-  it('owed bookkeeping: the rows are kept; once the bookkeeping is run the same marked seat is deleted', async () => {
+  it('owed bookkeeping: the departure cleanup is retried only AFTER the claimed bookkeeping job completed', async () => {
     const recoverable = build(
       { phase: 'finished', left_player_ids: ['a'] },
       { status: 'finished', pending: true, recoverable: true }
@@ -312,7 +312,7 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
     ])
   })
 
-  it('bookkeeping that cannot be completed leaves the seat and answers a retryable 409', async () => {
+  it('bookkeeping that cannot be completed answers a retryable 409', async () => {
     const stuck = build({ phase: 'finished', left_player_ids: ['a'] }, { status: 'finished', pending: true })
     expect(await completePendingFinishedLeave(stuck.client, 'uno', 'G', 'a', 'Ann')).toMatchObject({ status: 409 })
   })

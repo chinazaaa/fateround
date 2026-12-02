@@ -139,6 +139,7 @@ declare
   v_totals jsonb;
   v_total integer;
   v_flipped boolean;
+  v_markers jsonb;
 begin
   if p_game_id is null or p_expected_updated_at is null or p_session_patch is null or p_hand_writes is null then
     raise exception 'finish_uno_session: game id, expected version, session patch and hand writes are required';
@@ -340,19 +341,24 @@ begin
   end if;
 
   -- ...and its departure markers are exactly the locked ones plus the departing seat's own (the same rule as leave_uno_seat): a marker
-  -- for any other seat would let the later cleanup delete a retained seat, a dropped marker would orphan an earlier departure.
+  -- for any other seat would let the later cleanup delete a retained seat, a dropped marker would orphan an earlier departure. A patch
+  -- that OMITS the markers keeps the locked ones, which must then already name the departing seat: the rule never depends on the key.
   if p_remove_player_id is not null
-     and coalesce(v_game.uno_team_mode, false) and coalesce(v_game.uno_mode, 'classic') <> 'no_mercy'
-     and p_session_patch ? 'left_player_ids'
-     and (
-       not (p_session_patch->'left_player_ids' ? p_remove_player_id::text)
-       or not (p_session_patch->'left_player_ids' @> coalesce(v_session.left_player_ids, '[]'::jsonb))
+     and coalesce(v_game.uno_team_mode, false) and coalesce(v_game.uno_mode, 'classic') <> 'no_mercy' then
+    v_markers := case when p_session_patch ? 'left_player_ids' then p_session_patch->'left_player_ids'
+                      else v_session.left_player_ids end;
+    -- the markers are a JSON array of strings (a JSON null element is no marker: the membership scan below would skip it),
+    -- checked BEFORE any element scan
+    if jsonb_typeof(v_markers) is distinct from 'array'
+       or exists (select 1 from jsonb_array_elements(v_markers) e where jsonb_typeof(e) is distinct from 'string')
+       or not (v_markers ? p_remove_player_id::text)
+       or not (v_markers @> coalesce(v_session.left_player_ids, '[]'::jsonb))
        or exists (
-         select 1 from jsonb_array_elements_text(p_session_patch->'left_player_ids') m
+         select 1 from jsonb_array_elements_text(v_markers) m
          where m <> p_remove_player_id::text and not (coalesce(v_session.left_player_ids, '[]'::jsonb) ? m)
-       )
-     ) then
-    return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed', 'games_flipped', false);
+       ) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed', 'games_flipped', false);
+    end if;
   end if;
 
   -- ---- apply, atomically ----
@@ -766,6 +772,14 @@ begin
                                       then v_session.left_player_ids ? m else false end)
                     ), false) then
       return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed');
+    end if;
+    -- a PLAYING round must not leave the turn on the departing (or an already departed) seat: its rows are deleted below, so
+    -- nobody could act (the team_leave_decision phase, which hands the choice to the teammate, is not affected)
+    if v_next.phase = 'playing'
+       and (v_next.turn_order[v_next.current_turn_index + 1] = p_player_id
+            or (jsonb_typeof(v_next.left_player_ids) = 'array'
+                and v_next.left_player_ids ? (v_next.turn_order[v_next.current_turn_index + 1])::text)) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'turn_on_departed');
     end if;
   elsif p_player_id = any (v_next.turn_order) then
     return jsonb_build_object('status', 'invalid', 'reason', 'seat_not_removed');
