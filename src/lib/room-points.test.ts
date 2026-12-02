@@ -36,6 +36,8 @@ describe('isCompetitiveRoomGame', () => {
 
 describe('getCompetitiveStandings: UNO Team-Up is effective only outside No Mercy', () => {
   const num = (id: string, value: number) => ({ id, color: 'red', kind: 'number', value })
+  /** the column list each table's query selected, as the last read of the world below recorded it */
+  const selected: Record<string, string | undefined> = {}
   const world = (unoMode: string) => {
     const rows: Record<string, unknown> = {
       uno_sessions: {
@@ -53,18 +55,39 @@ describe('getCompetitiveStandings: UNO Team-Up is effective only outside No Merc
       ],
       games: { uno_team_mode: true, uno_mode: unoMode },
     }
+    // like PostgREST, a row carries ONLY the columns the query selected: a read that stops asking for `uno_mode` must not keep
+    // receiving it from the fixture (production would then see it undefined and default to Classic)
+    const project = (data: unknown, cols: string | undefined) => {
+      if (!cols || cols.trim() === '*' || data === null || typeof data !== 'object' || Array.isArray(data)) return data
+      const wanted = cols.split(',').map((c) => c.trim())
+      return Object.fromEntries(
+        wanted.filter((c) => c in (data as object)).map((c) => [c, (data as Record<string, unknown>)[c]])
+      )
+    }
     const builder = (table: string) => {
+      let cols: string | undefined
+      const result = () => ({ data: project(rows[table], cols), error: null })
       const b: Record<string, unknown> = {
-        select: () => b,
+        select: (c?: string) => {
+          cols = c
+          selected[table] = c
+          return b
+        },
         eq: () => b,
-        maybeSingle: () => Promise.resolve({ data: rows[table], error: null }),
-        then: (resolve: (v: unknown) => void) => resolve({ data: rows[table], error: null }),
+        maybeSingle: () => Promise.resolve(result()),
+        then: (resolve: (v: unknown) => void) => resolve(result()),
       }
       return b
     }
     return { from: builder } as unknown as SupabaseClient
   }
   const players = ['A', 'B', 'C', 'D'].map((id) => ({ id, name: id, room_member_id: `m${id}` }))
+
+  it('the games read asks for BOTH the Team-Up flag and the mode (the fixture only returns what was selected)', async () => {
+    await getCompetitiveStandings(world('classic'), 'G', 'uno', players as never)
+    expect(selected.games).toContain('uno_team_mode')
+    expect(selected.games).toContain('uno_mode')
+  })
 
   it('Classic with the Team-Up flag ranks by team: the team with the lower combined hand wins (B and D first)', async () => {
     const order = await getCompetitiveStandings(world('classic'), 'G', 'uno', players as never)

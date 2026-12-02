@@ -39,7 +39,7 @@ import { clearCrazyEightsSessionData } from '@/lib/crazy-eights'
 import { clearGoFishSessionData } from '@/lib/gofish-server'
 import { clearRummySessionData } from '@/lib/rummy'
 import { clearUnoSessionData } from '@/lib/uno'
-import { refuseWhileBookkeepingOwed } from '@/lib/finish-session'
+import { BOOKKEEPING_PENDING_ERROR, refuseWhileBookkeepingOwed } from '@/lib/finish-session'
 import { clearLudoSessionData } from '@/lib/ludo'
 import { clearMahjongSessionData, canMahjongPlayAgain } from '@/lib/mahjong'
 import { clearSnakeAndLadderSessionData } from '@/lib/snake-and-ladder'
@@ -500,15 +500,19 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   )
   if (spectatorResetError) return NextResponse.json({ error: spectatorResetError }, { status: 500 })
 
-  const { data: updated, error: gameError } = await getSupabaseAdmin()
-    .from('games')
-    .update(gameUpdate)
-    .eq('id', gameId)
-    .select()
-    .single()
+  // A UNO / Scrabble lobby is reopened ONLY while the game is still in the status the guard above checked AND no finish marker is
+  // owed: a finish that landed after the guard (it sets `finished` and owes its bookkeeping) must not be overwritten with `waiting`
+  // while the marker is still pending. The write is conditional at commit time; a write that matches no row is the guard's retryable
+  // 409 and the lobby is NOT reopened.
+  const guardedReopen = isUnoGame(gameType) || isScrabbleGame(gameType)
+  const reopen = getSupabaseAdmin().from('games').update(gameUpdate).eq('id', gameId)
+  const { data: updated, error: gameError } = guardedReopen
+    ? await reopen.eq('status', game.status).is('finish_bookkeeping', null).select().maybeSingle()
+    : await reopen.select().single()
 
   if (gameError)
     return NextResponse.json({ error: internalErrorMessage('games/code/play-again', gameError) }, { status: 500 })
+  if (guardedReopen && !updated) return NextResponse.json({ error: BOOKKEEPING_PENDING_ERROR }, { status: 409 })
 
   return NextResponse.json({ success: true, game: updated })
 }

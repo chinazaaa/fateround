@@ -25,6 +25,9 @@ vi.mock('@/lib/uno', async (importOriginal) => ({
 let game: Record<string, unknown>
 let marker: unknown
 let failMarkerRead: number | null = null
+/** a finish (marker owed, status moved) lands between the guard and the reopen write */
+let finishAfterGuard = false
+const updateConditions: string[] = []
 let markerReads = 0
 /** every write, in order */
 const log: string[] = []
@@ -33,6 +36,11 @@ const stub = makeSupabaseStub({
   games: (ctx) => {
     if (ctx.op === 'update') {
       log.push(`games:update ${JSON.stringify(Object.keys(ctx.payload as object).sort())}`)
+      // the database applies the write's conditions at COMMIT time: a finish that landed after the guard (the marker is owed and the
+      // status moved) matches no row of a conditional write, and an unconditional write would overwrite it
+      const conditions = ctx.filterCalls.map((c) => `${c.method}:${String(c.args[0])}`)
+      updateConditions.push(...conditions)
+      if (finishAfterGuard && conditions.includes('is:finish_bookkeeping')) return { data: null, error: null }
       return { data: { ...game, ...(ctx.payload as object) }, error: null }
     }
     if (ctx.selects.includes('finish_bookkeeping')) {
@@ -81,6 +89,8 @@ beforeEach(() => {
   game = gameRow({ status: 'finished', game_type: 'uno', sessions_played: 1 })
   marker = null
   failMarkerRead = null
+  finishAfterGuard = false
+  updateConditions.length = 0
   markerReads = 0
   log.length = 0
   clearUnoSessionData.mockReset().mockResolvedValue({ error: null })
@@ -114,6 +124,16 @@ describe.each(['uno', 'scrabble'])('POST /api/games/[code]/play-again — %s rou
     expect(log.some((l) => l.startsWith('games:update') && l.includes('"status"'))).toBe(true)
   })
 
+  it('the reopen write is conditional at commit time: a finish that landed after the guard is a retryable 409, not overwritten', async () => {
+    finishAfterGuard = true
+    const res = await post()
+    expect(res.status).toBe(409)
+    // the write named the status the guard checked and an absent marker, and the lobby was not reported as reopened
+    expect(updateConditions).toContain('eq:status')
+    expect(updateConditions).toContain('is:finish_bookkeeping')
+    await expect(res.json()).resolves.toMatchObject({ error: expect.stringContaining('still being finalised') })
+  })
+
   it('a round that owes nothing never runs the recovery', async () => {
     const res = await post()
     expect(res.status).toBe(200)
@@ -140,10 +160,11 @@ describe.each(['uno', 'scrabble'])('POST /api/games/[code]/play-again — %s rou
 })
 
 describe('POST /api/games/[code]/play-again — games without a finish marker of their own', () => {
-  it('a game type outside UNO / Scrabble is not asked about the marker', async () => {
+  it('a game type outside UNO / Scrabble is not asked about the marker, and its reopen write stays unconditional', async () => {
     game = gameRow({ status: 'finished', game_type: 'trivia', sessions_played: 1 })
     marker = { finished_at: 'x', attempts: 0 }
     await post()
     expect(markerReads).toBe(0)
+    expect(updateConditions).not.toContain('is:finish_bookkeeping')
   })
 })

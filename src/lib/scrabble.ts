@@ -1,7 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
 import {
+  BOOKKEEPING_PENDING_ERROR,
   callFinishRpc,
+  callStartRpc,
+  leaverSeatStillHeld,
   refuseWhileBookkeepingOwed,
   recoverOwedBookkeeping,
   roundPayload,
@@ -615,32 +618,16 @@ function finishOutcome(finished: FinishResult): { error?: string; skipped?: bool
 export async function initializeScrabbleGame(
   supabase: SupabaseClient,
   gameId: string,
-  playerIds: string[]
+  playerIds: string[],
+  opts?: {
+    /** The room deals only its expected members (tournament rooms): seated strangers are not part of the round. */
+    partialRoster?: boolean
+    /** The lobby counter of the snapshot that AUTHORIZED this start: the deal is bound to it (a stale request is a conflict). */
+    sessionsPlayed?: number | null
+  }
 ): Promise<{ error?: string; conflict?: boolean }> {
   if (playerIds.length < SCRABBLE_MIN_PLAYERS || playerIds.length > SCRABBLE_MAX_PLAYERS) {
     return { error: `Need ${SCRABBLE_MIN_PLAYERS}-${SCRABBLE_MAX_PLAYERS} players to start` }
-  }
-
-  // The deal deletes every score row of the finished round, which its post-finish bookkeeping (room points, trophies, the leaver's
-  // seat) still reads while it is owed. Shared by the regular start and the tournament round start: nothing is touched while the
-  // marker is owed (a retryable 409).
-  const owed = await refuseWhileBookkeepingOwed(supabase, gameId)
-  if (owed.error) return owed
-
-  const { data: existing } = await supabase
-    .from('scrabble_sessions')
-    .select('id, phase')
-    .eq('game_id', gameId)
-    .maybeSingle()
-
-  // Never re-deal a game that's already in progress: initialization deletes every
-  // player_state row and re-inserts with score 0, so re-running it mid-game wipes
-  // everyone's score back to zero. A rematch legitimately re-deals a *finished*
-  // session; only a live ('playing') one must be protected. This guards the shared
-  // choke point so no caller — regular start or a tournament round re-start — can
-  // erase a live game's scores.
-  if (existing && (existing as { phase?: string }).phase === 'playing') {
-    return { error: 'Game already in progress' }
   }
 
   const settings = await loadScrabbleSettings(supabase, gameId)
@@ -674,18 +661,9 @@ export async function initializeScrabbleGame(
     turn_deadline_at: isChess ? null : computeDeadline(timerSeconds, now),
     clock_mode: clockMode,
     turn_started_at: isChess ? new Date(now).toISOString() : null,
-    updated_at: new Date().toISOString(),
   }
 
-  const { error: sessionError } = existing
-    ? await supabase.from('scrabble_sessions').update(sessionRow).eq('game_id', gameId)
-    : await supabase.from('scrabble_sessions').insert({ ...sessionRow, game_id: gameId })
-  if (sessionError) return { error: internalErrorMessage('scrabble', sessionError) }
-
-  // Re-deal player racks from scratch (handles rematch by clearing prior rows).
-  await supabase.from('scrabble_player_state').delete().eq('game_id', gameId)
   const stateRows = turnOrder.map((pid, idx) => ({
-    game_id: gameId,
     player_id: pid,
     rack: racks.get(pid) ?? [],
     score: 0,
@@ -693,9 +671,50 @@ export async function initializeScrabbleGame(
     clock_ms_remaining: isChess ? clockSeconds * 1000 : null,
     timed_out: false,
   }))
-  const { error: stateError } = await supabase.from('scrabble_player_state').insert(stateRows)
-  if (stateError) return { error: internalErrorMessage('scrabble', stateError) }
 
+  // The start is ONE database transaction under the games row lock (start_scrabble_game): the lobby is re-read there (waiting, the
+  // round counter this deal was built for, NO post-finish bookkeeping owed: all decided on the locked row BEFORE anything is
+  // written), the previous racks and the session are replaced AND the game is flipped to `active` together. An overlapping second
+  // start finds the game no longer `waiting` and never interleaves its racks with the first (this is also the guard that a live
+  // game is never re-dealt, which would reset every score), and a seat whose player row is gone is rejected up front.
+  const { data, error } = await callStartRpc(
+    supabase,
+    'start_scrabble_game',
+    {
+      p_game_id: gameId,
+      p_session_row: sessionRow,
+      p_state_rows: stateRows,
+      // the dictionary the tiles were dealt from, compared with the stored one under the games lock
+      p_dictionary_id: settings.dictionaryId,
+      // a tournament room deals only its expected members: every other start must cover every seated player
+      p_require_full_roster: opts?.partialRoster !== true,
+      // the lobby (round counter) this deal was built for: a stale request must not activate a lobby that was started, finished and
+      // reopened since
+      p_sessions_played: opts?.sessionsPlayed ?? settings.sessionsPlayed,
+    },
+    gameId
+  )
+  if (error) return { error: internalErrorMessage('scrabble', error) }
+  const outcome = (data ?? {}) as { status?: string; reason?: string }
+  // these are RETRYABLE conflicts (the lobby changed under the start), not failures: the start route answers 409
+  if (outcome.status === 'not_waiting') return { error: 'Game already in progress', conflict: true }
+  // the lobby settings changed after they were read for this deal (decided under the games lock): nothing was started
+  if (outcome.status === 'settings_changed') {
+    return { error: 'Game settings changed — please start again.', conflict: true }
+  }
+  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
+  if (outcome.status === 'round_changed') return { error: 'The game changed — please start again.', conflict: true }
+  // the roster changed since it was read: the deal would leave a seat without a rack (or deal one to a removed seat)
+  if (outcome.status === 'invalid' && outcome.reason === 'roster_changed')
+    return { error: 'The player list changed — please start again.', conflict: true }
+  if (outcome.status !== 'started') {
+    return {
+      error: internalErrorMessage(
+        'scrabble',
+        `start_scrabble_game rejected the call: ${outcome.reason ?? outcome.status}`
+      ),
+    }
+  }
   return {}
 }
 
@@ -1306,7 +1325,12 @@ async function removeScrabblePlayerOnce(
       if (finished.waiting) return removeScrabbleLobbySeat(supabase, gameId, playerId)
       if (finished.retained) return { error: null, retained: true }
       if (finished.error) return { error: finished.error }
-      if (finished.won) return { error: null }
+      // The finish committed. The seat is deleted by the post-finish bookkeeping; when that is deferred the seat stays (it is
+      // still read) and is reported as retained so the caller unsubscribes the leaver from pushes.
+      if (finished.won)
+        return (await leaverSeatStillHeld(supabase, gameId, playerId))
+          ? { error: null, retained: true }
+          : { error: null }
       // Another request finished the round first (or the version moved): decide again from the locked rows. A
       // published result keeps the seat, a reopened lobby drops it (remove_scrabble_lobby_seat), a live round is left.
       return 'retry'

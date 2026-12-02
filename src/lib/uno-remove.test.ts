@@ -13,6 +13,8 @@ const SESSION_VERSION = '2026-01-01T00:00:00.000Z'
 
 function makeMock(opts: { session: unknown; players: { id: string; name: string }[] }) {
   const sessionUpdates: Record<string, unknown>[] = []
+  /** the leaver each leave function was asked to remove: the real functions remove (and register) exactly this seat */
+  const leavers: { name: string; playerId: unknown }[] = []
 
   function chain(result: Row): Promise<Row> & Record<string, unknown> {
     const p = Promise.resolve(result) as Promise<Row> & Record<string, unknown>
@@ -25,17 +27,27 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
 
   const supabase = {
     // A finishing leave is ONE finish_uno_session call: record its patch (the function forces phase = finished).
-    rpc(name: string, args: { p_session_patch?: Record<string, unknown>; p_expected_updated_at?: unknown }) {
+    rpc(
+      name: string,
+      args: {
+        p_session_patch?: Record<string, unknown>
+        p_expected_updated_at?: unknown
+        p_remove_player_id?: unknown
+        p_player_id?: unknown
+      }
+    ) {
       // both leave functions REQUIRE the session version the caller read: a call without it records nothing and is rejected
       if (args.p_expected_updated_at == null) return Promise.resolve({ data: { status: 'invalid' }, error: null })
       // a stale (non-null) token is a lost claim, not an invalid call: the app retries it
       if (args.p_expected_updated_at !== SESSION_VERSION)
         return Promise.resolve({ data: { status: 'lost' }, error: null })
       if (name === 'finish_uno_session') {
+        leavers.push({ name, playerId: args.p_remove_player_id })
         sessionUpdates.push({ ...args.p_session_patch, phase: 'finished', turn_deadline_at: null })
         return Promise.resolve({ data: { status: 'finished', games_flipped: false }, error: null })
       }
       if (name === 'leave_uno_seat') {
+        leavers.push({ name, playerId: args.p_player_id })
         // The non-finishing leave: claim + patch + the leaver's rows in one call.
         sessionUpdates.push(args.p_session_patch ?? {})
         return Promise.resolve({ data: { status: 'left' }, error: null })
@@ -65,7 +77,7 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { supabase: supabase as any, sessionUpdates }
+  return { supabase: supabase as any, sessionUpdates, leavers }
 }
 
 const players = [
@@ -95,6 +107,8 @@ describe('removeUnoPlayer — finished / eliminated seats do not count as active
     const res = await removeUnoPlayer(m.supabase, 'G1', 'Z', 'Zola')
 
     expect(res.error).toBeNull()
+    // a finishing leave names the leaver: without p_remove_player_id the real function would neither register nor remove the seat
+    expect(m.leavers).toEqual([{ name: 'finish_uno_session', playerId: 'Z' }])
     const patch = m.sessionUpdates[0]
     expect(patch.phase).toBe('finished')
     expect(patch.winner_player_id).toBe('W')
@@ -111,6 +125,7 @@ describe('removeUnoPlayer — finished / eliminated seats do not count as active
     const res = await removeUnoPlayer(m.supabase, 'G1', 'Z', 'Zola')
 
     expect(res.error).toBeNull()
+    expect(m.leavers).toEqual([{ name: 'finish_uno_session', playerId: 'Z' }])
     const patch = m.sessionUpdates[0]
     expect(patch.phase).toBe('finished')
     expect(patch.winner_player_id).toBe('W')
@@ -121,6 +136,8 @@ describe('removeUnoPlayer — finished / eliminated seats do not count as active
     const res = await removeUnoPlayer(m.supabase, 'G1', 'Z', 'Zola')
 
     expect(res.error).toBeNull()
+    // a continuing leave names the leaver as p_player_id
+    expect(m.leavers).toEqual([{ name: 'leave_uno_seat', playerId: 'Z' }])
     const patch = m.sessionUpdates[0]
     expect(patch.phase).toBeUndefined()
     expect(patch.turn_order).toEqual(['W', 'X', 'Y'])
@@ -131,6 +148,7 @@ describe('removeUnoPlayer — finished / eliminated seats do not count as active
     const res = await removeUnoPlayer(m.supabase, 'G1', 'Y', 'Yusuf')
 
     expect(res.error).toBeNull()
+    expect(m.leavers).toEqual([{ name: 'finish_uno_session', playerId: 'Y' }])
     const patch = m.sessionUpdates[0]
     expect(patch.phase).toBe('finished')
     expect(patch.winner_player_id).toBe('X')

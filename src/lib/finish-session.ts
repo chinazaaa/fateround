@@ -91,11 +91,53 @@ export async function recoverOwedBookkeeping(
   return recoverFinishBookkeeping(supabase, gameId)
 }
 
+/**
+ * Call a start function (`start_uno_game` / `start_scrabble_game`). The start's guard of the previous round's post-finish bookkeeping
+ * lives IN the function (decided on the locked games row, before anything is written): it answers `bookkeeping_pending` while the
+ * marker is owed. The owed bookkeeping is run here (under its lease) and the start is attempted once more, so a start that merely
+ * came first is not refused for good; if it is still owed the caller reports a retryable error.
+ */
+export async function callStartRpc(
+  supabase: SupabaseClient,
+  rpc: 'start_uno_game' | 'start_scrabble_game',
+  args: Record<string, unknown>,
+  gameId: string
+): Promise<{ data: unknown; error: { message: string } | null }> {
+  const first = await supabase.rpc(rpc, args)
+  if ((first.data as { status?: string } | null)?.status !== 'bookkeeping_pending') return first
+  const recovered = await recoverFinishBookkeeping(supabase, gameId)
+  // A database failure is not a retryable conflict: hand it back so the start route answers 500 (and logs it).
+  if (recovered.state === 'error')
+    return { data: null, error: { message: recovered.error ?? 'bookkeeping recovery failed' } }
+  return supabase.rpc(rpc, args)
+}
+
+/**
+ * After a finishing LEAVE committed: whether the leaver's seat still exists. The seat is deleted together with the finish marker by
+ * the post-finish bookkeeping; if that recovery failed (or a live runner holds it) the seat stays for the next attempt, and the
+ * leaver must still be unsubscribed from pushes (the delete cascade that would have done it has not happened). A failed read is
+ * answered `true` (unsubscribing a seat that is already gone is harmless).
+ */
+export async function leaverSeatStillHeld(
+  supabase: SupabaseClient,
+  gameId: string,
+  playerId: string
+): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('players')
+    .select('id')
+    .eq('id', playerId)
+    .eq('game_id', gameId)
+    .maybeSingle()
+  return error ? true : data != null
+}
+
 export const BOOKKEEPING_PENDING_ERROR = 'The previous round is still being finalised — please try again in a moment.'
 
 /**
- * The guard every path that can DESTROY or RESET a finished UNO / Scrabble round (Play Again and its lobby reset, a Start, a
- * tournament round start, the session clearers) runs first. The round's post-finish bookkeeping (room points, the trophy
+ * The guard the paths that can DESTROY or RESET a finished UNO / Scrabble round (Play Again and its lobby reset, the session
+ * clearers) run first. A START does not use it: the start functions decide the same thing on the locked games row (a read here
+ * and a write later could be overtaken by a start that ran and finished a whole round in between). The round's post-finish bookkeeping (room points, the trophy
  * snapshot, a finishing leaver's seat) reads the round's rows by game id, and a leaver's seat is deleted only together with the
  * marker, so none of these may run while `games.finish_bookkeeping` is owed:
  *  - nothing owed: `{}` (the caller proceeds);

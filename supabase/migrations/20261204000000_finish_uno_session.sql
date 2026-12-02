@@ -91,13 +91,23 @@ as $fn$
   select case when jsonb_typeof(p_payload) is distinct from 'object' then true else
     (case p_table
       when 'scrabble_sessions' then
-        (not (p_payload ? 'bag') or jsonb_typeof(p_payload->'bag') = 'array')
+        -- the bag holds tile STRINGS (a null / number entry would reach a rack and make the move that draws it unplayable)
+        (not (p_payload ? 'bag') or case when jsonb_typeof(p_payload->'bag') = 'array' then
+              not exists (select 1 from jsonb_array_elements(p_payload->'bag') t where jsonb_typeof(t) is distinct from 'string')
+            else false end)
         -- a board is the full 15 x 15 grid (an empty or ragged one makes the next placement read a row / cell that is not there)
         and (not (p_payload ? 'board') or case when jsonb_typeof(p_payload->'board') = 'array' then
               jsonb_array_length(p_payload->'board') = 15
               and not exists (
                 select 1 from jsonb_array_elements(p_payload->'board') r
                 where case when jsonb_typeof(r) = 'array' then jsonb_array_length(r) <> 15 else true end)
+              -- a cell is empty (null) or a tile object with a STRING letter (the next word read upper-cases it)
+              and not exists (
+                select 1
+                from jsonb_array_elements(p_payload->'board') r,
+                  lateral jsonb_array_elements(case when jsonb_typeof(r) = 'array' then r else '[]'::jsonb end) cell
+                where jsonb_typeof(cell) is distinct from 'null'
+                  and (jsonb_typeof(cell) is distinct from 'object' or jsonb_typeof(cell->'letter') is distinct from 'string'))
             else false end)
         and (not (p_payload ? 'last_move') or jsonb_typeof(p_payload->'last_move') in ('object', 'null'))
       when 'uno_sessions' then
@@ -443,7 +453,10 @@ create or replace function public.apply_uno_move(
   p_hand_writes jsonb,
   p_spectator_ids uuid[] default null
 ,
-  p_restart_turn_timer boolean default false)
+  p_restart_turn_timer boolean default false,
+  -- true ONLY for the standalone UNO call: its stats-only credit is best-effort (a failed counter write must not undo the call).
+  -- Every other stats-only write (a Wild colour choice credits uno_color_changes) commits with its move or rolls it back.
+  p_best_effort_stats boolean default false)
 returns jsonb
 language plpgsql
 security definer
@@ -533,6 +546,12 @@ begin
   if v_next.turn_order is distinct from v_session.turn_order then
     return jsonb_build_object('status', 'invalid', 'reason', 'rotation_changed');
   end if;
+  -- A move never creates or removes a DEPARTURE marker either (left_player_ids): turn selection skips a marked seat and the cleanup
+  -- function reads a marker as a committed departure, so a marker is written only by the departure functions. Compared with the
+  -- session row locked above (an unchanged or omitted list is the normal case).
+  if v_next.left_player_ids is distinct from v_session.left_player_ids then
+    return jsonb_build_object('status', 'invalid', 'reason', 'departures_changed');
+  end if;
 
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no
@@ -578,9 +597,10 @@ begin
         set cards = coalesce(v_elem->'cards', cards),
             stats = coalesce(v_elem->'stats', stats)
         where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
-    else
-      -- A STATS-ONLY write (the standalone UNO call's credit) is best-effort: the counters were read under this very version
-      -- claim, so they cannot be stale, but a failure of the counter write itself must never undo the move it rides on.
+    elsif coalesce(p_best_effort_stats, false) then
+      -- A STATS-ONLY write of the standalone UNO call (the caller says so) is best-effort: the counters were read under this very
+      -- version claim, so they cannot be stale, but a failure of the counter write itself must never undo the call it rides on.
+      -- Any other stats-only write (a Wild colour choice) is not: its failure rolls the whole move back so the caller can retry it.
       begin
         update public.uno_player_hands
           set stats = coalesce(v_elem->'stats', stats)
@@ -588,6 +608,10 @@ begin
       exception when others then
         raise warning 'apply_uno_move: stats write for % skipped: %', v_elem->>'player_id', sqlerrm;
       end;
+    else
+      update public.uno_player_hands
+        set stats = coalesce(v_elem->'stats', stats)
+        where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
     end if;
   end loop;
 
@@ -608,8 +632,211 @@ begin
 end;
 $$;
 
-revoke execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean) from public, anon, authenticated;
-grant execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean) to service_role;
+revoke execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean) from public, anon, authenticated;
+grant execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean) to service_role;
+
+-- STARTING a UNO round (a first start or a rematch) is ONE transaction under the games row lock: any previous deal's hands
+-- and session are replaced, the new session and every hand are inserted, AND the games row is flipped to `active`,
+-- together. There is no half-started room: a failed start changes nothing (the next start simply deals again), so a
+-- start never needs a "resume" and a stale-deal cleanup can never delete a deal another start just made; a flip can
+-- never be applied late to a round it did not deal. A start that reaches the lock when the game is no longer `waiting`
+-- (another start won, or the game is over) answers `not_waiting` and writes nothing. A seat whose player row is gone is
+-- `invalid` (roster_changed) before anything is written.
+--
+-- This is also the guard of the previous round's POST-FINISH BOOKKEEPING (room points, the trophy snapshot, a finishing leaver's
+-- seat), which reads that round's session and hands by game id: under the games lock, BEFORE any write, a start answers
+-- `bookkeeping_pending` while `games.finish_bookkeeping` is owed, and `round_changed` when the round counter is not the one the
+-- caller authorized the start against. A check made before the lock (a read, then a deal) could be overtaken by a start that ran
+-- and finished a whole round in between; this one cannot, because it is decided on the locked row the deal itself replaces.
+create or replace function public.start_uno_game(
+  p_game_id text,
+  p_session_row jsonb,
+  p_hand_rows jsonb,
+  -- the settings the deck and the seating were built from (the app always sends them): compared under the games lock
+  p_uno_mode text default null,
+  p_team_mode boolean default null,
+  -- the round counter of the lobby the caller read: compared under the games lock
+  p_sessions_played integer default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id text;
+  v_status text;
+  v_timer integer;
+  v_played integer;
+  v_mode text;
+  v_team_mode boolean;
+  v_pending jsonb;
+  v_now timestamptz;
+  v_bad text;
+  v_cols text;
+  v_elem jsonb;
+  v_turn uuid[];
+  v_dealt uuid[];
+begin
+  if p_game_id is null or p_session_row is null or p_hand_rows is null then
+    raise exception 'start_uno_game: game id, session row and hand rows are required';
+  end if;
+  v_id := upper(p_game_id);
+
+  select status, timer_seconds, sessions_played, uno_mode, uno_team_mode, finish_bookkeeping
+    into v_status, v_timer, v_played, v_mode, v_team_mode, v_pending
+    from public.games where id = v_id for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
+  end if;
+  if v_status is distinct from 'waiting' then
+    return jsonb_build_object('status', 'not_waiting');
+  end if;
+  -- The start belongs to the lobby the caller READ (its round counter): if the room was started, finished and reopened since, this
+  -- stale request must not activate the new lobby that nobody asked to start.
+  if p_sessions_played is not null and coalesce(v_played, 0) is distinct from p_sessions_played then
+    return jsonb_build_object('status', 'round_changed');
+  end if;
+
+  -- The previous round's post-finish bookkeeping reads its hands / stats by game id: a new deal would replace them under it.
+  if v_pending is not null then
+    return jsonb_build_object('status', 'bookkeeping_pending');
+  end if;
+
+  if jsonb_typeof(p_session_row) <> 'object' or jsonb_typeof(p_hand_rows) <> 'array'
+     or (case when jsonb_typeof(p_hand_rows) = 'array' then jsonb_array_length(p_hand_rows) end) = 0
+     or p_session_row->>'phase' is distinct from 'playing' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape');
+  end if;
+  select string_agg(k, ',') into v_bad
+    from jsonb_object_keys(p_session_row) as k
+    where k in ('id', 'game_id', 'created_at', 'updated_at')
+       or not exists (
+         select 1 from information_schema.columns c
+         where c.table_schema = 'public' and c.table_name = 'uno_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
+       );
+  if v_bad is not null then
+    return jsonb_build_object('status', 'invalid', 'reason', 'session_column: ' || v_bad);
+  end if;
+  if public.session_payload_nulls_required_column('uno_sessions', p_session_row) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  if not public.session_json_shapes_ok('uno_sessions', p_session_row) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape');
+  end if;
+  begin
+    perform jsonb_populate_record(null::public.uno_sessions, p_session_row);
+  exception when others then
+    return jsonb_build_object('status', 'invalid', 'reason', 'session_value');
+  end;
+
+  for v_elem in select * from jsonb_array_elements(p_hand_rows) loop
+    -- shape first: an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no guaranteed order)
+    if jsonb_typeof(v_elem) is distinct from 'object'
+       or jsonb_typeof(v_elem->'player_id') is distinct from 'string'
+       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_row');
+    end if;
+    if false
+       or exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'player_order'))
+       or jsonb_typeof(v_elem->'cards') is distinct from 'array'
+       or public.uno_cards_malformed(v_elem->'cards')
+       or jsonb_typeof(v_elem->'player_order') is distinct from 'number'
+       or (v_elem->>'player_order') !~ '^[0-9]{1,9}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_row');
+    end if;
+    -- a hand is dealt to a SEATED player only (a spectator has no turn). A player who left, or was never seated, since the
+    -- caller read the lobby is a ROSTER CONFLICT (retryable), not malformed data.
+    if not exists (
+      select 1 from public.players p
+      where p.id = (v_elem->>'player_id')::uuid and p.game_id = v_id and coalesce(p.spectator, false) = false
+    ) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'roster_changed');
+    end if;
+  end loop;
+  if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_hand_rows) e) <> jsonb_array_length(p_hand_rows) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_row_duplicate');
+  end if;
+
+  -- The deal must cover EVERY seated (non-spectator) player of the game, as read under this lock: a player whose join
+  -- committed after the caller built its roster must not be left out of a round that then becomes active.
+  if exists (
+    select 1 from public.players p
+    where p.game_id = v_id and coalesce(p.spectator, false) = false
+      and not exists (select 1 from jsonb_array_elements(p_hand_rows) e where (e->>'player_id')::uuid = p.id)
+  ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'roster_changed');
+  end if;
+
+  -- The deck and the seating were built from the lobby settings the caller READ earlier: under this lock they must still be
+  -- the stored ones, or a Classic deck would run under No Mercy rules (or a Team-Up four-seat order with teams off).
+  if (p_uno_mode is not null and p_uno_mode is distinct from v_mode)
+     or (p_team_mode is not null and p_team_mode is distinct from (coalesce(v_mode, 'classic') <> 'no_mercy' and coalesce(v_team_mode, false))) then
+    return jsonb_build_object('status', 'settings_changed');
+  end if;
+
+  -- Every seat in turn_order is dealt a hand and vice versa, each exactly once (a round must never start on a seat with
+  -- no hand, nor deal a hand to a seat that has no turn).
+  if array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_row)).turn_order) > 1 then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_order_dimensions');
+  end if;
+  select array_agg(t order by t) into v_turn
+    from unnest((jsonb_populate_record(null::public.uno_sessions, p_session_row)).turn_order) t;
+  select array_agg(sid order by sid) into v_dealt
+    from (select (e->>'player_id')::uuid as sid from jsonb_array_elements(p_hand_rows) e) d;
+  if v_turn is null or v_turn is distinct from v_dealt then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_order_mismatch');
+  end if;
+  -- the first turn: an omitted index is the first seat, a supplied one must name a seat of the dealt rotation
+  if not (p_session_row ? 'current_turn_index') then
+    p_session_row := jsonb_set(p_session_row, '{current_turn_index}', '0'::jsonb);
+  end if;
+  if jsonb_typeof(p_session_row->'current_turn_index') is distinct from 'number'
+     or (p_session_row->>'current_turn_index') !~ '^[0-9]{1,9}$'
+     or (p_session_row->>'current_turn_index')::integer >= array_length(v_turn, 1) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
+  end if;
+
+  -- the previous deal (a finished result of a reopened lobby, or an orphan) goes; the games lock is held, so no start
+  -- or leave can interleave with this replacement.
+  -- the old session is locked FIRST (the order apply_uno_move takes: session, then hands), then the hands go
+  perform 1 from public.uno_sessions where game_id = v_id for update;
+  delete from public.uno_player_hands where game_id = v_id;
+  delete from public.uno_sessions where game_id = v_id;
+
+  select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_row) as k;
+  execute format(
+    'insert into public.uno_sessions (game_id, %1$s) select $2, %1$s from jsonb_populate_record(null::public.uno_sessions, $1)',
+    v_cols
+  ) using p_session_row, v_id;
+  insert into public.uno_player_hands (game_id, player_id, cards, player_order)
+    select v_id, (e->>'player_id')::uuid, e->'cards', (e->>'player_order')::integer
+    from jsonb_array_elements(p_hand_rows) e;
+
+  -- ONE timestamp for the activation: taken NOW (not the transaction start), so time spent waiting for the games lock
+  -- counts against neither the round (session_started_at) nor the first turn's deadline.
+  v_now := clock_timestamp();
+  update public.games
+    set status = 'active',
+        session_started_at = v_now,
+        current_round_number = 1,
+        rounds_count = 1,
+        replay_pending = false
+    where id = v_id and status = 'waiting';
+  if not found then
+    raise exception 'start_uno_game: game % could not be activated', v_id;
+  end if;
+  update public.uno_sessions
+    set turn_deadline_at = case when coalesce(v_timer, 0) > 0 then v_now + make_interval(secs => v_timer) end
+    where game_id = v_id;
+
+  return jsonb_build_object('status', 'started');
+end;
+$$;
+
+revoke execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean, integer) from public, anon, authenticated;
+grant execute on function public.start_uno_game(text, jsonb, jsonb, text, boolean, integer) to service_role;
 
 -- A Team-Up leave commits the departure (membership in left_player_ids) BEFORE it deletes the leaver's rows. If that
 -- cleanup failed, a repeat leave on the finished round completes it here, in ONE transaction that checks, under the

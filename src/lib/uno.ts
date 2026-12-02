@@ -2,7 +2,10 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { INTERNAL_ERROR_MESSAGE, internalErrorMessage } from '@/lib/api-errors'
 import { clearSessionTables } from './session-clear'
 import {
+  BOOKKEEPING_PENDING_ERROR,
   callFinishRpc,
+  callStartRpc,
+  leaverSeatStillHeld,
   refuseWhileBookkeepingOwed,
   recoverOwedBookkeeping,
   roundPayload,
@@ -756,17 +759,19 @@ function drawStarter(deck: UnoCard[]): { top: UnoCard; rest: UnoCard[] } {
 export async function initializeUnoGame(
   supabase: SupabaseClient,
   gameId: string,
-  playerIds: string[]
+  playerIds: string[],
+  opts?: {
+    /** The lobby counter of the snapshot that AUTHORIZED this start: the deal is bound to it (a stale request is a conflict). */
+    sessionsPlayed?: number | null
+  }
 ): Promise<{ error?: string; conflict?: boolean }> {
-  // The deal replaces the finished round's session and hands, which its post-finish bookkeeping still reads while it is owed
-  // (shared by the regular start; nothing is touched while the marker is owed: a retryable 409)
-  const owed = await refuseWhileBookkeepingOwed(supabase, gameId)
-  if (owed.error) return owed
-  const { data: gameRow } = await supabase
+  const { data: gameRow, error: gameError } = await supabase
     .from('games')
-    .select('timer_seconds, uno_team_mode, uno_mode')
+    .select('timer_seconds, uno_team_mode, uno_mode, sessions_played')
     .eq('id', gameId)
     .maybeSingle()
+  // A failed settings read must not deal a Team-Up / No Mercy lobby as a classic game.
+  if (gameError) return { error: internalErrorMessage('uno', gameError) }
   const timerSeconds = gameRow?.timer_seconds ?? 0
   const mode = parseUnoMode(gameRow?.uno_mode)
   const noMercy = mode === 'no_mercy'
@@ -807,7 +812,6 @@ export async function initializeUnoGame(
   const firstPlayerId = turnOrder[0]
   const firstName = firstPlayerId ? (initNames.get(firstPlayerId) ?? 'Player') : 'Player'
   const sessionRow: Partial<UnoSession> = {
-    game_id: gameId,
     turn_order: turnOrder,
     current_turn_index: 0,
     direction: 1,
@@ -831,22 +835,51 @@ export async function initializeUnoGame(
     turn_deadline_at: unoTurnDeadline(timerSeconds),
   }
 
-  const { error: sessionError } = await supabase.from('uno_sessions').insert(sessionRow)
-  if (sessionError) return { error: internalErrorMessage('uno', sessionError) }
-
   const handRows = turnOrder.map((playerId, index) => ({
-    game_id: gameId,
     player_id: playerId,
     cards: hands[index],
     player_order: index,
   }))
 
-  const { error: handsError } = await supabase.from('uno_player_hands').insert(handRows)
-  if (handsError) {
-    await supabase.from('uno_sessions').delete().eq('game_id', gameId)
-    return { error: internalErrorMessage('uno', handsError) }
+  // The start is ONE database transaction under the games row lock (start_uno_game): the lobby is re-read there (waiting, the
+  // round counter this deal was built for, NO post-finish bookkeeping owed: all decided on the locked row BEFORE anything is
+  // written), the previous deal is replaced, the session and every hand are written AND the game is flipped to `active`,
+  // together. There is no half-started room to resume or clean up, a second overlapping start finds the game no longer
+  // `waiting`, and a seat whose player row is gone is rejected up front.
+  const { data, error } = await callStartRpc(
+    supabase,
+    'start_uno_game',
+    {
+      p_game_id: gameId,
+      p_session_row: sessionRow,
+      p_hand_rows: handRows,
+      // the settings the deck and the seating were built from, compared with the stored ones under the games lock
+      p_uno_mode: mode,
+      p_team_mode: teamMode,
+      // the lobby (round counter) this deal was built for: a stale request must not activate a lobby that was started, finished
+      // and reopened since
+      p_sessions_played: opts?.sessionsPlayed ?? gameRow?.sessions_played ?? 0,
+    },
+    gameId
+  )
+  if (error) return { error: internalErrorMessage('uno', error) }
+  const outcome = (data ?? {}) as { status?: string; reason?: string }
+  if (outcome.status === 'not_waiting') return { error: 'Game already in progress', conflict: true }
+  if (outcome.status === 'settings_changed') {
+    return { error: 'Game settings changed — please start again.', conflict: true }
   }
-
+  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
+  if (outcome.status === 'round_changed') return { error: 'The game changed — please start again.', conflict: true }
+  // the roster changed since it was read (a join, a leave, a finishing leaver's seat settled): the deal would leave someone
+  // without a hand or deal one to a removed seat, so nothing was started and the caller retries on a fresh roster
+  if (outcome.status === 'invalid' && outcome.reason === 'roster_changed') {
+    return { error: 'The player list changed — please start again.', conflict: true }
+  }
+  if (outcome.status !== 'started') {
+    return {
+      error: internalErrorMessage('uno', `start_uno_game rejected the call: ${outcome.reason ?? outcome.status}`),
+    }
+  }
   return {}
 }
 
@@ -1413,6 +1446,11 @@ type UnoMoveWrites = {
   spectatorIds?: string[]
   /** A side effect of an earlier move (a knockout) must not restart the turn timer. */
   keepDeadline?: boolean
+  /**
+   * The stats-only write is best-effort (its failure must not undo the move): ONLY the standalone UNO call. Every other stats-only
+   * write (a Wild colour choice credits uno_color_changes) commits with its move or rolls it back, so the caller can retry it.
+   */
+  bestEffortStats?: boolean
 }
 
 /** Merge several writes for the same player (cards from one place, stats from another) into one entry. */
@@ -1456,6 +1494,7 @@ async function persistSession(
     p_hand_writes: mergeHandWrites(writes?.hands ?? []),
     p_spectator_ids: writes?.spectatorIds?.length ? writes.spectatorIds : null,
     p_restart_turn_timer: restartTurnTimer,
+    p_best_effort_stats: writes?.bestEffortStats === true,
   })
   if (error) return { won: false, error: internalErrorMessage('uno', error) }
   const outcome = data as { status?: string; reason?: string } | null
@@ -3498,6 +3537,8 @@ export async function processUnoCall(
       hands: handRow ? [{ player_id: playerId, stats: foldUnoEvent(prev, 'uno_uno_calls') }] : [],
       // the call does not restart the turn timer
       keepDeadline: true,
+      // a failed counter write must not undo the call itself
+      bestEffortStats: true,
     }
   )
   // A lost claim (the game moved on) means the call did not land.
@@ -3934,7 +3975,11 @@ async function removeUnoPlayerOnce(
         if (finished.waiting) return removeUnoLobbySeat(supabase, gameId, playerId)
         if (finished.retained) return { error: null, retained: true }
         if (finished.error) return { error: finished.error }
-        if (finished.won) return { error: null }
+        // the finish committed: a seat whose deletion the bookkeeping deferred is reported as retained (the caller unsubscribes it)
+        if (finished.won)
+          return (await leaverSeatStillHeld(supabase, gameId, playerId))
+            ? { error: null, retained: true }
+            : { error: null }
         return 'retry' // another request finished first: decide the seat again from the locked rows (remove_uno_lobby_seat)
       }
 
@@ -4029,7 +4074,11 @@ async function removeUnoPlayerOnce(
       if (finished.waiting) return removeUnoLobbySeat(supabase, gameId, playerId)
       if (finished.retained) return { error: null, retained: true }
       if (finished.error) return { error: finished.error }
-      if (finished.won) return { error: null }
+      // the finish committed: a seat whose deletion the bookkeeping deferred is reported as retained (the caller unsubscribes it)
+      if (finished.won)
+        return (await leaverSeatStillHeld(supabase, gameId, playerId))
+          ? { error: null, retained: true }
+          : { error: null }
       return 'retry' // another request finished first: decide the seat again from the locked rows (remove_uno_lobby_seat)
     }
 
