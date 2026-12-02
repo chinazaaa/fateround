@@ -1,9 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { INTERNAL_ERROR_MESSAGE, internalErrorMessage } from '@/lib/api-errors'
+import { clearSessionTables } from './session-clear'
 import {
-  BOOKKEEPING_PENDING_ERROR,
   callFinishRpc,
-  callStartRpc,
   recoverOwedBookkeeping,
   roundPayload,
   type FinishResult,
@@ -756,19 +755,13 @@ function drawStarter(deck: UnoCard[]): { top: UnoCard; rest: UnoCard[] } {
 export async function initializeUnoGame(
   supabase: SupabaseClient,
   gameId: string,
-  playerIds: string[],
-  opts?: {
-    /** The lobby counter of the snapshot that AUTHORIZED this start: the deal is bound to it (a stale request is a conflict). */
-    sessionsPlayed?: number | null
-  }
-): Promise<{ error?: string; conflict?: boolean }> {
-  const { data: gameRow, error: gameError } = await supabase
+  playerIds: string[]
+): Promise<{ error?: string }> {
+  const { data: gameRow } = await supabase
     .from('games')
-    .select('timer_seconds, uno_team_mode, uno_mode, sessions_played')
+    .select('timer_seconds, uno_team_mode, uno_mode')
     .eq('id', gameId)
     .maybeSingle()
-  // A failed settings read must not deal a Team-Up / No Mercy lobby as a classic game.
-  if (gameError) return { error: internalErrorMessage('uno', gameError) }
   const timerSeconds = gameRow?.timer_seconds ?? 0
   const mode = parseUnoMode(gameRow?.uno_mode)
   const noMercy = mode === 'no_mercy'
@@ -809,6 +802,7 @@ export async function initializeUnoGame(
   const firstPlayerId = turnOrder[0]
   const firstName = firstPlayerId ? (initNames.get(firstPlayerId) ?? 'Player') : 'Player'
   const sessionRow: Partial<UnoSession> = {
+    game_id: gameId,
     turn_order: turnOrder,
     current_turn_index: 0,
     direction: 1,
@@ -832,68 +826,29 @@ export async function initializeUnoGame(
     turn_deadline_at: unoTurnDeadline(timerSeconds),
   }
 
+  const { error: sessionError } = await supabase.from('uno_sessions').insert(sessionRow)
+  if (sessionError) return { error: internalErrorMessage('uno', sessionError) }
+
   const handRows = turnOrder.map((playerId, index) => ({
+    game_id: gameId,
     player_id: playerId,
     cards: hands[index],
     player_order: index,
   }))
 
-  // The start is ONE database transaction under the games row lock (start_uno_game): the previous deal is replaced, the
-  // session and every hand are written, AND the game is flipped to `active`, together. There is no half-started room to
-  // resume or to clean up (a failed start changes nothing and the next one deals again), a second overlapping start
-  // finds the game no longer `waiting` and writes nothing, and a seat whose player row is gone is rejected up front.
-  const { data, error } = await callStartRpc(
-    supabase,
-    'start_uno_game',
-    {
-      p_game_id: gameId,
-      p_session_row: sessionRow,
-      p_hand_rows: handRows,
-      // the settings the deck and the seating were built from, compared with the stored ones under the games lock
-      p_uno_mode: mode,
-      p_team_mode: teamMode,
-      // the lobby (round counter) this deal was built for: a stale request must not activate a lobby that was started, finished
-      // and reopened since
-      p_sessions_played: opts?.sessionsPlayed ?? gameRow?.sessions_played ?? 0,
-    },
-    gameId
-  )
-  if (error) return { error: internalErrorMessage('uno', error) }
-  const outcome = (data ?? {}) as { status?: string; reason?: string }
-  if (outcome.status === 'not_waiting') return { error: 'Game already in progress', conflict: true }
-  if (outcome.status === 'settings_changed') {
-    return { error: 'Game settings changed — please start again.', conflict: true }
+  const { error: handsError } = await supabase.from('uno_player_hands').insert(handRows)
+  if (handsError) {
+    await supabase.from('uno_sessions').delete().eq('game_id', gameId)
+    return { error: internalErrorMessage('uno', handsError) }
   }
-  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
-  if (outcome.status === 'round_changed') return { error: 'The game changed — please start again.', conflict: true }
-  // a player joined after the roster was read: the deal would leave them without a hand, so nothing was started
-  if (outcome.status === 'invalid' && outcome.reason === 'roster_changed') {
-    return { error: 'The player list changed — please start again.', conflict: true }
-  }
-  if (outcome.status !== 'started') {
-    return {
-      error: internalErrorMessage('uno', `start_uno_game rejected the call: ${outcome.reason ?? outcome.status}`),
-    }
-  }
+
   return {}
 }
 
-export async function clearUnoSessionData(
-  supabase: SupabaseClient,
-  gameId: string,
-  // the round the Play Again claim covers: the delete is decided under the games lock against exactly this identity
-  claimed?: { sessionsPlayed: number; status: string }
-): Promise<{ error: string | null; conflict?: boolean }> {
-  if (!claimed) return { error: null }
-  const { data, error } = await supabase.rpc('clear_uno_session', {
-    p_game_id: gameId,
-    p_sessions_played: claimed.sessionsPlayed,
-    p_status: claimed.status,
+export async function clearUnoSessionData(supabase: SupabaseClient, gameId: string): Promise<{ error: string | null }> {
+  return clearSessionTables(supabase, gameId, ['uno_sessions', 'uno_player_hands'], {
+    resetSpectators: true,
   })
-  if (error) return { error: internalErrorMessage('uno', error) }
-  // the round moved on (another Play Again / a start): this request no longer owns it and deleted nothing
-  if ((data as { status?: string } | null)?.status === 'changed') return { error: null, conflict: true }
-  return { error: null }
 }
 
 // ── State loading ─────────────────────────────────────────────────────────────

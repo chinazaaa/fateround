@@ -83,28 +83,6 @@ export async function callFinishRpc(
   return outcome.status === 'finished' ? { won: true } : { won: false, already: true }
 }
 
-/**
- * Call a start function (`start_uno_game` / `start_scrabble_game`). The previous round's post-finish bookkeeping reads its
- * rows by game id, so a start is refused (`bookkeeping_pending`) while that marker is owed: the owed bookkeeping is run
- * here (under its lease) and the start is attempted once more. If it is still owed the caller reports a retryable error.
- */
-export async function callStartRpc(
-  supabase: SupabaseClient,
-  rpc: 'start_uno_game' | 'start_scrabble_game',
-  args: Record<string, unknown>,
-  gameId: string
-): Promise<{ data: unknown; error: { message: string } | null }> {
-  const first = await supabase.rpc(rpc, args)
-  if ((first.data as { status?: string } | null)?.status !== 'bookkeeping_pending') return first
-  const recovered = await recoverFinishBookkeeping(supabase, gameId)
-  // A database failure is not a retryable conflict: hand it back so the start route answers 500 (and logs it).
-  if (recovered.state === 'error')
-    return { data: null, error: { message: recovered.error ?? 'bookkeeping recovery failed' } }
-  return supabase.rpc(rpc, args)
-}
-
-export const BOOKKEEPING_PENDING_ERROR = 'The previous round is still being finalised — please try again in a moment.'
-
 /** Run the post-finish bookkeeping a round still owes (under its lease) and report its outcome (`error` = a database failure). */
 export async function recoverOwedBookkeeping(
   supabase: SupabaseClient,

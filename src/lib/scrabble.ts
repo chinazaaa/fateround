@@ -1,9 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
 import {
-  BOOKKEEPING_PENDING_ERROR,
   callFinishRpc,
-  callStartRpc,
   recoverOwedBookkeeping,
   roundPayload,
   type FinishResult,
@@ -608,16 +606,26 @@ function finishOutcome(finished: FinishResult): { error?: string; skipped?: bool
 export async function initializeScrabbleGame(
   supabase: SupabaseClient,
   gameId: string,
-  playerIds: string[],
-  opts?: {
-    /** The room deals only its expected members (tournament rooms): seated strangers are not part of the round. */
-    partialRoster?: boolean
-    /** The lobby counter of the snapshot that AUTHORIZED this start: the deal is bound to it (a stale request is a conflict). */
-    sessionsPlayed?: number | null
-  }
-): Promise<{ error?: string; conflict?: boolean }> {
+  playerIds: string[]
+): Promise<{ error?: string }> {
   if (playerIds.length < SCRABBLE_MIN_PLAYERS || playerIds.length > SCRABBLE_MAX_PLAYERS) {
     return { error: `Need ${SCRABBLE_MIN_PLAYERS}-${SCRABBLE_MAX_PLAYERS} players to start` }
+  }
+
+  const { data: existing } = await supabase
+    .from('scrabble_sessions')
+    .select('id, phase')
+    .eq('game_id', gameId)
+    .maybeSingle()
+
+  // Never re-deal a game that's already in progress: initialization deletes every
+  // player_state row and re-inserts with score 0, so re-running it mid-game wipes
+  // everyone's score back to zero. A rematch legitimately re-deals a *finished*
+  // session; only a live ('playing') one must be protected. This guards the shared
+  // choke point so no caller — regular start or a tournament round re-start — can
+  // erase a live game's scores.
+  if (existing && (existing as { phase?: string }).phase === 'playing') {
+    return { error: 'Game already in progress' }
   }
 
   const settings = await loadScrabbleSettings(supabase, gameId)
@@ -651,8 +659,18 @@ export async function initializeScrabbleGame(
     turn_deadline_at: isChess ? null : computeDeadline(timerSeconds, now),
     clock_mode: clockMode,
     turn_started_at: isChess ? new Date(now).toISOString() : null,
+    updated_at: new Date().toISOString(),
   }
+
+  const { error: sessionError } = existing
+    ? await supabase.from('scrabble_sessions').update(sessionRow).eq('game_id', gameId)
+    : await supabase.from('scrabble_sessions').insert({ ...sessionRow, game_id: gameId })
+  if (sessionError) return { error: internalErrorMessage('scrabble', sessionError) }
+
+  // Re-deal player racks from scratch (handles rematch by clearing prior rows).
+  await supabase.from('scrabble_player_state').delete().eq('game_id', gameId)
   const stateRows = turnOrder.map((pid, idx) => ({
+    game_id: gameId,
     player_id: pid,
     rack: racks.get(pid) ?? [],
     score: 0,
@@ -660,50 +678,9 @@ export async function initializeScrabbleGame(
     clock_ms_remaining: isChess ? clockSeconds * 1000 : null,
     timed_out: false,
   }))
+  const { error: stateError } = await supabase.from('scrabble_player_state').insert(stateRows)
+  if (stateError) return { error: internalErrorMessage('scrabble', stateError) }
 
-  // The start is ONE database transaction under the games row lock (start_scrabble_game): the previous racks and the
-  // session are replaced AND the game is flipped to `active` together, so there is no half-started room to resume (a
-  // failed start changes nothing and the next one deals again). An overlapping second start finds the game no longer
-  // `waiting` and never interleaves its racks with the first (this is also the guard that a live game is never
-  // re-dealt, which would reset every score), and a seat whose player row is gone is rejected up front.
-  const { data, error } = await callStartRpc(
-    supabase,
-    'start_scrabble_game',
-    {
-      p_game_id: gameId,
-      p_session_row: sessionRow,
-      p_state_rows: stateRows,
-      // the dictionary the tiles were dealt from, compared with the stored one under the games lock
-      p_dictionary_id: settings.dictionaryId,
-      // a tournament room deals only its expected members: every other start must cover every seated player
-      p_require_full_roster: opts?.partialRoster !== true,
-      // the lobby (round counter) this deal was built for: a stale request must not activate a lobby that was started, finished and
-      // reopened since
-      p_sessions_played: opts?.sessionsPlayed ?? settings.sessionsPlayed,
-    },
-    gameId
-  )
-  if (error) return { error: internalErrorMessage('scrabble', error) }
-  const outcome = (data ?? {}) as { status?: string; reason?: string }
-  // these are RETRYABLE conflicts (the lobby changed under the start), not failures: the start route answers 409
-  if (outcome.status === 'not_waiting') return { error: 'Game already in progress', conflict: true }
-  // the lobby settings changed after they were read for this deal (decided under the games lock): nothing was started
-  if (outcome.status === 'settings_changed') {
-    return { error: 'Game settings changed — please start again.', conflict: true }
-  }
-  if (outcome.status === 'bookkeeping_pending') return { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
-  if (outcome.status === 'round_changed') return { error: 'The game changed — please start again.', conflict: true }
-  // a player joined after the roster was read: the deal would leave them without a rack, so nothing was started
-  if (outcome.status === 'invalid' && outcome.reason === 'roster_changed')
-    return { error: 'The player list changed — please start again.', conflict: true }
-  if (outcome.status !== 'started') {
-    return {
-      error: internalErrorMessage(
-        'scrabble',
-        `start_scrabble_game rejected the call: ${outcome.reason ?? outcome.status}`
-      ),
-    }
-  }
   return {}
 }
 
@@ -1170,28 +1147,11 @@ export async function canScrabblePlayAgain(
   return session?.phase === 'finished'
 }
 
-/**
- * Play again — keep the finished session so initialize can re-deal on rematch. A session still `playing` here belongs to a game
- * that was ended otherwise (Admin End publishes no result and leaves the session as it was): it is RETIRED (phase finished,
- * no deadlines) before the game goes back to `waiting`, so a `waiting` lobby never shows a live round and a late move on it
- * finds a finished session. The retirement is bound to the round the request CLAIMED (round counter and status, checked under
- * the games lock), so a delayed request can never retire a newer round.
- */
+/** Play again — keep the finished session so initialize can re-deal on rematch. */
 export async function clearScrabbleSessionData(
-  supabase: SupabaseClient,
-  gameId: string,
-  // the round the Play Again claim covers: the retirement is decided under the games lock against exactly this identity
-  claimed?: { sessionsPlayed: number; status: string }
-): Promise<{ error?: string; conflict?: boolean }> {
-  if (!claimed) return {}
-  const { data, error } = await supabase.rpc('retire_scrabble_session', {
-    p_game_id: gameId,
-    p_sessions_played: claimed.sessionsPlayed,
-    p_status: claimed.status,
-  })
-  if (error) return { error: internalErrorMessage('scrabble', error) }
-  // the round moved on (another Play Again / a start): this request no longer owns it and wrote nothing
-  if ((data as { status?: string } | null)?.status === 'changed') return { conflict: true }
+  _supabase: SupabaseClient,
+  _gameId: string
+): Promise<{ error?: string }> {
   return {}
 }
 

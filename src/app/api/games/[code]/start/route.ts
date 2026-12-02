@@ -513,16 +513,13 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
 
     // Board games seed their tables via the service role (RLS-locked to anon writes);
     // host authority is already enforced above for this route.
-    const { error: initError, conflict: initConflict } = await startSpec.initialize(
+    const { error: initError } = await startSpec.initialize(
       getSupabaseAdmin(),
       code.toUpperCase(),
       playingPlayers.map((p) => p.id),
       game
     )
-    if (initError) return NextResponse.json({ error: initError }, { status: initConflict ? 409 : 500 })
-    // The deal and the flip to `active` were ONE transaction (UNO, Scrabble): nothing is left to flip, and nothing can be
-    // flipped late onto a round this request did not deal.
-    if (startSpec.activates) return NextResponse.json({ success: true })
+    if (initError) return NextResponse.json({ error: initError }, { status: 500 })
 
     const { error: gameError } = await getSupabaseAdmin()
       .from('games')

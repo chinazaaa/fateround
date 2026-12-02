@@ -546,45 +546,6 @@ describe('the fake finish rejects an unknown state row atomically', () => {
   })
 })
 
-describe('clearScrabbleSessionData — Play Again retires a session left `playing` by an Admin End', () => {
-  const rpcStub = (answer: { data?: unknown; error?: { message: string } | null }) => {
-    const calls: { name: string; args: Record<string, unknown> }[] = []
-    const supabase = {
-      rpc: async (name: string, args: Record<string, unknown>) => {
-        calls.push({ name, args })
-        return { data: answer.data ?? null, error: answer.error ?? null }
-      },
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return { supabase: supabase as any, calls }
-  }
-  const claimed = { sessionsPlayed: 3, status: 'finished' }
-
-  it('retires through the locked function bound to the claimed round (counter and status)', async () => {
-    const { supabase, calls } = rpcStub({ data: { status: 'retired' } })
-    const { clearScrabbleSessionData } = await import('./scrabble')
-    expect(await clearScrabbleSessionData(supabase, 'G', claimed)).toEqual({})
-    expect(calls).toEqual([
-      { name: 'retire_scrabble_session', args: { p_game_id: 'G', p_sessions_played: 3, p_status: 'finished' } },
-    ])
-  })
-
-  it('a round that moved on (another Play Again / a start) is a conflict and nothing is retired', async () => {
-    const { supabase } = rpcStub({ data: { status: 'changed' } })
-    const { clearScrabbleSessionData } = await import('./scrabble')
-    expect(await clearScrabbleSessionData(supabase, 'G', claimed)).toEqual({ conflict: true })
-  })
-
-  it('without a claimed round it writes nothing, and a database failure is an error', async () => {
-    const { supabase, calls } = rpcStub({})
-    const { clearScrabbleSessionData } = await import('./scrabble')
-    expect(await clearScrabbleSessionData(supabase, 'G')).toEqual({})
-    expect(calls).toHaveLength(0)
-    const failing = rpcStub({ error: { message: 'boom' } })
-    expect((await clearScrabbleSessionData(failing.supabase, 'G', claimed)).error).toBeTruthy()
-  })
-})
-
 describe('processScrabbleExpireTurn — a game ended by Admin End', () => {
   it('rejects the move although the session version still matches (active control applies)', async () => {
     const mk = () =>

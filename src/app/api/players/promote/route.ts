@@ -8,7 +8,7 @@ import { assertLobbyPlayerSeatAvailable } from '@/lib/game-limits'
 import { allowLatePlayers, playerIsViewer } from '@/lib/viewers'
 import { getSupabaseAdmin } from '@/lib/supabase-admin'
 import { assertPlayer } from '@/lib/game-admin'
-import type { Game, Player } from '@/types'
+import type { Game } from '@/types'
 import { parseJsonBody } from '@/lib/parse-body'
 
 export async function POST(req: NextRequest) {
@@ -64,23 +64,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: seat.error }, { status: 400 })
   }
 
-  // ONE database transaction under the games lock (set_player_spectator): a seat cannot be taken in a UNO / Scrabble round that a
-  // start activated after the checks above
-  const { data: seatData, error: updateError } = await supabase.rpc('set_player_spectator', {
-    p_game_id: gameId,
-    p_player_id: authPlayerId,
-    p_spectator: false,
-  })
-  const seatStatus = (seatData as { status?: string; player?: Record<string, unknown> } | null)?.status
-  if (!updateError && seatStatus === 'conflict') {
-    return NextResponse.json({ error: 'The game just started — please try again.' }, { status: 409 })
-  }
-  const updated = seatStatus === 'updated' ? (seatData as unknown as { player: Player }).player : null
+  const { data: updated, error: updateError } = await supabase
+    .from('players')
+    .update({ spectator: false })
+    .eq('id', authPlayerId)
+    .eq('game_id', gameId)
+    .select()
+    .single()
 
-  // the database refuses to turn a spectator into a seat while a UNO / Scrabble round is active (a start won the race)
-  if (updateError?.code === 'UF409') {
-    return NextResponse.json({ error: 'The game just started — please try again.' }, { status: 409 })
-  }
   if (updateError || !updated) {
     return NextResponse.json({ error: updateError?.message ?? 'Failed to update player' }, { status: 500 })
   }

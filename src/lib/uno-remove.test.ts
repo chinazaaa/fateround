@@ -1,5 +1,4 @@
 import { describe, it, expect } from 'vitest'
-import type { SupabaseClient } from '@supabase/supabase-js'
 import { removeUnoPlayer } from './uno'
 
 // removeUnoPlayer (non-team path) drops a leaver from turn_order and ends the game once
@@ -133,45 +132,5 @@ describe('removeUnoPlayer — finished / eliminated seats do not count as active
     const patch = m.sessionUpdates[0]
     expect(patch.phase).toBe('finished')
     expect(patch.winner_player_id).toBe('X')
-  })
-})
-
-describe('clearUnoSessionData — bound to the claimed Play Again round', () => {
-  const stub = (data: unknown, error: { message: string } | null = null) => {
-    const calls: { name: string; args: Record<string, unknown> }[] = []
-    return {
-      calls,
-      supabase: {
-        rpc: async (name: string, args: Record<string, unknown>) => (calls.push({ name, args }), { data, error }),
-      } as unknown as SupabaseClient,
-    }
-  }
-  it('deletes through the locked function with the claimed counter and status', async () => {
-    const { clearUnoSessionData } = await import('./uno')
-    const { supabase, calls } = stub({ status: 'cleared' })
-    expect(await clearUnoSessionData(supabase, 'G', { sessionsPlayed: 3, status: 'finished' })).toEqual({ error: null })
-    expect(calls).toEqual([
-      { name: 'clear_uno_session', args: { p_game_id: 'G', p_sessions_played: 3, p_status: 'finished' } },
-    ])
-  })
-  it('a round that moved on is a conflict; no claimed round writes nothing; a failure is an error', async () => {
-    const { clearUnoSessionData } = await import('./uno')
-    expect(
-      await clearUnoSessionData(stub({ status: 'changed' }).supabase, 'G', { sessionsPlayed: 3, status: 'finished' })
-    ).toEqual({
-      error: null,
-      conflict: true,
-    })
-    const none = stub({ status: 'cleared' })
-    expect(await clearUnoSessionData(none.supabase, 'G')).toEqual({ error: null })
-    expect(none.calls).toHaveLength(0)
-    expect(
-      (
-        await clearUnoSessionData(stub(null, { message: 'boom' }).supabase, 'G', {
-          sessionsPlayed: 3,
-          status: 'finished',
-        })
-      ).error
-    ).toBeTruthy()
   })
 })

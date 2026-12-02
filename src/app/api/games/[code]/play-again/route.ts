@@ -18,7 +18,6 @@ import {
   isDescribeItGame,
   isWordRushGame,
   isScrabbleGame,
-  isUnoGame,
   isMahjongGame,
   isICallOnGame,
   isSudokuGame,
@@ -39,7 +38,6 @@ import { clearCrazyEightsSessionData } from '@/lib/crazy-eights'
 import { clearGoFishSessionData } from '@/lib/gofish-server'
 import { clearRummySessionData } from '@/lib/rummy'
 import { clearUnoSessionData } from '@/lib/uno'
-import { recoverOwedBookkeeping } from '@/lib/finish-session'
 import { clearLudoSessionData } from '@/lib/ludo'
 import { clearMahjongSessionData, canMahjongPlayAgain } from '@/lib/mahjong'
 import { clearSnakeAndLadderSessionData } from '@/lib/snake-and-ladder'
@@ -92,10 +90,8 @@ const supabase = getSupabaseAnon()
 
 type SessionClearer = (
   supabase: SupabaseClient,
-  gameId: string,
-  // the round this request claimed (UNO / Scrabble clearers bind their writes to it under the games lock)
-  claimed?: { sessionsPlayed: number; status: string }
-) => Promise<{ error?: string | null; conflict?: boolean; poolUsage?: Record<string, unknown> }>
+  gameId: string
+) => Promise<{ error?: string | null; poolUsage?: Record<string, unknown> }>
 
 /**
  * Game types whose Play Again clears per-game session data via the registry below.
@@ -188,27 +184,7 @@ const SESSION_CLEARERS: Record<ClearableSessionGameType, SessionClearer> = {
   gofish: clearGoFishSessionData,
 }
 
-/**
- * The CLAIM of this request on the round it read. Play Again destroys round data (votes, rounds, UNO hands, ...) game-wide, so
- * a delayed duplicate (a double tap, a retry) that read round N must not do ANY of it once round N+1 exists. The claim is one
- * guarded update of `sessions_played` (the round identity), taken BEFORE the first destructive write; a request that loses it
- * answers 409 having touched nothing. If the request then fails, the wrapper below puts the identity back.
- */
-type RoundClaim = { revert: (() => Promise<void>) | null }
-
-async function handlePost(req: NextRequest, ctx: { params: Promise<{ code: string }> }) {
-  const claim: RoundClaim = { revert: null }
-  try {
-    const res = await handlePostInner(req, ctx, claim)
-    if (!res.ok && claim.revert) await claim.revert()
-    return res
-  } catch (error) {
-    if (claim.revert) await claim.revert()
-    throw error
-  }
-}
-
-async function handlePostInner(req: NextRequest, { params }: { params: Promise<{ code: string }> }, claim: RoundClaim) {
+async function handlePost(req: NextRequest, { params }: { params: Promise<{ code: string }> }) {
   const { code } = await params
   const { data: body, error: bodyError } = await parseJsonBody(req, playAgainSchema)
   if (bodyError) return bodyError
@@ -403,81 +379,6 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
     poolUsage = nextPoolUsage
   }
 
-  // Take the claim on the round this request read (once), before the first destructive write. A UNO / Scrabble round whose
-  // post-finish bookkeeping is still owed is not reset: the bookkeeping reads the round's rows, so it is run first and, while
-  // it is still owed, the request is answered retryably with everything intact.
-  const claimRound = async (): Promise<NextResponse | null> => {
-    if (claim.revert) return null
-    if (isUnoGame(gameType) || isScrabbleGame(gameType)) {
-      const read = () => getSupabaseAdmin().from('games').select('finish_bookkeeping').eq('id', gameId).maybeSingle()
-      const first = await read()
-      if (first.error)
-        return NextResponse.json({ error: internalErrorMessage('games/code/play-again', first.error) }, { status: 500 })
-      if (first.data?.finish_bookkeeping) {
-        const recovered = await recoverOwedBookkeeping(getSupabaseAdmin(), gameId)
-        // a database failure is an error (500); a lease held by another runner, or work still owed, is retryable (409)
-        if (recovered.state === 'error') {
-          return NextResponse.json(
-            { error: internalErrorMessage('games/code/play-again', recovered.error ?? 'bookkeeping recovery failed') },
-            { status: 500 }
-          )
-        }
-        const second = await read()
-        if (second.error) {
-          return NextResponse.json(
-            { error: internalErrorMessage('games/code/play-again', second.error) },
-            { status: 500 }
-          )
-        }
-        if (second.data?.finish_bookkeeping) {
-          return NextResponse.json(
-            { error: 'The previous round is still being finalised — please try again in a moment.' },
-            { status: 409 }
-          )
-        }
-      }
-    }
-    const next = (game.sessions_played ?? 1) + 1
-    let claimQuery = getSupabaseAdmin().from('games').update({ sessions_played: next }).eq('id', gameId)
-    // The claim names the WHOLE state the request read: the round counter AND the status / start time a start changes (a start
-    // activates a waiting game without touching the counter, so the counter alone would not notice it).
-    claimQuery =
-      game.sessions_played == null
-        ? claimQuery.is('sessions_played', null)
-        : claimQuery.eq('sessions_played', game.sessions_played)
-    claimQuery = claimQuery.eq('status', game.status)
-    claimQuery =
-      game.session_started_at == null
-        ? claimQuery.is('session_started_at', null)
-        : claimQuery.eq('session_started_at', game.session_started_at)
-    const { data: won, error: claimError } = await claimQuery.select('id').maybeSingle()
-    if (claimError)
-      return NextResponse.json({ error: internalErrorMessage('games/code/play-again', claimError) }, { status: 500 })
-    if (!won) return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
-    claim.revert = async () => {
-      // Restoring the counter is what makes the failed request leave no trace: a transient failure is retried with the SAME
-      // guards (the claimed counter and the status the claim read: a start that activated the game meanwhile keeps its counter);
-      // a persistent one is logged and never replaces the error the request is already answering.
-      let lastError: unknown = null
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const { error } = await getSupabaseAdmin()
-            .from('games')
-            .update({ sessions_played: game.sessions_played ?? 1 })
-            .eq('id', gameId)
-            .eq('sessions_played', next)
-            .eq('status', game.status)
-          if (!error) return
-          lastError = error
-        } catch (thrown) {
-          lastError = thrown
-        }
-      }
-      console.error(`play-again: could not restore sessions_played for game ${gameId}`, lastError)
-    }
-    return null
-  }
-
   if (rawParticipants !== undefined) {
     if (!canReplaceHostParticipantList(game)) {
       return NextResponse.json({ error: 'This game mode does not support replacing the name list' }, { status: 400 })
@@ -488,8 +389,6 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Add at least one valid name' }, { status: 400 })
     }
 
-    const lost = await claimRound()
-    if (lost) return lost
     const { error: replaceError } = await replaceHostParticipantList(supabase, gameId, nextParticipants)
     if (replaceError) return NextResponse.json({ error: replaceError }, { status: 500 })
 
@@ -499,9 +398,6 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
   gameUpdate.pool_usage = poolUsage
 
   const admin = getSupabaseAdmin()
-
-  const lostRound = await claimRound()
-  if (lostRound) return lostRound
 
   const { error: votesError } = await admin.from('votes').delete().eq('game_id', gameId)
   if (votesError)
@@ -571,19 +467,8 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
   // poll games); the special-cased games above (trivia / anonymous / secret) are not
   // in the registry. Several of these tables are RLS-locked to anon writes — admin client.
   const clearSession = (SESSION_CLEARERS as Partial<Record<GameType, SessionClearer>>)[gameType]
-  // A UNO / Scrabble LOBBY (`waiting`) has no round data to clear: the start replaces any old session itself, atomically. Running
-  // the clearer here could only ever hit a round that a start activated after this request's claim.
-  const lobbyOfAtomicStart = game.status === 'waiting' && (isUnoGame(gameType) || isScrabbleGame(gameType))
-  if (clearSession && !lobbyOfAtomicStart) {
-    const {
-      error: clearError,
-      conflict: clearConflict,
-      poolUsage: clearedPoolUsage,
-    } = await clearSession(getSupabaseAdmin(), gameId, {
-      sessionsPlayed: gameUpdate.sessions_played as number,
-      status: game.status,
-    })
-    if (clearConflict) return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
+  if (clearSession) {
+    const { error: clearError, poolUsage: clearedPoolUsage } = await clearSession(getSupabaseAdmin(), gameId)
     if (clearError) return NextResponse.json({ error: clearError }, { status: 500 })
     // Some clearers (e.g. describe_it) carry forward usage state that must survive
     // the final `games` update below — fold it in rather than letting it be clobbered.
@@ -594,34 +479,22 @@ async function handlePostInner(req: NextRequest, { params }: { params: Promise<{
 
   // Service role: `players` is RLS read-only for anon (core-gameplay lockdown), so the
   // anon client silently updates 0 rows here — leaving everyone auto-ready. Use admin.
-  const { error: spectatorResetError, conflict: spectatorResetConflict } = await resetSpectatorsForLobby(
+  const { error: spectatorResetError } = await resetSpectatorsForLobby(
     getSupabaseAdmin(),
     gameId,
-    hostPlayerId ? [hostPlayerId] : [],
-    // UNO / Scrabble: the reset is bound, under the games lock, to the round this request claimed
-    isUnoGame(gameType) || isScrabbleGame(gameType)
-      ? { sessionsPlayed: gameUpdate.sessions_played as number, status: game.status }
-      : undefined
+    hostPlayerId ? [hostPlayerId] : []
   )
-  // the database refuses to turn a spectator into a seat while a round is active (a start won the race): retry
-  if (spectatorResetConflict) {
-    return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
-  }
   if (spectatorResetError) return NextResponse.json({ error: spectatorResetError }, { status: 500 })
 
-  // The reset applies only to the round this request CLAIMED (see claimRound): `sessions_played` already holds the claimed value.
   const { data: updated, error: gameError } = await getSupabaseAdmin()
     .from('games')
     .update(gameUpdate)
     .eq('id', gameId)
-    .eq('sessions_played', gameUpdate.sessions_played as number)
-    .eq('status', game.status)
     .select()
-    .maybeSingle()
+    .single()
 
   if (gameError)
     return NextResponse.json({ error: internalErrorMessage('games/code/play-again', gameError) }, { status: 500 })
-  if (!updated) return NextResponse.json({ error: 'The game changed — please try again.' }, { status: 409 })
 
   return NextResponse.json({ success: true, game: updated })
 }
