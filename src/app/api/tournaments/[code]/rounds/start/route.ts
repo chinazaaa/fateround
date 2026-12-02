@@ -236,7 +236,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
         }
       }
 
-      const { error: tgError } = await admin.from('tournament_games').update({ status: 'active' }).eq('id', room.id)
+      // Only a room whose bracket row still needs activating: a delayed update must never reopen a row that finished.
+      const { error: tgError } = await admin
+        .from('tournament_games')
+        .update({ status: 'active' })
+        .eq('id', room.id)
+        .eq('status', 'pending')
       if (tgError) {
         return NextResponse.json(
           { error: internalErrorMessage('tournaments/code/rounds/start', tgError) },

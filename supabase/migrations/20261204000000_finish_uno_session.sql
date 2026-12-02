@@ -778,7 +778,10 @@ begin
 
   -- Every seat in turn_order is dealt a hand and vice versa, each exactly once (a round must never start on a seat with
   -- no hand, nor deal a hand to a seat that has no turn).
-  if array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_row)).turn_order) > 1 then
+  -- (one-dimensional AND one-based: a `[2:3]={..}` array literal keeps its lower bound through jsonb_populate_record, which the
+  -- unnest below would hide, and the first move would then answer `turn_index`)
+  if array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_row)).turn_order) > 1
+     or coalesce(array_lower((jsonb_populate_record(null::public.uno_sessions, p_session_row)).turn_order, 1), 1) <> 1 then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_order_dimensions');
   end if;
   select array_agg(t order by t) into v_turn
@@ -1052,6 +1055,10 @@ begin
   elsif v_next.turn_order is distinct from array_remove(v_session.turn_order, p_player_id) then
     -- every OTHER seat keeps its place, once, in order: a seat dropped from the rotation would keep its rows but never get a turn
     return jsonb_build_object('status', 'invalid', 'reason', 'rotation_changed');
+  elsif v_next.left_player_ids is distinct from v_session.left_player_ids then
+    -- an ORDINARY leave never writes departure markers (only the Team-Up branch above does): a marker for another seat would make the
+    -- next-turn selection skip a seat that is still playing
+    return jsonb_build_object('status', 'invalid', 'reason', 'departures_changed');
   end if;
 
   select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;

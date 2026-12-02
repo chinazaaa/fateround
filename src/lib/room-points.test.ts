@@ -38,7 +38,10 @@ describe('getCompetitiveStandings: UNO Team-Up is effective only outside No Merc
   const num = (id: string, value: number) => ({ id, color: 'red', kind: 'number', value })
   /** the column list each table's query selected, as the last read of the world below recorded it */
   const selected: Record<string, string | undefined> = {}
-  const world = (unoMode: string) => {
+  const world = (
+    unoMode: string,
+    over: { session?: Record<string, unknown>; hands?: { player_id: string; cards: unknown[] }[] } = {}
+  ) => {
     const rows: Record<string, unknown> = {
       uno_sessions: {
         winner_player_id: null,
@@ -46,8 +49,9 @@ describe('getCompetitiveStandings: UNO Team-Up is effective only outside No Merc
         finish_order: [],
         left_player_ids: [],
         eliminated_player_ids: [],
+        ...over.session,
       },
-      uno_player_hands: [
+      uno_player_hands: over.hands ?? [
         { player_id: 'A', cards: [num('a', 1)] },
         { player_id: 'B', cards: [num('b', 2)] },
         { player_id: 'C', cards: [num('c', 20)] },
@@ -97,5 +101,30 @@ describe('getCompetitiveStandings: UNO Team-Up is effective only outside No Merc
   it('No Mercy ignores a stored Team-Up flag and ranks individually (the lowest single hand, A, first), like the finish that ended the round', async () => {
     const order = await getCompetitiveStandings(world('no_mercy'), 'G', 'uno', players as never)
     expect(order).toEqual(['A', 'B', 'D', 'C'])
+  })
+
+  it('a finish that PUBLISHED its winner (a forfeit: A left, C forfeited) ranks that team first, not the team with the lower hand total', async () => {
+    const wild = (id: string) => ({ id, color: 'wild', kind: 'wild' })
+    const hands = [
+      { player_id: 'B', cards: [wild('w1')] },
+      { player_id: 'C', cards: [num('c', 1)] },
+      { player_id: 'D', cards: [wild('w2')] },
+    ]
+    const forfeit = { winner_player_id: 'B', left_player_ids: ['A'] }
+    const order = await getCompetitiveStandings(
+      world('classic', { session: forfeit, hands }),
+      'G',
+      'uno',
+      players as never
+    )
+    expect(order.slice(0, 2).sort()).toEqual(['B', 'D'])
+    // with no published winner the hand totals still decide (C's team holds the lowest total)
+    const undecided = await getCompetitiveStandings(
+      world('classic', { session: { left_player_ids: ['A'] }, hands }),
+      'G',
+      'uno',
+      players as never
+    )
+    expect(undecided[0]).toBe('C')
   })
 })

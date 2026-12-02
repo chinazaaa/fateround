@@ -1,12 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { INTERNAL_ERROR_MESSAGE, internalErrorMessage } from '@/lib/api-errors'
-import { clearSessionTables } from './session-clear'
 import {
   BOOKKEEPING_PENDING_ERROR,
   callFinishRpc,
   callStartRpc,
   leaverSeatStillHeld,
-  refuseWhileBookkeepingOwed,
   recoverOwedBookkeeping,
   roundPayload,
   type FinishResult,
@@ -623,6 +621,9 @@ type UnoRankableHand = { player_id: string; cards: UnoCard[] | null }
  * `eliminatedPlayerIds` (No Mercy Mercy knockouts) are ALWAYS sorted after every live
  * player — a knocked-out seat can't win a timed game just because their hand summed to a
  * low value. Within the eliminated group they still sort by hand-sum for a stable order.
+ *
+ * Team-Up: the winning team is the one whose member emptied a hand first, else the team of the winner the round published
+ * (`publishedWinnerId`), else the lower combined hand total.
  */
 export function unoPlacementOrder(
   hands: UnoRankableHand[],
@@ -630,7 +631,9 @@ export function unoPlacementOrder(
   finishOrder: string[],
   teamMode = false,
   leftPlayerIds: string[] = [],
-  eliminatedPlayerIds: string[] = []
+  eliminatedPlayerIds: string[] = [],
+  /** the winner the finished round PUBLISHED (a forfeit / leave finish names one without a `finish_order` entry) */
+  publishedWinnerId: string | null = null
 ): string[] {
   const activeIds = new Set(turnOrder ?? [])
   const finished = (finishOrder ?? []).filter((id) => activeIds.has(id))
@@ -648,6 +651,8 @@ export function unoPlacementOrder(
     const teamActive = (parity: number) => order.filter((id, i) => i % 2 === parity && !leftSet.has(id))
     let winTeam: number
     if (finished.length > 0) winTeam = order.indexOf(finished[0]!) % 2
+    // a finish that named its winner without a finish_order entry (a forfeit: the other team wins) is not re-decided by hand totals
+    else if (publishedWinnerId && order.includes(publishedWinnerId)) winTeam = order.indexOf(publishedWinnerId) % 2
     else if (teamActive(0).length === 0) winTeam = 1
     else if (teamActive(1).length === 0) winTeam = 0
     else {
@@ -885,15 +890,21 @@ export async function initializeUnoGame(
 
 export async function clearUnoSessionData(
   supabase: SupabaseClient,
-  gameId: string
+  gameId: string,
+  // the round the Play Again claim covers: the delete is decided under the games lock against exactly this identity
+  claimed?: { sessionsPlayed: number; status: string }
 ): Promise<{ error: string | null; conflict?: boolean }> {
-  // Play Again deletes the finished round's session and hands: not while its bookkeeping (room points, trophies, a leaver's seat)
-  // is still owed; it is run here first and the request is refused retryably when it is still owed
-  const owed = await refuseWhileBookkeepingOwed(supabase, gameId)
-  if (owed.error) return { error: owed.error, conflict: owed.conflict }
-  return clearSessionTables(supabase, gameId, ['uno_sessions', 'uno_player_hands'], {
-    resetSpectators: true,
+  if (!claimed) return { error: null }
+  const { data, error } = await supabase.rpc('clear_uno_session', {
+    p_game_id: gameId,
+    p_sessions_played: claimed.sessionsPlayed,
+    p_status: claimed.status,
   })
+  if (error) return { error: internalErrorMessage('uno', error) }
+  // the round moved on (another Play Again / a start), or its bookkeeping is owed: this request deleted nothing
+  const cleared = (data as { status?: string } | null)?.status
+  if (cleared === 'changed' || cleared === 'bookkeeping_pending') return { error: null, conflict: true }
+  return { error: null }
 }
 
 // ── State loading ─────────────────────────────────────────────────────────────

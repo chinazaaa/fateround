@@ -10,6 +10,9 @@
 # `finished`), so the round's series points are added exactly once and the hand is written once.
 # Case B (Scrabble double finish): the same shape; the scores are written once and F2 is `already_finished`.
 # Case G (two overlapping UNO starts): the second answers `not_waiting`; the first start's deal and activation stand.
+# Case H (a join racing a start): the late seat is refused (UF409), no seat without a hand exists.
+# Case I (a Play Again spectator reset racing a start): the reset answers `conflict` and writes nothing.
+# Case P (a Play Again clear racing a finish that owes its bookkeeping): the clear waits on the games lock, then refuses on the locked row.
 # Case K (a Scrabble start racing a bookkeeping marker): a start that WAITS on the games lock decides on the locked row, so a marker
 # that became owed meanwhile refuses it (`bookkeeping_pending`) and the finished round's score rows are not replaced.
 # Case R (a stale Scrabble start racing a start that ran and finished the round): the stale start finds the game no longer
@@ -59,7 +62,7 @@ cleanup() {
   [ -n "$TMPD" ] && rm -rf "$TMPD"
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLS$S', 'FINLM$S', 'FINLV$S', 'FINLD$S', 'FINLF$S', 'FINLG$S', 'FINLK$S', 'FINLR$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
+  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLS$S', 'FINLM$S', 'FINLV$S', 'FINLD$S', 'FINLF$S', 'FINLG$S', 'FINLK$S', 'FINLR$S', 'FINLH$S', 'FINLI$S', 'FINLP$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
   return 0
 }
 trap cleanup EXIT
@@ -135,6 +138,13 @@ P15=00000000-0000-0000-$RUN-00000000f015
 P16=00000000-0000-0000-$RUN-00000000f016
 P17=00000000-0000-0000-$RUN-00000000f017
 P18=00000000-0000-0000-$RUN-00000000f018
+P19=00000000-0000-0000-$RUN-00000000f019
+P20=00000000-0000-0000-$RUN-00000000f020
+P21=00000000-0000-0000-$RUN-00000000f021
+P22=00000000-0000-0000-$RUN-00000000f022
+P23=00000000-0000-0000-$RUN-00000000f023
+P24=00000000-0000-0000-$RUN-00000000f024
+P25=00000000-0000-0000-$RUN-00000000f025
 
 # ---- Case A: Uno ---------------------------------------------------------------------------------------------
 CASE=A
@@ -277,15 +287,15 @@ reap "$W1" "case V first backend"
 
 # ---- Case E: a lobby leave racing a deal --------------------------------------------------------------------
 CASE=E
-# remove_scrabble_lobby_seat() takes the games row lock a start takes. Session F deals a round (the session row, the dealt
-# seats' state rows AND the flip to `active`, one transaction) and keeps its transaction open; session W removes one of the dealt seats as
+# remove_scrabble_lobby_seat() takes the games row lock a start takes. Session F starts a round (start_scrabble_game: the
+# deal AND the flip to `active`, one transaction) and keeps its transaction open; session W removes one of the dealt seats as
 # a lobby leave. W must be observed WAITING on F and, once F commits, answer `live` (the round is now playing and lists
 # the seat): NOTHING is deleted, the round keeps both seats with their player rows, in the dealt order.
 psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('FINLD$S', 'lock test D', 'tok-finld$S', 'scrabble', 'waiting');
 insert into public.players (id, game_id, name) values ('$P9', 'FINLD$S', 'A'), ('$P10', 'FINLD$S', 'B');
 SQL
-CALL_D="insert into public.scrabble_sessions (game_id, turn_order, phase, status_message) values ('FINLD$S', array['$P9'::uuid, '$P10'::uuid], 'playing', 'dealt'); insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('FINLD$S', '$P9', '[]', 0, 0), ('FINLD$S', '$P10', '[]', 0, 1); update public.games set status = 'active' where id = 'FINLD$S'"
+CALL_D="select public.start_scrabble_game('FINLD$S', '{\"turn_order\":[\"$P9\",\"$P10\"],\"phase\":\"playing\",\"status_message\":\"dealt\"}'::jsonb, '[{\"player_id\":\"$P9\"},{\"player_id\":\"$P10\"}]'::jsonb)->>'status'"
 start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $CALL_D; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
@@ -303,7 +313,7 @@ reap "$W1" "case D first backend"
 [ "$(cat "$OUT_D")" = "live" ] || fail "case E: expected the lobby leave to answer 'live', got '$(cat "$OUT_D")'"
 [ "$(psqlq -c "select count(*) from public.players where game_id = 'FINLD$S'")" = "2" ] || fail "case E: a player row was deleted from the dealt round"
 [ "$(psqlq -c "select turn_order = array['$P9'::uuid, '$P10'::uuid] from public.scrabble_sessions where game_id = 'FINLD$S'")" = "t" ] || fail "case E: the dealt turn order [P9, P10] changed (a seat was dropped or replaced)"
-[ "$(psqlq -c "select status from public.games where id = 'FINLD$S'")" = "active" ] || fail "case E: the deal did not activate the game in the same transaction"
+[ "$(psqlq -c "select status from public.games where id = 'FINLD$S'")" = "active" ] || fail "case E: the start did not activate the game in the same transaction"
 [ "$(psqlq -c "select count(*) from public.scrabble_player_state where game_id = 'FINLD$S' and player_id in ('$P9', '$P10')")" = "2" ] || fail "case E: a dealt state row (incl. P10's) was deleted by the lobby leave"
 
 # ---- Case F: a live leave racing a finish -------------------------------------------------------------------
@@ -439,5 +449,94 @@ reap "$W1" "case R first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "started" ] || fail "case R: the winning start must answer 'started', got '$(head -n1 "$TMPD/first_$CASE")'"
 [ "$(cat "$OUT_R")" = "not_waiting" ] || fail "case R: expected the stale start to answer 'not_waiting', got '$(cat "$OUT_R")'"
 [ "$(psqlq -c "select (select status from public.games where id = 'FINLR$S') || '/' || (select status_message from public.scrabble_sessions where game_id = 'FINLR$S') || '/' || (select string_agg(score::text, ',' order by player_id) from public.scrabble_player_state where game_id = 'FINLR$S') || '/' || ((select finish_bookkeeping from public.games where id = 'FINLR$S') is not null)")" = "finished/result/90,0/true" ] || fail "case R: the finished round's score rows were replaced, or its marker was cleared"
+
+# ---- Case H: a join racing a start --------------------------------------------------------------------------
+CASE=H
+# A join that read the lobby while it was `waiting` inserts its player row while start_uno_game holds the games lock. The
+# insert (trigger) waits on the start, re-reads the status once the lock is granted and, the game being active by then, is
+# REFUSED: a seat with no hand and no turn in the started round can never exist (the joiner retries on a fresh read).
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLH$S', 'lock test H', 'tok-finlh$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P19', 'FINLH$S', 'A'), ('$P20', 'FINLH$S', 'B');
+SQL
+START_ROW3="{\"turn_order\":[\"$P19\",\"$P20\"],\"phase\":\"playing\",\"status_message\":\"deal H\"}"
+HANDS3="[{\"player_id\":\"$P19\",\"cards\":[],\"player_order\":0},{\"player_id\":\"$P20\",\"cards\":[],\"player_order\":1}]"
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; select public.start_uno_game('FINLH$S', '$START_ROW3'::jsonb, '$HANDS3'::jsonb)->>'status'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the start holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_H="$TMPD/out_H"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "set client_min_messages = notice; do \$\$ begin insert into public.players (id, game_id, name, spectator) values ('$P21', 'FINLH$S', 'Late', false); raise notice 'JOIN-INSERTED'; exception when sqlstate 'UF409' then raise notice 'JOIN-REFUSED'; end \$\$" >"$OUT_H" 2>&1 &
+W_H=$!
+track $W_H
+wait_for "the join waits on the start" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the join answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_H" "case H"
+reap "$W1" "case H first backend"
+grep -q JOIN-REFUSED "$OUT_H" || fail "case H: expected the late seat to be refused, got '$(cat "$OUT_H")'"
+[ "$(psqlq -c "select count(*) from public.players where id = '$P21'")" = "0" ] || fail "case H: the refused seat exists"
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLH$S') || '/' || (select count(*) from public.uno_player_hands where game_id = 'FINLH$S')")" = "active/2" ] || fail "case H: the start did not complete with its two hands"
+
+# ---- Case I: a spectator reset racing a start --------------------------------------------------------------
+CASE=I
+# Play Again's reset_lobby_spectators() takes the games lock a start holds and re-checks the status under it. The start deals and
+# activates first; the reset, observed WAITING on it, then answers `conflict` and writes NOTHING: the started round keeps its
+# seated players (the old two-statement reset flagged everyone a spectator before its second statement failed).
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLI$S', 'lock test I', 'tok-finli$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P22', 'FINLI$S', 'A'), ('$P23', 'FINLI$S', 'B');
+SQL
+START_ROW4="{\"turn_order\":[\"$P22\",\"$P23\"],\"phase\":\"playing\",\"status_message\":\"deal I\"}"
+HANDS4="[{\"player_id\":\"$P22\",\"cards\":[],\"player_order\":0},{\"player_id\":\"$P23\",\"cards\":[],\"player_order\":1}]"
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; select public.start_uno_game('FINLI$S', '$START_ROW4'::jsonb, '$HANDS4'::jsonb)->>'status'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the start holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_I="$TMPD/out_I"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.reset_lobby_spectators('FINLI$S', array['$P22'::uuid])->>'status'" >"$OUT_I" 2>&1 &
+W_I=$!
+track $W_I
+wait_for "the reset waits on the start" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the reset answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_I" "case I"
+reap "$W1" "case I first backend"
+[ "$(cat "$OUT_I")" = "conflict" ] || fail "case I: expected the reset to answer 'conflict', got '$(cat "$OUT_I")'"
+[ "$(psqlq -c "select count(*) from public.players where game_id = 'FINLI$S' and spectator = true")" = "0" ] || fail "case I: the conflicting reset flagged seated players as spectators"
+# both seats still exist and are seated, and the first start left the game active with its dealt rotation
+[ "$(psqlq -c "select count(*) from public.players where game_id = 'FINLI$S' and spectator = false and id in ('$P22', '$P23')")" = "2" ] || fail "case I: the conflicting reset deleted or flagged a seat"
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLI$S') || '/' || (select array_to_string(turn_order, ',') from public.uno_sessions where game_id = 'FINLI$S')")" = "active/$P22,$P23" ] || fail "case I: the first start did not leave the game active with its dealt rotation"
+
+# ---- Case P: a Play Again clear racing a round whose bookkeeping became owed -----------------------------
+CASE=P
+# clear_uno_session() decides on the locked games row, at the moment of deletion. Session 1 marks the finished round's bookkeeping as
+# owed and keeps its transaction open (the row lock held); the clear, claimed against the SAME round counter and status, is observed
+# WAITING on it and, once the marker commits, answers `bookkeeping_pending`: the session and both hands the bookkeeping reads survive.
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLP$S', 'lock test P', 'tok-finlp$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P24', 'FINLP$S', 'A'), ('$P25', 'FINLP$S', 'B');
+insert into public.uno_sessions (game_id, turn_order, phase, status_message) values ('FINLP$S', array['$P24'::uuid, '$P25'::uuid], 'finished', 'result P');
+insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLP$S', '$P24', '[]', 0), ('FINLP$S', '$P25', '[]', 1);
+update public.games set status = 'finished', sessions_played = 3 where id = 'FINLP$S';
+SQL
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.games set finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0) where id = 'FINLP$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the marker write holds the games lock" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_P="$TMPD/out_P"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.clear_uno_session('FINLP$S', 3, 'finished')->>'status'" >"$OUT_P" 2>&1 &
+W_P=$!
+track $W_P
+wait_for "the clear waits on the marker write" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the clear answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_P" "case P"
+reap "$W1" "case P first backend"
+[ "$(cat "$OUT_P")" = "bookkeeping_pending" ] || fail "case P: expected the clear to answer 'bookkeeping_pending', got '$(cat "$OUT_P")'"
+[ "$(psqlq -c "select (select count(*) from public.uno_sessions where game_id = 'FINLP$S') || '/' || (select count(*) from public.uno_player_hands where game_id = 'FINLP$S')")" = "1/2" ] || fail "case P: the clear deleted the session or hands of a round whose bookkeeping is owed"
 
 echo "finish-session-locks: ok"

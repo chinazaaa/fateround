@@ -148,8 +148,10 @@ describe('initializeScrabbleGame — one transactional deal', () => {
     const { supabase } = makeMockSupabase({ status: 'started' })
     const calls: string[] = []
     let owed = true
-    supabase.rpc = async (name: string) => {
+    const startArgs: Record<string, unknown>[] = []
+    supabase.rpc = async (name: string, args?: Record<string, unknown>) => {
       calls.push(name)
+      if (name === 'start_scrabble_game') startArgs.push(structuredClone(args ?? {}))
       if (name === 'claim_finish_bookkeeping')
         return { data: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }, error: null }
       if (name === 'renew_finish_bookkeeping') return { data: 'renewed', error: null }
@@ -167,6 +169,10 @@ describe('initializeScrabbleGame — one transactional deal', () => {
       'complete_finish_bookkeeping',
       'start_scrabble_game',
     ])
+    // the retry is the SAME deal: identical round counter, roster rows, session row and tile bag
+    expect(startArgs).toHaveLength(2)
+    expect(startArgs[1]).toEqual(startArgs[0])
+    expect(startArgs[0]).toHaveProperty('p_sessions_played')
   })
 
   it('the deal is bound to the lobby it was built for (the round counter) and a changed lobby is a retryable conflict', async () => {

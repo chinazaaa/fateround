@@ -5,7 +5,6 @@ import {
   callFinishRpc,
   callStartRpc,
   leaverSeatStillHeld,
-  refuseWhileBookkeepingOwed,
   recoverOwedBookkeeping,
   roundPayload,
   type FinishResult,
@@ -662,7 +661,6 @@ export async function initializeScrabbleGame(
     clock_mode: clockMode,
     turn_started_at: isChess ? new Date(now).toISOString() : null,
   }
-
   const stateRows = turnOrder.map((pid, idx) => ({
     player_id: pid,
     rack: racks.get(pid) ?? [],
@@ -1181,14 +1179,30 @@ export async function canScrabblePlayAgain(
   return session?.phase === 'finished'
 }
 
-/** Play again — keep the finished session so initialize can re-deal on rematch. */
+/**
+ * Play again — keep the finished session so initialize can re-deal on rematch. A session still `playing` here belongs to a game
+ * that was ended otherwise (Admin End publishes no result and leaves the session as it was): it is RETIRED (phase finished,
+ * no deadlines) before the game goes back to `waiting`, so a `waiting` lobby never shows a live round and a late move on it
+ * finds a finished session. The retirement is bound to the round the request CLAIMED (round counter and status, checked under
+ * the games lock), so a delayed request can never retire a newer round.
+ */
 export async function clearScrabbleSessionData(
   supabase: SupabaseClient,
-  gameId: string
+  gameId: string,
+  // the round the Play Again claim covers: the retirement is decided under the games lock against exactly this identity
+  claimed?: { sessionsPlayed: number; status: string }
 ): Promise<{ error?: string; conflict?: boolean }> {
-  // The session itself is kept for the re-deal, but Play Again must not reopen the room while the finished round's bookkeeping
-  // (and a finishing leaver's seat) is still owed
-  return refuseWhileBookkeepingOwed(supabase, gameId)
+  if (!claimed) return {}
+  const { data, error } = await supabase.rpc('retire_scrabble_session', {
+    p_game_id: gameId,
+    p_sessions_played: claimed.sessionsPlayed,
+    p_status: claimed.status,
+  })
+  if (error) return { error: internalErrorMessage('scrabble', error) }
+  // the round moved on (another Play Again / a start), or its bookkeeping is owed: this request wrote nothing
+  const retired = (data as { status?: string } | null)?.status
+  if (retired === 'changed' || retired === 'bookkeeping_pending') return { conflict: true }
+  return {}
 }
 
 /**

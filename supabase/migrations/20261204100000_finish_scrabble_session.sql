@@ -608,7 +608,11 @@ begin
          select 1 from jsonb_object_keys(v_elem) k
          where k not in ('player_id', 'rack', 'score', 'player_order', 'clock_ms_remaining', 'timed_out')
        )
-       or (v_elem ? 'rack' and jsonb_typeof(v_elem->'rack') <> 'array')
+       or (v_elem ? 'rack' and case when jsonb_typeof(v_elem->'rack') = 'array'
+            -- every tile is a string ('A'..'Z', '?'), as the move and the finish require: a null / number would stay in the rack
+            -- and fail the later score tally
+            then exists (select 1 from jsonb_array_elements(v_elem->'rack') r where jsonb_typeof(r) <> 'string')
+            else true end)
        or (v_elem ? 'score' and (jsonb_typeof(v_elem->'score') <> 'number' or not public.scrabble_is_int4(v_elem->>'score')))
        or (v_elem ? 'player_order' and (jsonb_typeof(v_elem->'player_order') <> 'number' or not public.scrabble_is_int4(v_elem->>'player_order')))
        or (v_elem ? 'clock_ms_remaining' and (
@@ -632,7 +636,10 @@ begin
   end if;
 
   -- Every seat in turn_order must be dealt a state row and vice versa (a round must never start on a seat with no rack).
-  if array_ndims((jsonb_populate_record(null::public.scrabble_sessions, p_session_row)).turn_order) > 1 then
+  -- (one-dimensional AND one-based: a `[0:1]={..}` array literal keeps its lower bound through jsonb_populate_record, which the
+  -- unnest below would hide, and the first move would then answer `turn_index`)
+  if array_ndims((jsonb_populate_record(null::public.scrabble_sessions, p_session_row)).turn_order) > 1
+     or coalesce(array_lower((jsonb_populate_record(null::public.scrabble_sessions, p_session_row)).turn_order, 1), 1) <> 1 then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_order_dimensions');
   end if;
   select array_agg(t order by t) into v_turn
@@ -688,6 +695,12 @@ begin
   ) then
     return jsonb_build_object('status', 'invalid', 'reason', 'roster_changed');
   end if;
+
+  -- A seated player who is NOT dealt (a tournament room deals only its expected members) is not part of the round: the seat flag
+  -- agrees with the dealt roster in the same transaction, so lobby counts and views never report a non-dealt seat as a player.
+  update public.players p set spectator = true
+    where p.game_id = v_id and coalesce(p.spectator, false) = false
+      and not exists (select 1 from jsonb_array_elements(p_state_rows) e where (e->>'player_id')::uuid = p.id);
 
   delete from public.scrabble_player_state where game_id = v_id;
   insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order, clock_ms_remaining, timed_out)

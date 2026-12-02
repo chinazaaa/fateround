@@ -828,6 +828,11 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
+    // The game started between this join's read and its insert (the database refuses a seat in a round that is not
+    // waiting): the joiner retries on a fresh read, where the viewer policy of the active game decides.
+    if (isUnoGame(rowGameType) && error?.code === 'UF409') {
+      return NextResponse.json({ error: 'The game just started — please try again.' }, { status: 409 })
+    }
     if (error) return NextResponse.json({ error: internalErrorMessage('players', error) }, { status: 500 })
 
     return jsonPlayerJoin(roomMemberId, player, gameRow as Game, {}, joinerUserId)
@@ -958,6 +963,11 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
+    // The game started between this join's read and its insert (the database refuses a seat in a round that is not
+    // waiting): the joiner retries on a fresh read, where the viewer policy of the active game decides.
+    if (error?.code === 'UF409') {
+      return NextResponse.json({ error: 'The game just started — please try again.' }, { status: 409 })
+    }
     if (error) return NextResponse.json({ error: internalErrorMessage('players', error) }, { status: 500 })
 
     return jsonPlayerJoin(roomMemberId, player, gameRow as Game, {}, joinerUserId)

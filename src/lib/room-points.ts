@@ -251,7 +251,8 @@ export async function getCompetitiveStandings(
       // the effective rule: Team-Up is disabled in No Mercy (a lobby can still store the flag), as the round's finish ranks it
       gameRow?.uno_team_mode === true && parseUnoMode(gameRow?.uno_mode) !== 'no_mercy',
       (session?.left_player_ids as string[] | undefined) ?? [],
-      (session?.eliminated_player_ids as string[] | undefined) ?? []
+      (session?.eliminated_player_ids as string[] | undefined) ?? [],
+      session?.winner_player_id ?? null
     )
   }
 

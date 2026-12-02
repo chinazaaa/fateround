@@ -15,10 +15,9 @@ import {
   processUnoCall,
   finishExpiredUnoGame,
   initializeUnoGame,
-  clearUnoSessionData,
   UNO_REMOVE_CONFLICT_ERROR,
 } from './uno'
-import { BOOKKEEPING_PENDING_ERROR } from './finish-session'
+import { BOOKKEEPING_PENDING_ERROR, refuseWhileBookkeepingOwed } from './finish-session'
 import { INTERNAL_ERROR_MESSAGE } from './api-errors'
 import { recoverFinishBookkeeping } from './game-finish'
 import { completePendingFinishedLeave } from './pending-leave'
@@ -30,7 +29,6 @@ import {
   finishScrabbleGameEarly,
   finishExpiredScrabbleGame,
   initializeScrabbleGame,
-  clearScrabbleSessionData,
   SCRABBLE_REMOVE_CONFLICT_ERROR,
 } from './scrabble'
 
@@ -527,12 +525,16 @@ describe('removeUnoPlayer — concurrent leaves', () => {
         s.turn_order = ['A', 'C', 'D']
         s.updated_at = '2026-01-01T00:00:01.000Z'
         t.players = t.players.filter((p) => p.id !== 'B')
+        // a committed leave_uno_seat removes the rotation entry, the seat AND the hand together
+        t.uno_player_hands = t.uno_player_hands.filter((h) => h.player_id !== 'B')
       },
     })
     const res = await removeUnoPlayer(db.supabase, 'G', 'C', 'C')
     expect(res.error).toBeNull()
     expect(t.uno_sessions[0].turn_order).toEqual(['A', 'D'])
     expect(t.players.map((p) => p.id)).toEqual(['A', 'D'])
+    // C's retry leaves only A and D anywhere: no orphaned hand of either leaver
+    expect(t.uno_player_hands.map((h) => h.player_id).sort()).toEqual(['A', 'D'])
   })
 
   it('does not delete the players row and reports a conflict when the session keeps changing', async () => {
@@ -5221,7 +5223,7 @@ describe('a Start is decided on the LOCKED lobby, not on an earlier read (two St
   })
 })
 
-describe('a round that still owes its finish bookkeeping is neither re-dealt nor cleared (Start, tournament round start, Play Again)', () => {
+describe('a round that still owes its finish bookkeeping is neither re-dealt nor cleared (Start, tournament round start, Play Again guard)', () => {
   const roomed = (t: Tables, gameType: string) => {
     Object.assign(t.games[0], { game_type: gameType, status: 'finished' })
     t.room_games = [{ id: 'rg', room_id: 'R', game_id: 'G', points_awarded_at: null }]
@@ -5253,7 +5255,7 @@ describe('a round that still owes its finish bookkeeping is neither re-dealt nor
     const before = snapshot(t)
     const db = makeDb(t)
     const rec = recordWrites(db)
-    expect(await clearUnoSessionData(db.supabase, 'G')).toEqual(REFUSED)
+    expect(await refuseWhileBookkeepingOwed(db.supabase, 'G')).toEqual(REFUSED)
     expect(rec.mutations).toEqual([])
     expect(snapshot(t)).toBe(before)
     // the START decides the same thing inside its own database function (on the locked row, before it writes anything): a lobby
@@ -5279,7 +5281,7 @@ describe('a round that still owes its finish bookkeeping is neither re-dealt nor
     const before = snapshot(t)
     const db = makeDb(t)
     const rec = recordWrites(db)
-    expect(await clearScrabbleSessionData(db.supabase, 'G')).toEqual(REFUSED)
+    expect(await refuseWhileBookkeepingOwed(db.supabase, 'G')).toEqual(REFUSED)
     expect(rec.mutations).toEqual([])
     expect(snapshot(t)).toBe(before)
     // the START (and the tournament round start, which shares it) is refused by its own database function, on the locked row
@@ -5302,7 +5304,7 @@ describe('a round that still owes its finish bookkeeping is neither re-dealt nor
       name === 'award_room_game_points_fenced'
         ? Promise.resolve({ data: null, error: { message: 'boom' } })
         : real(name, args)
-    expect(await clearUnoSessionData(db.supabase, 'G')).toEqual(REFUSED)
+    expect(await refuseWhileBookkeepingOwed(db.supabase, 'G')).toEqual(REFUSED)
     expect(t.uno_sessions).toHaveLength(1)
     expect(t.uno_player_hands.length).toBeGreaterThan(0)
     expect(t.players.map((p) => p.id)).toContain('B')
@@ -5312,32 +5314,30 @@ describe('a round that still owes its finish bookkeeping is neither re-dealt nor
   it('a database failure reading the marker is an error, not a conflict', async () => {
     const t = owed(roomed(unoTables(), 'uno'), true)
     const db = makeDb(t, { failSelect: (table) => table === 'games' })
-    const res = await clearUnoSessionData(db.supabase, 'G')
+    const res = await refuseWhileBookkeepingOwed(db.supabase, 'G')
     expect(res.error).toBe(INTERNAL_ERROR_MESSAGE)
     expect((res as { conflict?: boolean }).conflict).toBeUndefined()
     expect(t.uno_sessions).toHaveLength(1)
   })
 
-  it('uno: once the owed bookkeeping completed (credit paid once, seat removed) Play Again clears the round', async () => {
+  it('uno: once the owed bookkeeping completed (credit paid once, seat removed) the Play Again guard lets the claim proceed', async () => {
     const t = owed(roomed(unoTables(), 'uno'), false)
     t.uno_sessions[0].turn_order = ['A', 'B']
     const db = makeDb(t)
-    expect(await clearUnoSessionData(db.supabase, 'G')).toEqual({ error: null })
+    expect(await refuseWhileBookkeepingOwed(db.supabase, 'G')).toEqual({})
     expect(t.games[0].finish_bookkeeping).toBeNull()
     expect(t.players.map((p) => p.id)).not.toContain('B')
-    expect(t.uno_sessions).toHaveLength(0)
-    expect(t.uno_player_hands).toHaveLength(0)
     expect(t.room_members?.find((m) => m.id === 'mB')).toMatchObject({
       room_points: expect.any(Number),
       games_played: 1,
     })
   })
 
-  it('scrabble: once the owed bookkeeping completed the Play Again clearer proceeds and the leaver seat is gone', async () => {
+  it('scrabble: once the owed bookkeeping completed the Play Again guard proceeds and the leaver seat is gone', async () => {
     const t = owed(roomed(scrabbleTables(), 'scrabble'), false)
     t.scrabble_sessions[0].turn_order = ['A', 'B']
     const db = makeDb(t)
-    expect(await clearScrabbleSessionData(db.supabase, 'G')).toEqual({})
+    expect(await refuseWhileBookkeepingOwed(db.supabase, 'G')).toEqual({})
     expect(t.games[0].finish_bookkeeping).toBeNull()
     expect(t.players.map((p) => p.id)).not.toContain('B')
   })
@@ -5353,13 +5353,12 @@ describe('a round that still owes its finish bookkeeping is neither re-dealt nor
     expect(t.players.map((p) => p.id)).not.toContain('B')
   })
 
-  it('a game with nothing owed is untouched by the guard (no recovery, the clearer runs)', async () => {
+  it('a game with nothing owed is untouched by the guard (no recovery)', async () => {
     const t = roomed(unoTables(), 'uno')
     const db = makeDb(t)
     const rec = recordWrites(db)
-    expect(await clearUnoSessionData(db.supabase, 'G')).toEqual({ error: null })
+    expect(await refuseWhileBookkeepingOwed(db.supabase, 'G')).toEqual({})
     expect(rec.rpcs).toEqual([])
-    expect(t.uno_sessions).toHaveLength(0)
   })
 })
 
