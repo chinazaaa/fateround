@@ -57,7 +57,7 @@ function initializeGroupGame(
   gameType: string | null,
   gameId: string,
   playerIds: string[]
-): Promise<{ error?: string }> {
+): Promise<{ error?: string; conflict?: boolean }> {
   if (gameType === 'whot') return initializeWhotGame(admin, gameId, playerIds)
   if (gameType === 'scrabble') return initializeScrabbleGame(admin, gameId, playerIds)
   return Promise.resolve({ error: `Unsupported group game type: ${gameType ?? 'unknown'}` })
@@ -213,13 +213,13 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
         continue
       }
 
-      const { error: initError } = await initializeGroupGame(
+      const { error: initError, conflict: initConflict } = await initializeGroupGame(
         admin,
         tournament.game_type,
         gameId,
         memberSeats.map((p) => p.id)
       )
-      if (initError) return NextResponse.json({ error: initError }, { status: 500 })
+      if (initError) return NextResponse.json({ error: initError }, { status: initConflict ? 409 : 500 })
 
       const { error: gameError } = await admin
         .from('games')

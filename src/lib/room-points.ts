@@ -2,7 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { buildLudoStandings } from '@/lib/ludo'
 import { whotPlacementOrder } from '@/lib/whot'
 import { crazyEightsPlacementOrder } from '@/lib/crazy-eights'
-import { unoPlacementOrder } from '@/lib/uno'
+import { parseUnoMode, unoPlacementOrder } from '@/lib/uno'
 import { buildSnakeLadderStandings } from '@/lib/snake-and-ladder'
 import { totalScore } from '@/lib/yahtzee'
 import { tallyTriviaPlayerScores } from '@/lib/trivia'
@@ -241,14 +241,15 @@ export async function getCompetitiveStandings(
         .eq('game_id', gameId)
         .maybeSingle(),
       supabase.from('uno_player_hands').select('player_id, cards').eq('game_id', gameId),
-      supabase.from('games').select('uno_team_mode').eq('id', gameId).maybeSingle(),
+      supabase.from('games').select('uno_team_mode, uno_mode').eq('id', gameId).maybeSingle(),
     ])
     if (!hands?.length) return session?.winner_player_id ? [session.winner_player_id] : []
     return unoPlacementOrder(
       hands as { player_id: string; cards: UnoCard[] }[],
       session?.turn_order ?? [],
       session?.finish_order ?? [],
-      gameRow?.uno_team_mode === true,
+      // the effective rule: Team-Up is disabled in No Mercy (a lobby can still store the flag), as the round's finish ranks it
+      gameRow?.uno_team_mode === true && parseUnoMode(gameRow?.uno_mode) !== 'no_mercy',
       (session?.left_player_ids as string[] | undefined) ?? [],
       (session?.eliminated_player_ids as string[] | undefined) ?? []
     )

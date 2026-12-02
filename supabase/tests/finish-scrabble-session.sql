@@ -749,6 +749,55 @@ begin
   perform pg_temp.assert_eq('6k3 an omitted index that still names a seat is fine', public.apply_scrabble_move('GZK1', v_v, '{"status_message":"ok"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
 end $$;
 
+-- 6k4. The finish's rotation is EXACTLY the locked rotation minus the leaving seat; a rack holds string tiles only.
+do $$
+declare
+  v1 timestamptz := pg_temp.mk('GRV1', 31);
+  v2 timestamptz := pg_temp.mk('GRV2', 32);
+  v3 timestamptz := pg_temp.mk('GRV3', 33);
+  v4 timestamptz := pg_temp.mk('GRV4', 34);
+  v5 timestamptz := pg_temp.mk('GRV5', 35);
+  v6 timestamptz := pg_temp.mk('GRV6', 36);
+begin
+  -- C (313) leaves a locked [A,B,C]
+  perform pg_temp.assert_eq('6k4 duplicated seat, B dropped', public.finish_scrabble_session('GRV1', v1,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(311), pg_temp.pid(311))), '[]'::jsonb, pg_temp.pid(313))->>'reason', 'turn_order');
+  perform pg_temp.assert_eq('6k4 a remaining seat dropped', public.finish_scrabble_session('GRV1', v1,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(311))), '[]'::jsonb, pg_temp.pid(313))->>'reason', 'turn_order');
+  perform pg_temp.assert_eq('6k4 the leaver kept in the rotation', public.finish_scrabble_session('GRV1', v1,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(311), pg_temp.pid(312), pg_temp.pid(313))), '[]'::jsonb, pg_temp.pid(313))->>'reason', 'turn_order');
+  perform pg_temp.assert_eq('6k4 reordered', public.finish_scrabble_session('GRV1', v1,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(312), pg_temp.pid(311))), '[]'::jsonb, pg_temp.pid(313))->>'reason', 'turn_order');
+  perform pg_temp.assert_eq('6k4 nothing was written', (pg_temp.sess('GRV1')).updated_at = v1, true);
+  -- a status-only patch (no rotation) and the explicit [A,B] are both valid; the published rotation never lists the leaver
+  perform pg_temp.assert_eq('6k4 status-only patch with a leaver', public.finish_scrabble_session('GRV2', v2,
+    '{"status_message":"C left"}'::jsonb, '[]'::jsonb, pg_temp.pid(323))->>'status', 'finished');
+  perform pg_temp.assert_eq('6k4 status-only: rotation without the leaver', (pg_temp.sess('GRV2')).turn_order, array[pg_temp.pid(321), pg_temp.pid(322)]);
+  perform pg_temp.assert_eq('6k4 explicit rotation minus the leaver', public.finish_scrabble_session('GRV3', v3,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(331), pg_temp.pid(332))), '[]'::jsonb, pg_temp.pid(333))->>'status', 'finished');
+  -- without a leaver the rotation is the locked one, unchanged
+  perform pg_temp.assert_eq('6k4 no leaver: reordered', public.finish_scrabble_session('GRV4', v4,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(342), pg_temp.pid(341), pg_temp.pid(343))), '[]'::jsonb)->>'reason', 'turn_order');
+  perform pg_temp.assert_eq('6k4 no leaver: shortened', public.finish_scrabble_session('GRV4', v4,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(341), pg_temp.pid(342))), '[]'::jsonb)->>'reason', 'turn_order');
+  perform pg_temp.assert_eq('6k4 no leaver: the locked rotation', public.finish_scrabble_session('GRV4', v4,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(341), pg_temp.pid(342), pg_temp.pid(343))), '[]'::jsonb)->>'status', 'finished');
+  -- racks: a null / number / object tile is refused by the finish AND the move; empty racks and '?' tiles are fine
+  perform pg_temp.assert_eq('6k4 finish: null tile', public.finish_scrabble_session('GRV5', v5, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(351), 'rack', jsonb_build_array(null))))->>'reason', 'state_write');
+  perform pg_temp.assert_eq('6k4 finish: numeric tile', public.finish_scrabble_session('GRV5', v5, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(351), 'rack', jsonb_build_array('A', 7))))->>'reason', 'state_write');
+  perform pg_temp.assert_eq('6k4 move: null tile', public.apply_scrabble_move('GRV6', v6, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(361), 'rack', jsonb_build_array(null))))->>'reason', 'state_write');
+  perform pg_temp.assert_eq('6k4 move: object tile', public.apply_scrabble_move('GRV6', v6, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(361), 'rack', jsonb_build_array(jsonb_build_object('t', 'A')))))->>'reason', 'state_write');
+  perform pg_temp.assert_eq('6k4 move: string tiles incl. ? and an empty rack', public.apply_scrabble_move('GRV6', v6, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(361), 'rack', jsonb_build_array('A', '?')),
+                      jsonb_build_object('player_id', pg_temp.pid(362), 'rack', '[]'::jsonb)))->>'status', 'applied');
+  perform pg_temp.assert_eq('6k4 finish: string tiles incl. ?', public.finish_scrabble_session('GRV5', v5, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(351), 'rack', jsonb_build_array('Q', '?'))))->>'status', 'finished');
+end $$;
+
 -- 6aa. A finishing leave is credited exactly once (the same rule as Uno): the leaver's SEAT outlives the finish transaction, is read
 --      by the room-points bookkeeping and goes together with the marker (complete_finish_bookkeeping / fail_finish_bookkeeping).
 --      pg_temp.bk_award stands in for awardRoomGamePoints' read (every non-spectator seat linked to a room member earns the 25

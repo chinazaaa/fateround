@@ -1,7 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
 import { completePendingRummyRemoval } from '@/lib/rummy'
-import { recoverOwedBookkeeping } from '@/lib/finish-session'
+import { BOOKKEEPING_PENDING_ERROR, recoverOwedBookkeeping } from '@/lib/finish-session'
 import {
   isCheckersGame,
   isChessGame,
@@ -36,7 +36,9 @@ export async function completePendingFinishedLeave(
   gameTypeRaw: string | null | undefined,
   gameId: string,
   playerId: string,
-  playerName: string
+  playerName: string,
+  /** The finish time of the finished round the caller's request was authorized against (`games.finished_at` as it read it). */
+  observedFinishedAt?: string | null
 ): Promise<PendingLeaveResult | null> {
   const gameType = parseGameType(gameTypeRaw ?? undefined)
 
@@ -47,7 +49,7 @@ export async function completePendingFinishedLeave(
   }
 
   if (isWhotGame(gameType)) return completePendingWhotLeave(supabase, gameId, playerId)
-  if (isUnoGame(gameType)) return completePendingUnoLeave(supabase, gameId, playerId)
+  if (isUnoGame(gameType)) return completePendingUnoLeave(supabase, gameId, playerId, observedFinishedAt ?? null)
 
   if (isChessGame(gameType)) {
     return completePendingForfeit(supabase, 'chess_sessions', ['player_white_id', 'player_black_id'], {
@@ -158,9 +160,17 @@ async function completePendingForfeit(
 async function completePendingUnoLeave(
   supabase: SupabaseClient,
   gameId: string,
-  playerId: string
+  playerId: string,
+  observedFinishedAt: string | null
 ): Promise<PendingLeaveResult | null> {
-  const call = () => supabase.rpc('complete_uno_departure', { p_game_id: gameId, p_player_id: playerId })
+  // The finish identity the request observed travels with the call: the database compares it with the locked games row and
+  // answers `not_published` (409) when another round has finished since, instead of deciding from that round's seat.
+  const call = () =>
+    supabase.rpc('complete_uno_departure', {
+      p_game_id: gameId,
+      p_player_id: playerId,
+      p_observed_finished_at: observedFinishedAt,
+    })
   let { data, error } = await call()
   if (error) return fail('uno', error)
   // The finished round's post-finish bookkeeping still reads this seat's rows: run it and try once more. If it is still owed
@@ -171,7 +181,7 @@ async function completePendingUnoLeave(
     ;({ data, error } = await call())
     if (error) return fail('uno', error)
     if ((data as { status?: string } | null)?.status === 'bookkeeping_pending') {
-      return { error: 'The previous round is still being finalised — please try again in a moment.', status: 409 }
+      return { error: BOOKKEEPING_PENDING_ERROR, status: 409 }
     }
   }
   const status = (data as { status?: string } | null)?.status

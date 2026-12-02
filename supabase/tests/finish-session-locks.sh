@@ -141,7 +141,8 @@ CALL_U="select public.finish_uno_session('FINLU$S', '$VER', '{\"status_message\"
 CALL_U2="select public.finish_uno_session('FINLU$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P1\",\"cards\":[{\"id\":\"second\"}]}]'::jsonb, '{\"winner_id\":\"$P1\",\"points\":50}'::jsonb, null, null)->>'status'"
 
 start_gate
-PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $CALL_U; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+# each statement is its own -c, so the finish status is PRINTED (the first line of the output) and judged after the worker is reaped
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_U" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
 wait_for "first finisher holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
@@ -154,6 +155,7 @@ open_gate
 wait_for "second finisher answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_U" "case U"
 reap "$W1" "case U first backend"
+[ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST finisher must answer 'finished' (the second's 'already_finished' proves nothing if the first did not publish), got '$(head -n1 "$TMPD/first_$CASE")'"
 [ "$(cat "$OUT_U")" = "already_finished" ] || fail "case A: expected the second finish to be 'already_finished', got '$(cat "$OUT_U")'"
 [ "$(psqlq -c "select uno_series_scores->>'$P1' from public.games where id = 'FINLU$S'")" = "50" ] || fail "case A: series points were not awarded exactly once"
 [ "$(psqlq -c "select status from public.games where id = 'FINLU$S'")" = "finished" ] || fail "case A: game not finished"
@@ -175,7 +177,8 @@ CALL_S="select public.finish_scrabble_session('FINLS$S', '$VER', '{\"status_mess
 CALL_S2="select public.finish_scrabble_session('FINLS$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P3\",\"score\":999},{\"player_id\":\"$P4\",\"score\":998}]'::jsonb)->>'status'"
 
 start_gate
-PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $CALL_S; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+# each statement is its own -c, so the finish status is PRINTED (the first line of the output) and judged after the worker is reaped
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_S" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
 wait_for "first finisher holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
@@ -188,6 +191,7 @@ open_gate
 wait_for "second finisher answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_S" "case S"
 reap "$W1" "case S first backend"
+[ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST finisher must answer 'finished' (the second's 'already_finished' proves nothing if the first did not publish), got '$(head -n1 "$TMPD/first_$CASE")'"
 [ "$(cat "$OUT_S")" = "already_finished" ] || fail "case B: expected the second finish to be 'already_finished', got '$(cat "$OUT_S")'"
 [ "$(psqlq -c "select score from public.scrabble_player_state where game_id = 'FINLS$S' and player_id = '$P3'")" = "7" ] || fail "case B: scores not written once"
 [ "$(psqlq -c "select score from public.scrabble_player_state where game_id = 'FINLS$S' and player_id = '$P4'")" = "21" ] || fail "case B: the second call rewrote the scores (or the first never wrote them)"
@@ -208,7 +212,8 @@ SQL
 VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'FINLM$S'")
 CALL_F="select public.finish_scrabble_session('FINLM$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P5\",\"score\":7}]'::jsonb)->>'status'"
 start_gate
-PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $CALL_F; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+# each statement is its own -c, so the finish status is PRINTED (the first line of the output) and judged after the worker is reaped
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_F" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
 wait_for "finisher holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
@@ -221,6 +226,7 @@ open_gate
 wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_M" "case M"
 reap "$W1" "case M first backend"
+[ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST finisher must answer 'finished' (the second's 'already_finished' proves nothing if the first did not publish), got '$(head -n1 "$TMPD/first_$CASE")'"
 [ "$(cat "$OUT_M")" = "lost" ] || fail "case C: expected the move to be 'lost', got '$(cat "$OUT_M")'"
 [ "$(psqlq -c "select score from public.scrabble_player_state where game_id = 'FINLM$S' and player_id = '$P5'")" = "7" ] || fail "case C: the published score was changed after the finish"
 # the first RPC PUBLISHED the round (a stale move would also be `lost` if the finish had only written the score)
@@ -239,7 +245,8 @@ SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLV$S'")
 CALL_V="select public.finish_uno_session('FINLV$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P7\",\"cards\":[]}]'::jsonb, null, null, null)->>'status'"
 start_gate
-PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $CALL_V; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+# each statement is its own -c, so the finish status is PRINTED (the first line of the output) and judged after the worker is reaped
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_V" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
 wait_for "uno finisher holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
@@ -252,6 +259,7 @@ open_gate
 wait_for "the uno move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_V" "case V"
 reap "$W1" "case V first backend"
+[ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST finisher must answer 'finished' (the second's 'already_finished' proves nothing if the first did not publish), got '$(head -n1 "$TMPD/first_$CASE")'"
 [ "$(cat "$OUT_V")" = "lost" ] || fail "case D: expected the move to be 'lost', got '$(cat "$OUT_V")'"
 [ "$(psqlq -c "select cards::text from public.uno_player_hands where game_id = 'FINLV$S' and player_id = '$P7'")" = "[]" ] || fail "case D: the move overwrote the finished hand"
 [ "$(psqlq -c "select (select status from public.games where id = 'FINLV$S') || '/' || (select phase from public.uno_sessions where game_id = 'FINLV$S')")" = "finished/finished" ] || fail "case D: the finish did not publish the round (game and session finished)"
@@ -302,7 +310,8 @@ SQL
 VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'FINLF$S'")
 CALL_G="select public.finish_scrabble_session('FINLF$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P11\",\"score\":7}]'::jsonb)->>'status'"
 start_gate
-PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $CALL_G; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+# each statement is its own -c, so the finish status is PRINTED (the first line of the output) and judged after the worker is reaped
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_G" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
 wait_for "the finisher holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
@@ -315,6 +324,7 @@ open_gate
 wait_for "the live leave answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_F" "case F"
 reap "$W1" "case F first backend"
+[ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST finisher must answer 'finished' (the second's 'already_finished' proves nothing if the first did not publish), got '$(head -n1 "$TMPD/first_$CASE")'"
 # the finish committed the round AND the games row: the leave checks the locked game status BEFORE the session version, so it is
 # answered `retained` (never `lost`: that would make the app retry instead of reporting the retained seat)
 [ "$(cat "$OUT_F")" = "retained" ] || fail "case F: expected the live leave to be 'retained', got '$(cat "$OUT_F")'"

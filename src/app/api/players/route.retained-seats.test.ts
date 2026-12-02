@@ -18,6 +18,12 @@ function builder(table: string) {
   const filters: [string, unknown][] = []
   let patch: Row | null = null
   let deleting = false
+  // a column list narrows the rows like PostgREST does (a column the route never selected is simply absent)
+  let columns: string[] | null = null
+  const project = (r: Row): Row => {
+    if (!columns) return { ...r }
+    return Object.fromEntries(Object.entries(r).filter(([k]) => columns!.includes(k)))
+  }
   const match = () => (tables[table] ?? []).filter((r) => filters.every(([k, v]) => r[k] === v))
   const run = async () => {
     await Promise.resolve()
@@ -37,10 +43,13 @@ function builder(table: string) {
       for (const r of rows) Object.assign(r, patch)
       return { data: rows.map((r) => ({ ...r })), error: null }
     }
-    return { data: match().map((r) => ({ ...r })), error: null }
+    return { data: match().map(project), error: null }
   }
   const api: Record<string, unknown> = {
-    select: () => api,
+    select: (cols?: string) => {
+      columns = cols && cols.trim() !== '*' ? cols.split(',').map((c) => c.trim()) : null
+      return api
+    },
     order: () => api,
     limit: () => api,
     eq: (k: string, v: unknown) => (filters.push([k, v]), api),
@@ -142,6 +151,31 @@ describe('DELETE /api/players: a retained seat unsubscribes exactly that player'
     expect(calls).toEqual([`complete_uno_departure:${A}`])
     expect(seatIds()).toEqual([B])
     expect(pushDeletes()).toEqual([])
+  })
+
+  it('the finish time the request OBSERVED travels with the departure cleanup (host and player paths)', async () => {
+    const FINISHED_AT = '2026-03-01T10:00:00.123456+00:00'
+    const seen: unknown[] = []
+    rpcImpl = (_name, args) => {
+      if (_name === 'complete_uno_departure') seen.push(args.p_observed_finished_at)
+      return { data: { status: 'completed' }, error: null }
+    }
+    world('uno', 'finished')
+    tables.games[0].finished_at = FINISHED_AT
+    expect((await remove(A)).status).toBe(200)
+    // a player removing their own seat reads the game through the player-session helper
+    world('uno', 'finished')
+    tables.games[0].finished_at = FINISHED_AT
+    tables.players[0].resume_token = 'TOKENA1'
+    const res = await DELETE(
+      new NextRequest('https://x.test/api/players', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ gameCode: 'abcd', playerId: A, resumeToken: 'TOKENA1' }),
+      })
+    )
+    expect(res.status).toBe(200)
+    expect(seen).toEqual([FINISHED_AT, FINISHED_AT])
   })
 
   it('a finished-game snapshot whose round was replaced meanwhile is a 409: nothing is reported retained or unsubscribed', async () => {

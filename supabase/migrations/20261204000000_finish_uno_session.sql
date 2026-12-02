@@ -527,6 +527,12 @@ begin
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
   end if;
+  -- A move never changes the round's rotation (only the turn index moves within it; the separate leave function compacts the
+  -- rotation): a substituted rotation could name a uuid with no seat in the game, leaving nobody on turn. Compared with the
+  -- session row locked above.
+  if v_next.turn_order is distinct from v_session.turn_order then
+    return jsonb_build_object('status', 'invalid', 'reason', 'rotation_changed');
+  end if;
 
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no
@@ -612,7 +618,8 @@ grant execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb,
 -- (finishers, winners) are never touched.
 create or replace function public.complete_uno_departure(
   p_game_id text,
-  p_player_id uuid
+  p_player_id uuid,
+  p_observed_finished_at timestamptz default null
 )
 returns jsonb
 language plpgsql
@@ -623,6 +630,7 @@ declare
   v_id text;
   v_status text;
   v_pending jsonb;
+  v_finished_at timestamptz;
   v_session public.uno_sessions%rowtype;
 begin
   if p_game_id is null or p_player_id is null then
@@ -630,9 +638,16 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status, finish_bookkeeping into v_status, v_pending from public.games where id = v_id for update;
+  select status, finish_bookkeeping, finished_at into v_status, v_pending, v_finished_at from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'none', 'reason', 'game_missing');
+  end if;
+  -- The caller authorized this cleanup against the finished round it OBSERVED (its finish time). Under the games lock, a different
+  -- finish time (a rematch started and even finished meanwhile, or the lobby was reopened) means the request is about another
+  -- round: nothing is decided from the new round's seat, the caller retries on a fresh read. A caller that observed no finish time
+  -- (NULL) binds nothing; a seat that is unmarked in the SAME finished round still answers `none` (retained) below.
+  if p_observed_finished_at is not null and v_finished_at is distinct from p_observed_finished_at then
+    return jsonb_build_object('status', 'not_published', 'reason', 'round');
   end if;
   select * into v_session from public.uno_sessions where game_id = v_id for update;
   -- a finishing leave records its leaver only in the finish marker (not in left_player_ids): while that bookkeeping is still owed the
@@ -672,8 +687,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.complete_uno_departure(text, uuid) from public, anon, authenticated;
-grant execute on function public.complete_uno_departure(text, uuid) to service_role;
+revoke execute on function public.complete_uno_departure(text, uuid, timestamptz) from public, anon, authenticated;
+grant execute on function public.complete_uno_departure(text, uuid, timestamptz) to service_role;
 
 -- A non-finishing leave (ordinary or Team-Up): the session claim, the patch AND the leaver's hand / seat rows are ONE
 -- transaction under the games + session locks. The old shape committed the turn_order change first and deleted the rows
@@ -918,7 +933,9 @@ grant execute on function public.remove_uno_lobby_seat(text, uuid) to service_ro
 --   * the locked marker decides, never an earlier read of the caller: a runner that lost its lease (`not_owner`) or finds the
 --     marker gone (`none`) deletes nothing;
 --   * the marker belongs to exactly one finish (it is replaced by the next one and no rematch can start while it is owed), and the
---     delete is scoped to this game and applies only while the game is `finished`;
+--     delete is scoped to this game and applies while the game is `finished` or has been reopened to `waiting` (Play Again): a
+--     leave that already answered success must not leave its seat behind because the lobby reopened before the marker settled (an
+--     `active` game is a new round: the seat is never touched there);
 --   * lock order stays games row, then players (the session row is not touched).
 -- Every other marker key is carried unchanged by claim / renew / release / fail-retry (they only merge keys into it).
 -- ---------------------------------------------------------------------------------------------------------------------
@@ -938,7 +955,7 @@ begin
   end if;
   delete from public.players p
     where p.id = (p_marker->>'leaver')::uuid and p.game_id = p_game_id
-      and exists (select 1 from public.games g where g.id = p_game_id and g.status = 'finished');
+      and exists (select 1 from public.games g where g.id = p_game_id and g.status in ('finished', 'waiting'));
   v_removed := found;
   return v_removed;
 end;

@@ -245,7 +245,9 @@ describe('completePendingFinishedLeave: Uno Team-Up', () => {
   it('finishes the cleanup of a committed departure through the function', async () => {
     const db = build({ phase: 'finished', left_player_ids: ['a'] })
     expect(await completePendingFinishedLeave(db.client, 'uno', 'G', 'a', 'Ann')).toEqual({ error: null })
-    expect(db.calls).toEqual([{ name: 'complete_uno_departure', args: { p_game_id: 'G', p_player_id: 'a' } }])
+    expect(db.calls).toEqual([
+      { name: 'complete_uno_departure', args: { p_game_id: 'G', p_player_id: 'a', p_observed_finished_at: null } },
+    ])
   })
 
   it('a vanished game is an error (404), never a retained seat', async () => {

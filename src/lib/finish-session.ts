@@ -90,3 +90,33 @@ export async function recoverOwedBookkeeping(
 ): Promise<{ state: string; error?: string }> {
   return recoverFinishBookkeeping(supabase, gameId)
 }
+
+export const BOOKKEEPING_PENDING_ERROR = 'The previous round is still being finalised — please try again in a moment.'
+
+/**
+ * The guard every path that can DESTROY or RESET a finished UNO / Scrabble round (Play Again and its lobby reset, a Start, a
+ * tournament round start, the session clearers) runs first. The round's post-finish bookkeeping (room points, the trophy
+ * snapshot, a finishing leaver's seat) reads the round's rows by game id, and a leaver's seat is deleted only together with the
+ * marker, so none of these may run while `games.finish_bookkeeping` is owed:
+ *  - nothing owed: `{}` (the caller proceeds);
+ *  - owed: the bookkeeping is run here (under its lease) and the marker is read again; once it settled `{}`;
+ *  - still owed (a live runner holds the lease, or a step failed and awaits the next attempt): `{ error, conflict: true }`, a
+ *    retryable 409 answered with NOTHING touched;
+ *  - a database failure (a read or the recovery): `{ error }` without `conflict` (500).
+ */
+export async function refuseWhileBookkeepingOwed(
+  supabase: SupabaseClient,
+  gameId: string
+): Promise<{ error?: string; conflict?: boolean }> {
+  const read = () => supabase.from('games').select('finish_bookkeeping').eq('id', gameId).maybeSingle()
+  const first = await read()
+  if (first.error) return { error: internalErrorMessage('finish-session', first.error) }
+  if (!first.data?.finish_bookkeeping) return {}
+  const recovered = await recoverOwedBookkeeping(supabase, gameId)
+  if (recovered.state === 'error')
+    return { error: internalErrorMessage('finish-session', recovered.error ?? 'bookkeeping recovery failed') }
+  const second = await read()
+  if (second.error) return { error: internalErrorMessage('finish-session', second.error) }
+  if (second.data?.finish_bookkeeping) return { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
+  return {}
+}

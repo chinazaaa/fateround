@@ -2,6 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
 import {
   callFinishRpc,
+  refuseWhileBookkeepingOwed,
   recoverOwedBookkeeping,
   roundPayload,
   type FinishResult,
@@ -465,8 +466,10 @@ async function persistSession(
   const status = outcome?.status
   if (status === 'applied') return { won: true }
   if (status === 'lost') return { won: false }
-  // the session that supplied the version no longer exists (Play Again cleared it): the claim was lost, not a server error
-  if (status === 'invalid' && outcome?.reason === 'session_missing') return { won: false }
+  // the session that supplied the version no longer exists (Play Again cleared it), or Play Again reopened the lobby (`waiting`)
+  // under a session it left in place: either way the move lost its claim to a normal race, not a server error
+  if (status === 'invalid' && (outcome?.reason === 'session_missing' || outcome?.reason === 'game_waiting'))
+    return { won: false }
   return {
     won: false,
     error: internalErrorMessage('scrabble', `apply_scrabble_move answered ${status ?? 'nothing'}`),
@@ -613,10 +616,16 @@ export async function initializeScrabbleGame(
   supabase: SupabaseClient,
   gameId: string,
   playerIds: string[]
-): Promise<{ error?: string }> {
+): Promise<{ error?: string; conflict?: boolean }> {
   if (playerIds.length < SCRABBLE_MIN_PLAYERS || playerIds.length > SCRABBLE_MAX_PLAYERS) {
     return { error: `Need ${SCRABBLE_MIN_PLAYERS}-${SCRABBLE_MAX_PLAYERS} players to start` }
   }
+
+  // The deal deletes every score row of the finished round, which its post-finish bookkeeping (room points, trophies, the leaver's
+  // seat) still reads while it is owed. Shared by the regular start and the tournament round start: nothing is touched while the
+  // marker is owed (a retryable 409).
+  const owed = await refuseWhileBookkeepingOwed(supabase, gameId)
+  if (owed.error) return owed
 
   const { data: existing } = await supabase
     .from('scrabble_sessions')
@@ -1155,10 +1164,12 @@ export async function canScrabblePlayAgain(
 
 /** Play again — keep the finished session so initialize can re-deal on rematch. */
 export async function clearScrabbleSessionData(
-  _supabase: SupabaseClient,
-  _gameId: string
-): Promise<{ error?: string }> {
-  return {}
+  supabase: SupabaseClient,
+  gameId: string
+): Promise<{ error?: string; conflict?: boolean }> {
+  // The session itself is kept for the re-deal, but Play Again must not reopen the room while the finished round's bookkeeping
+  // (and a finishing leaver's seat) is still owed
+  return refuseWhileBookkeepingOwed(supabase, gameId)
 }
 
 /**

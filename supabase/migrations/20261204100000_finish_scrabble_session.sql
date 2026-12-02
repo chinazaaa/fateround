@@ -205,11 +205,12 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
   end if;
 
-  -- a supplied rotation may only SHRINK the locked round's rotation (the finishing leave drops the leaver): it can never add or
-  -- substitute a seat the round does not have. Compared with the session row locked above, not the caller's earlier read.
-  if p_session_patch ? 'turn_order' and exists (
-       select 1 from unnest((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order) t
-       where t <> all (coalesce(v_session.turn_order, '{}'::uuid[]))) then
+  -- A supplied rotation is EXACTLY the locked round's rotation (compared with the session row locked above, not the caller's earlier
+  -- read), minus the leaving seat when this finish removes one: it can never add, substitute, duplicate or drop another seat
+  -- ([A,A] for a locked [A,B,C] with C leaving would publish a rotation that loses B's seat). A patch without a rotation is valid.
+  if p_session_patch ? 'turn_order'
+     and (jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order is distinct from
+         (case when p_remove_player_id is not null then array_remove(v_session.turn_order, p_remove_player_id) else v_session.turn_order end) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_order', 'games_flipped', false);
   end if;
 
@@ -230,7 +231,10 @@ begin
          where k not in ('player_id', 'score', 'rack', 'clock_ms_remaining', 'timed_out', 'stats')
        )
        or (v_elem ? 'score' and (jsonb_typeof(v_elem->'score') <> 'number' or not public.scrabble_is_int4(v_elem->>'score')))
-       or (v_elem ? 'rack' and jsonb_typeof(v_elem->'rack') <> 'array')
+       or (v_elem ? 'rack' and case when jsonb_typeof(v_elem->'rack') = 'array'
+            -- every tile is a string ('A'..'Z', '?'): a null / number would stay in the rack and break the host tally
+            then exists (select 1 from jsonb_array_elements(v_elem->'rack') r where jsonb_typeof(r) <> 'string')
+            else true end)
        or (v_elem ? 'clock_ms_remaining' and (
             jsonb_typeof(v_elem->'clock_ms_remaining') not in ('number', 'null')
             or (jsonb_typeof(v_elem->'clock_ms_remaining') = 'number' and not public.scrabble_is_int4(v_elem->>'clock_ms_remaining'))))
@@ -431,7 +435,10 @@ begin
          where k not in ('player_id', 'score', 'rack', 'clock_ms_remaining', 'timed_out', 'stats')
        )
        or (v_elem ? 'score' and (jsonb_typeof(v_elem->'score') <> 'number' or not public.scrabble_is_int4(v_elem->>'score')))
-       or (v_elem ? 'rack' and jsonb_typeof(v_elem->'rack') <> 'array')
+       or (v_elem ? 'rack' and case when jsonb_typeof(v_elem->'rack') = 'array'
+            -- every tile is a string ('A'..'Z', '?'): a null / number would stay in the rack and break the host tally
+            then exists (select 1 from jsonb_array_elements(v_elem->'rack') r where jsonb_typeof(r) <> 'string')
+            else true end)
        or (v_elem ? 'clock_ms_remaining' and (
             jsonb_typeof(v_elem->'clock_ms_remaining') not in ('number', 'null')
             or (jsonb_typeof(v_elem->'clock_ms_remaining') = 'number' and not public.scrabble_is_int4(v_elem->>'clock_ms_remaining'))))

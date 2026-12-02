@@ -513,13 +513,13 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
 
     // Board games seed their tables via the service role (RLS-locked to anon writes);
     // host authority is already enforced above for this route.
-    const { error: initError } = await startSpec.initialize(
+    const { error: initError, conflict: initConflict } = await startSpec.initialize(
       getSupabaseAdmin(),
       code.toUpperCase(),
       playingPlayers.map((p) => p.id),
       game
     )
-    if (initError) return NextResponse.json({ error: initError }, { status: 500 })
+    if (initError) return NextResponse.json({ error: initError }, { status: initConflict ? 409 : 500 })
 
     const { error: gameError } = await getSupabaseAdmin()
       .from('games')

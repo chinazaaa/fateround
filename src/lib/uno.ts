@@ -3,6 +3,7 @@ import { INTERNAL_ERROR_MESSAGE, internalErrorMessage } from '@/lib/api-errors'
 import { clearSessionTables } from './session-clear'
 import {
   callFinishRpc,
+  refuseWhileBookkeepingOwed,
   recoverOwedBookkeeping,
   roundPayload,
   type FinishResult,
@@ -756,7 +757,11 @@ export async function initializeUnoGame(
   supabase: SupabaseClient,
   gameId: string,
   playerIds: string[]
-): Promise<{ error?: string }> {
+): Promise<{ error?: string; conflict?: boolean }> {
+  // The deal replaces the finished round's session and hands, which its post-finish bookkeeping still reads while it is owed
+  // (shared by the regular start; nothing is touched while the marker is owed: a retryable 409)
+  const owed = await refuseWhileBookkeepingOwed(supabase, gameId)
+  if (owed.error) return owed
   const { data: gameRow } = await supabase
     .from('games')
     .select('timer_seconds, uno_team_mode, uno_mode')
@@ -845,7 +850,14 @@ export async function initializeUnoGame(
   return {}
 }
 
-export async function clearUnoSessionData(supabase: SupabaseClient, gameId: string): Promise<{ error: string | null }> {
+export async function clearUnoSessionData(
+  supabase: SupabaseClient,
+  gameId: string
+): Promise<{ error: string | null; conflict?: boolean }> {
+  // Play Again deletes the finished round's session and hands: not while its bookkeeping (room points, trophies, a leaver's seat)
+  // is still owed; it is run here first and the request is refused retryably when it is still owed
+  const owed = await refuseWhileBookkeepingOwed(supabase, gameId)
+  if (owed.error) return { error: owed.error, conflict: owed.conflict }
   return clearSessionTables(supabase, gameId, ['uno_sessions', 'uno_player_hands'], {
     resetSpectators: true,
   })
@@ -1450,8 +1462,10 @@ async function persistSession(
   const status = outcome?.status
   if (status === 'applied') return { won: true }
   if (status === 'lost') return { won: false }
-  // the session that supplied the version no longer exists (Play Again cleared it): the claim was lost, not a server error
-  if (status === 'invalid' && outcome?.reason === 'session_missing') return { won: false }
+  // the session that supplied the version no longer exists (Play Again cleared it), or Play Again reopened the lobby (`waiting`)
+  // under a session it left in place: either way the move lost its claim to a normal race, not a server error
+  if (status === 'invalid' && (outcome?.reason === 'session_missing' || outcome?.reason === 'game_waiting'))
+    return { won: false }
   return { won: false, error: internalErrorMessage('uno', `apply_uno_move answered ${status ?? 'nothing'}`) }
 }
 

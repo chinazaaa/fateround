@@ -14,9 +14,14 @@ import {
   processUnoTeamLeaveDecision,
   processUnoCall,
   finishExpiredUnoGame,
+  initializeUnoGame,
+  clearUnoSessionData,
   UNO_REMOVE_CONFLICT_ERROR,
 } from './uno'
+import { BOOKKEEPING_PENDING_ERROR } from './finish-session'
 import { INTERNAL_ERROR_MESSAGE } from './api-errors'
+import { recoverFinishBookkeeping } from './game-finish'
+import { completePendingFinishedLeave } from './pending-leave'
 import {
   removeScrabblePlayer,
   processScrabblePass,
@@ -24,6 +29,8 @@ import {
   processScrabbleExpireTurn,
   finishScrabbleGameEarly,
   finishExpiredScrabbleGame,
+  initializeScrabbleGame,
+  clearScrabbleSessionData,
   SCRABBLE_REMOVE_CONFLICT_ERROR,
 } from './scrabble'
 
@@ -73,7 +80,7 @@ function bookkeepingRpc(tables: Tables, name: string, args: Record<string, unkno
   if (!game || !marker) return name === 'claim_finish_bookkeeping' ? { status: 'none' } : 'none'
   const removeLeaver = () => {
     const leaver = marker.leaver as string | undefined
-    if (leaver && game.status === 'finished')
+    if (leaver && (game.status === 'finished' || game.status === 'waiting'))
       tables.players = tables.players.filter((p) => !(p.id === leaver && p.game_id === game.id))
   }
   if (name === 'claim_finish_bookkeeping') {
@@ -1412,6 +1419,8 @@ describe('a Team-Up leaver is skipped as soon as the marker commits', () => {
   it('a normal play from D in [A,B,C,D] selects B both before and after A hand row is deleted', async () => {
     for (const handDeleted of [false, true]) {
       const t = unoTables()
+      // Team-Up in Classic: the leaver stays in the rotation (seat parity), so the skip is what moves the turn
+      Object.assign(t.games[0], { uno_mode: 'classic', uno_team_mode: true })
       Object.assign(t.uno_sessions[0], {
         left_player_ids: ['A'],
         current_turn_index: 3,
@@ -2694,8 +2703,8 @@ describe('Mercy knockout — committed in the same transaction as the move that 
       (w) => w.player_id === 'A'
     )!
     // both the penalty cards and the knockout credit survive in the one entry
-    expect(a.cards).toBeDefined()
-    expect(a.stats).toBeDefined()
+    expect((a.cards as { id: string }[]).map((c) => c.id).sort()).toEqual(['A1', 'p2', 'p3'])
+    expect((a.stats as Record<string, number>).uno_hs_knockouts).toBe(1)
     expect(t.uno_sessions[0].phase).toBe('finished')
   })
 
@@ -4956,11 +4965,194 @@ describe('a finishing leave keeps its room credit (the seat outlives the finish 
         ? Promise.resolve({ data: null, error: { message: 'boom' } })
         : real(name, args)
     // every run fails: the seat stays while the marker is owed, and goes together with it when the cap (5 attempts) is reached
+    // The leave's own bookkeeping run is failure one: the seat AND the marker survive (the retry still reads the seat)
     expect(await removeUnoPlayer(db.supabase, 'G', 'B', 'B')).toEqual({ error: null })
     expect(t.players.map((p) => p.id)).toContain('B')
-    for (let i = 0; i < 8 && t.games[0].finish_bookkeeping; i += 1) await removeUnoPlayer(db.supabase, 'G', 'B', 'B')
+    expect(t.games[0].finish_bookkeeping).toMatchObject({ leaver: 'B', attempts: 1 })
+    // failures two to four (one recovery run each, as the sweep does): still owed, the seat stays
+    for (let failure = 2; failure <= 4; failure += 1) {
+      await recoverFinishBookkeeping(db.supabase, 'G')
+      expect(t.players.map((p) => p.id)).toContain('B')
+      expect(t.games[0].finish_bookkeeping).toMatchObject({ leaver: 'B', attempts: failure })
+    }
+    // the fifth gives up: the marker and the seat go together, no earlier and no later
+    await recoverFinishBookkeeping(db.supabase, 'G')
     expect(credit(t, 'B')).toEqual([0, 0])
     expect(t.players.map((p) => p.id)).not.toContain('B')
     expect(t.games[0].finish_bookkeeping).toBeNull()
+  })
+})
+
+describe('a round that still owes its finish bookkeeping is neither re-dealt nor cleared (Start, tournament round start, Play Again)', () => {
+  const roomed = (t: Tables, gameType: string) => {
+    Object.assign(t.games[0], { game_type: gameType, status: 'finished' })
+    t.room_games = [{ id: 'rg', room_id: 'R', game_id: 'G', points_awarded_at: null }]
+    t.room_members = t.players.map((p) => ({
+      id: `m${String(p.id)}`,
+      room_id: 'R',
+      display_name: String(p.name),
+      room_points: 0,
+      games_played: 0,
+    }))
+    for (const p of t.players) p.room_member_id = `m${String(p.id)}`
+    return t
+  }
+  /** B finished the round by leaving: the seat travels in the marker; a live runner holds the lease unless `held` is false */
+  const owed = (t: Tables, held: boolean) => {
+    t.games[0].finish_bookkeeping = {
+      finished_at: T0,
+      attempts: 0,
+      leaver: 'B',
+      ...(held ? { owner: 'someone-else', lease_until: 'live' } : {}),
+    }
+    return t
+  }
+  const snapshot = (t: Tables) => JSON.stringify(t)
+  const REFUSED = { error: BOOKKEEPING_PENDING_ERROR, conflict: true }
+
+  it('uno: Start and Play Again are refused (conflict) with nothing touched while a live runner owes the bookkeeping', async () => {
+    const t = owed(roomed(unoTables(), 'uno'), true)
+    const before = snapshot(t)
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await initializeUnoGame(db.supabase, 'G', ['A', 'B'])).toEqual(REFUSED)
+    expect(await clearUnoSessionData(db.supabase, 'G')).toEqual(REFUSED)
+    expect(rec.mutations).toEqual([])
+    expect(snapshot(t)).toBe(before)
+  })
+
+  it('scrabble: Start and Play Again are refused (conflict) with every score row intact', async () => {
+    const t = owed(roomed(scrabbleTables(), 'scrabble'), true)
+    const before = snapshot(t)
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await initializeScrabbleGame(db.supabase, 'G', ['A', 'B'])).toEqual(REFUSED)
+    expect(await clearScrabbleSessionData(db.supabase, 'G')).toEqual(REFUSED)
+    expect(rec.mutations).toEqual([])
+    expect(snapshot(t)).toBe(before)
+  })
+
+  it('a failed recovery stays a refusal: the round is intact and the marker (with the seat) is still owed', async () => {
+    const t = owed(roomed(unoTables(), 'uno'), false)
+    const db = makeDb(t)
+    const real = db.supabase.rpc
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) =>
+      name === 'award_room_game_points_fenced'
+        ? Promise.resolve({ data: null, error: { message: 'boom' } })
+        : real(name, args)
+    expect(await clearUnoSessionData(db.supabase, 'G')).toEqual(REFUSED)
+    expect(t.uno_sessions).toHaveLength(1)
+    expect(t.uno_player_hands.length).toBeGreaterThan(0)
+    expect(t.players.map((p) => p.id)).toContain('B')
+    expect(t.games[0].finish_bookkeeping).toMatchObject({ leaver: 'B', attempts: 1 })
+  })
+
+  it('a database failure reading the marker is an error, not a conflict', async () => {
+    const t = owed(roomed(unoTables(), 'uno'), true)
+    const db = makeDb(t, { failSelect: (table) => table === 'games' })
+    const res = await clearUnoSessionData(db.supabase, 'G')
+    expect(res.error).toBe(INTERNAL_ERROR_MESSAGE)
+    expect((res as { conflict?: boolean }).conflict).toBeUndefined()
+    expect(t.uno_sessions).toHaveLength(1)
+  })
+
+  it('uno: once the owed bookkeeping completed (credit paid once, seat removed) Play Again clears the round', async () => {
+    const t = owed(roomed(unoTables(), 'uno'), false)
+    t.uno_sessions[0].turn_order = ['A', 'B']
+    const db = makeDb(t)
+    expect(await clearUnoSessionData(db.supabase, 'G')).toEqual({ error: null })
+    expect(t.games[0].finish_bookkeeping).toBeNull()
+    expect(t.players.map((p) => p.id)).not.toContain('B')
+    expect(t.uno_sessions).toHaveLength(0)
+    expect(t.uno_player_hands).toHaveLength(0)
+    expect(t.room_members?.find((m) => m.id === 'mB')).toMatchObject({
+      room_points: expect.any(Number),
+      games_played: 1,
+    })
+  })
+
+  it('scrabble: once the owed bookkeeping completed the Play Again clearer proceeds and the leaver seat is gone', async () => {
+    const t = owed(roomed(scrabbleTables(), 'scrabble'), false)
+    t.scrabble_sessions[0].turn_order = ['A', 'B']
+    const db = makeDb(t)
+    expect(await clearScrabbleSessionData(db.supabase, 'G')).toEqual({})
+    expect(t.games[0].finish_bookkeeping).toBeNull()
+    expect(t.players.map((p) => p.id)).not.toContain('B')
+  })
+
+  it('a lobby that was reopened to waiting while the leaver seat was owed still gets that seat removed with the marker', async () => {
+    const t = owed(roomed(unoTables(), 'uno'), false)
+    t.games[0].status = 'waiting'
+    const db = makeDb(t)
+    expect(await recoverFinishBookkeeping(db.supabase, 'G')).toMatchObject({
+      state: expect.stringMatching(/done|none/),
+    })
+    expect(t.games[0].finish_bookkeeping).toBeNull()
+    expect(t.players.map((p) => p.id)).not.toContain('B')
+  })
+
+  it('a game with nothing owed is untouched by the guard (no recovery, the clearer runs)', async () => {
+    const t = roomed(unoTables(), 'uno')
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await clearUnoSessionData(db.supabase, 'G')).toEqual({ error: null })
+    expect(rec.rpcs).toEqual([])
+    expect(t.uno_sessions).toHaveLength(0)
+  })
+})
+
+describe('a finished-round departure cleanup is bound to the finish the request observed', () => {
+  it('the observed finish time travels to the database function, and a replaced round answers a 409', async () => {
+    const calls: Record<string, unknown>[] = []
+    const client = {
+      rpc: (_name: string, args: Record<string, unknown>) => {
+        calls.push(args)
+        return Promise.resolve({ data: { status: 'not_published', reason: 'round' }, error: null })
+      },
+    } as never
+    const res = await completePendingFinishedLeave(client, 'uno', 'G', 'B', 'B', T0)
+    expect(res).toEqual({ error: 'The game changed — please try again.', status: 409 })
+    expect(calls).toEqual([{ p_game_id: 'G', p_player_id: 'B', p_observed_finished_at: T0 }])
+  })
+
+  it('a caller that observed no finish time binds nothing (null)', async () => {
+    const calls: Record<string, unknown>[] = []
+    const client = {
+      rpc: (_name: string, args: Record<string, unknown>) => {
+        calls.push(args)
+        return Promise.resolve({ data: { status: 'none' }, error: null })
+      },
+    } as never
+    expect(await completePendingFinishedLeave(client, 'uno', 'G', 'B', 'B')).toBeNull()
+    expect(calls[0]).toMatchObject({ p_observed_finished_at: null })
+  })
+})
+
+describe('a move that loses to Play Again reopening the lobby is a lost claim, not a server error', () => {
+  /** the lobby is reopened (`waiting`) after the move read the round but its session is left in place with the same version */
+  const reopens = (t: Tables, table: string) =>
+    makeDb(t, {
+      afterSessionRead: (tb) => {
+        if (tb === table) t.games[0].status = 'waiting'
+      },
+    })
+
+  it('uno: a pass answers skipped and writes nothing', async () => {
+    const t = unoTables()
+    Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' })
+    const db = reopens(t, 'uno_sessions')
+    const rec = recordWrites(db)
+    expect(await processUnoPass(db.supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(rec.rpcs.filter((c) => c.name === 'apply_uno_move')).toHaveLength(1)
+    expect(t.uno_sessions[0].current_turn_index).toBe(0)
+  })
+
+  it('scrabble: a pass answers skipped and writes nothing', async () => {
+    const t = scrabbleTables()
+    Object.assign(t.scrabble_sessions[0], { bag: ['E', 'E', 'E'] })
+    const db = reopens(t, 'scrabble_sessions')
+    const turn = t.scrabble_sessions[0].current_turn_index
+    expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(t.scrabble_sessions[0].current_turn_index).toBe(turn)
   })
 })

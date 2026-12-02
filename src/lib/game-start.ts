@@ -53,7 +53,10 @@ export interface StartSpec {
     code: string,
     playerIds: string[],
     game: StartGame
-  ) => Promise<{ error?: string | null }>
+  ) => Promise<{
+    error?: string | null
+    /** a retryable conflict (the previous round's bookkeeping is still owed): HTTP 409 */ conflict?: boolean
+  }>
 }
 
 /**

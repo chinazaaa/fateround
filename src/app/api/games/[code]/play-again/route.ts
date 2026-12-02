@@ -18,6 +18,7 @@ import {
   isDescribeItGame,
   isWordRushGame,
   isScrabbleGame,
+  isUnoGame,
   isMahjongGame,
   isICallOnGame,
   isSudokuGame,
@@ -38,6 +39,7 @@ import { clearCrazyEightsSessionData } from '@/lib/crazy-eights'
 import { clearGoFishSessionData } from '@/lib/gofish-server'
 import { clearRummySessionData } from '@/lib/rummy'
 import { clearUnoSessionData } from '@/lib/uno'
+import { refuseWhileBookkeepingOwed } from '@/lib/finish-session'
 import { clearLudoSessionData } from '@/lib/ludo'
 import { clearMahjongSessionData, canMahjongPlayAgain } from '@/lib/mahjong'
 import { clearSnakeAndLadderSessionData } from '@/lib/snake-and-ladder'
@@ -91,7 +93,7 @@ const supabase = getSupabaseAnon()
 type SessionClearer = (
   supabase: SupabaseClient,
   gameId: string
-) => Promise<{ error?: string | null; poolUsage?: Record<string, unknown> }>
+) => Promise<{ error?: string | null; conflict?: boolean; poolUsage?: Record<string, unknown> }>
 
 /**
  * Game types whose Play Again clears per-game session data via the registry below.
@@ -379,6 +381,14 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     poolUsage = nextPoolUsage
   }
 
+  // A UNO / Scrabble round whose post-finish bookkeeping is still owed (room points, the trophy snapshot, a finishing leaver's seat)
+  // is neither reset nor reopened: the bookkeeping reads the round's rows and removes the leaver's seat together with its marker.
+  // It is run first; while it is still owed the request is answered retryably (409) with NOTHING deleted or reopened.
+  if (isUnoGame(gameType) || isScrabbleGame(gameType)) {
+    const owed = await refuseWhileBookkeepingOwed(getSupabaseAdmin(), gameId)
+    if (owed.error) return NextResponse.json({ error: owed.error }, { status: owed.conflict ? 409 : 500 })
+  }
+
   if (rawParticipants !== undefined) {
     if (!canReplaceHostParticipantList(game)) {
       return NextResponse.json({ error: 'This game mode does not support replacing the name list' }, { status: 400 })
@@ -468,8 +478,12 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // in the registry. Several of these tables are RLS-locked to anon writes — admin client.
   const clearSession = (SESSION_CLEARERS as Partial<Record<GameType, SessionClearer>>)[gameType]
   if (clearSession) {
-    const { error: clearError, poolUsage: clearedPoolUsage } = await clearSession(getSupabaseAdmin(), gameId)
-    if (clearError) return NextResponse.json({ error: clearError }, { status: 500 })
+    const {
+      error: clearError,
+      conflict: clearConflict,
+      poolUsage: clearedPoolUsage,
+    } = await clearSession(getSupabaseAdmin(), gameId)
+    if (clearError) return NextResponse.json({ error: clearError }, { status: clearConflict ? 409 : 500 })
     // Some clearers (e.g. describe_it) carry forward usage state that must survive
     // the final `games` update below — fold it in rather than letting it be clobbered.
     if (clearedPoolUsage) {

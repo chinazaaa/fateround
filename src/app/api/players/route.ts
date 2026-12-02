@@ -123,7 +123,7 @@ async function assertPlayerSessionGame(gameCode: string) {
   const id = gameCode.toUpperCase()
   const { data: game } = await supabase
     .from('games')
-    .select('status, participant_mode, game_type, custom_slots, gender_based, max_players')
+    .select('status, participant_mode, game_type, custom_slots, gender_based, max_players, finished_at')
     .eq('id', id)
     .maybeSingle()
 
@@ -2058,7 +2058,8 @@ export async function DELETE(req: NextRequest) {
       (game as { game_type?: string }).game_type,
       id,
       playerId,
-      player.name
+      player.name,
+      (game as { finished_at?: string | null }).finished_at ?? null
     )
     if (pending) {
       if (pending.error) return NextResponse.json({ error: pending.error }, { status: pending.status })

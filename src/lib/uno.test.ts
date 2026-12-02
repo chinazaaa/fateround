@@ -792,6 +792,9 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       }
       // a move applies only to an ACTIVE game (Admin End leaves the session row and its version untouched)
       const moveGame = (tables.games ?? []).find((g) => g.id === args.p_game_id)
+      // a `waiting` game (Play Again reopened the lobby under a session it left in place) is `invalid/game_waiting`, as in the SQL
+      if (moveGame?.status === 'waiting')
+        return Promise.resolve({ data: { status: 'invalid', reason: 'game_waiting' }, error: null })
       if (moveGame && moveGame.status !== 'active') return Promise.resolve({ data: { status: 'lost' }, error: null })
       Object.assign(sess, args.p_session_patch as Row, { updated_at: `${String(sess.updated_at)}+m` })
       for (const w of args.p_hand_writes as Row[]) {

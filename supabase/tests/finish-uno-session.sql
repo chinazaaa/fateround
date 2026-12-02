@@ -508,6 +508,35 @@ begin
   exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
 end $$;
 
+-- 6h2. complete_uno_departure is bound to the finished round the request OBSERVED (its finish time): round A is observed as finished,
+-- a rematch B starts and finishes before the call, so the seat in B is not decided from A's authorization.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUHI', 56, false);
+  v_a timestamptz := '2026-03-01T10:00:00.123456Z';
+  v_b timestamptz := '2026-03-01T11:00:00.654321Z';
+begin
+  update public.games set status = 'finished', finished_at = v_b where id = 'GUHI';
+  update public.uno_sessions set phase = 'finished' where game_id = 'GUHI';
+  -- an unmarked seat in the SAME finished round stays retained (`none`)
+  perform pg_temp.assert_eq('6h2 same round, unmarked seat', public.complete_uno_departure('GUHI', pg_temp.pid(562), v_b)->>'status', 'none');
+  -- ... in another finished round (the observed finish is A's) the request is refused as stale, not answered `none`
+  perform pg_temp.assert_eq('6h2 another finished round', public.complete_uno_departure('GUHI', pg_temp.pid(562), v_a)->>'status', 'not_published');
+  perform pg_temp.assert_eq('6h2 another finished round: reason', public.complete_uno_departure('GUHI', pg_temp.pid(562), v_a)->>'reason', 'round');
+  -- a reopened lobby cleared the finish time: an observed finish no longer matches
+  update public.games set status = 'waiting', finished_at = null where id = 'GUHI';
+  perform pg_temp.assert_eq('6h2 reopened lobby', public.complete_uno_departure('GUHI', pg_temp.pid(562), v_b)->>'reason', 'round');
+  -- a marked departure of the same round completes; one observed against another round deletes nothing
+  update public.games set status = 'finished', finished_at = v_b where id = 'GUHI';
+  update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(561)::text) where game_id = 'GUHI';
+  perform pg_temp.assert_eq('6h2 marked, another round: refused', public.complete_uno_departure('GUHI', pg_temp.pid(561), v_a)->>'status', 'not_published');
+  perform pg_temp.assert_eq('6h2 marked, another round: nothing deleted', ((select count(*) from public.players where id = pg_temp.pid(561)),
+    (select count(*) from public.uno_player_hands where player_id = pg_temp.pid(561)))::text, '(1,1)');
+  perform pg_temp.assert_eq('6h2 marked, the observed round: completed', public.complete_uno_departure('GUHI', pg_temp.pid(561), v_b)->>'status', 'completed');
+  -- a caller that observed no finish time binds nothing (the legacy call shape)
+  perform pg_temp.assert_eq('6h2 no observed finish', public.complete_uno_departure('GUHI', pg_temp.pid(562))->>'status', 'none');
+end $$;
+
 -- 6j. leave_uno_seat: claim + patch + the leaver's rows in ONE step.
 do $$
 declare
@@ -886,6 +915,18 @@ begin
     jsonb_build_object('turn_order', '[2:4]={' || pg_temp.pid(881) || ',' || pg_temp.pid(882) || ',' || pg_temp.pid(883) || '}'), '[]'::jsonb)->>'reason', 'turn_index');
   perform pg_temp.assert_eq('6z an ordinary JSON rotation is fine', public.apply_uno_move('GXZ1', (pg_temp.sess('GXZ1')).updated_at,
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(881), pg_temp.pid(882), pg_temp.pid(883))), '[]'::jsonb)->>'status', 'applied');
+  -- a move never replaces the locked rotation: a one-element rotation naming a uuid with no seat in the game, a shortened and a
+  -- reordered rotation are all refused, while the turn index (which moves within the rotation) is unaffected
+  perform pg_temp.assert_eq('6z move substitutes an unseated rotation', public.apply_uno_move('GXZ1', (pg_temp.sess('GXZ1')).updated_at,
+    jsonb_build_object('turn_order', jsonb_build_array('00000000-0000-0000-0000-00000000dead')), '[]'::jsonb)->>'reason', 'rotation_changed');
+  perform pg_temp.assert_eq('6z move shortens the rotation', public.apply_uno_move('GXZ1', (pg_temp.sess('GXZ1')).updated_at,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(881), pg_temp.pid(882))), '[]'::jsonb)->>'reason', 'rotation_changed');
+  perform pg_temp.assert_eq('6z move reorders the rotation', public.apply_uno_move('GXZ1', (pg_temp.sess('GXZ1')).updated_at,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(882), pg_temp.pid(881), pg_temp.pid(883))), '[]'::jsonb)->>'reason', 'rotation_changed');
+  perform pg_temp.assert_eq('6z the refused moves changed nothing', (pg_temp.sess('GXZ1')).turn_order,
+    array[pg_temp.pid(881), pg_temp.pid(882), pg_temp.pid(883)]);
+  perform pg_temp.assert_eq('6z the turn index still advances within the rotation', public.apply_uno_move('GXZ1', (pg_temp.sess('GXZ1')).updated_at,
+    '{"current_turn_index":2}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6z ordinary leave drops another seat from the rotation', public.leave_uno_seat('GXZ2', pg_temp.pid(893), v_w,
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(891))))->>'reason', 'rotation_changed');
   perform pg_temp.assert_eq('6z ordinary leave reorders', public.leave_uno_seat('GXZ2', pg_temp.pid(893), v_w,
@@ -912,9 +953,9 @@ begin
     jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(901)::text, pg_temp.pid(903)::text)), '[]'::jsonb, null, null, pg_temp.pid(903))->>'status', 'finished');
 end $$;
 
-select pg_temp.assert_eq('priv departure anon', has_function_privilege('anon', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
-select pg_temp.assert_eq('priv departure authenticated', has_function_privilege('authenticated', 'public.complete_uno_departure(text, uuid)', 'execute'), false);
-select pg_temp.assert_eq('priv departure service_role', has_function_privilege('service_role', 'public.complete_uno_departure(text, uuid)', 'execute'), true);
+select pg_temp.assert_eq('priv departure anon', has_function_privilege('anon', 'public.complete_uno_departure(text, uuid, timestamptz)', 'execute'), false);
+select pg_temp.assert_eq('priv departure authenticated', has_function_privilege('authenticated', 'public.complete_uno_departure(text, uuid, timestamptz)', 'execute'), false);
+select pg_temp.assert_eq('priv departure service_role', has_function_privilege('service_role', 'public.complete_uno_departure(text, uuid, timestamptz)', 'execute'), true);
 
 select pg_temp.assert_eq('priv leave anon', has_function_privilege('anon', 'public.leave_uno_seat(text, uuid, timestamptz, jsonb, boolean)', 'execute'), false);
 select pg_temp.assert_eq('priv leave authenticated', has_function_privilege('authenticated', 'public.leave_uno_seat(text, uuid, timestamptz, jsonb, boolean)', 'execute'), false);
@@ -1068,11 +1109,25 @@ begin
     finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0, 'owner', v_o1::text, 'leaver', 'not-a-uuid') where id = 'GUC5';
   perform pg_temp.assert_eq('6ac malformed leaver', public.complete_finish_bookkeeping('GUC5', v_o1), 'completed');
   perform pg_temp.assert_eq('6ac malformed leaver deletes nothing', (select count(*) from public.players where game_id = 'GUC5'), 3::bigint);
-  -- a game that is no longer finished (reopened): the marker is cleared, the seat (a lobby seat now) is left to the lobby functions
+  -- a lobby reopened (Play Again) while the leaver's seat was still owed: the leave already answered success, so the seat goes with
+  -- the marker; settling never leaves the leaver in the lobby with no marker left to retry it
   update public.games set status = 'waiting',
     finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0, 'owner', v_o1::text, 'leaver', pg_temp.pid(961)) where id = 'GUC6';
   perform pg_temp.assert_eq('6ac reopened game', public.complete_finish_bookkeeping('GUC6', v_o1), 'completed');
-  perform pg_temp.assert_eq('6ac reopened game: seat kept', pg_temp.seat(96, 1), 1::bigint);
+  perform pg_temp.assert_eq('6ac reopened game: the owed seat is removed', pg_temp.seat(96, 1), 0::bigint);
+  perform pg_temp.assert_eq('6ac reopened game: the marker is cleared', (pg_temp.g('GUC6')).finish_bookkeeping is null, true);
+  -- ... also when the bookkeeping gives up
+  perform pg_temp.mk('GUC10', 55, false);
+  update public.games set status = 'waiting',
+    finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 4, 'owner', v_o1::text, 'leaver', pg_temp.pid(551)) where id = 'GUC10';
+  perform pg_temp.assert_eq('6ac reopened game gives up', public.fail_finish_bookkeeping('GUC10', v_o1, 5), 'gave_up');
+  perform pg_temp.assert_eq('6ac reopened game gives up: the owed seat is removed', pg_temp.seat(55, 1), 0::bigint);
+  -- an ACTIVE game (a new round) is never touched: the marker is cleared, every seat stays
+  update public.games set status = 'active',
+    finish_bookkeeping = jsonb_build_object('finished_at', now(), 'attempts', 0, 'owner', v_o1::text,
+      'leaver', (select id from public.players where game_id = 'GUC5' order by id limit 1)) where id = 'GUC5';
+  perform pg_temp.assert_eq('6ac active game', public.complete_finish_bookkeeping('GUC5', v_o1), 'completed');
+  perform pg_temp.assert_eq('6ac active game: every seat stays', (select count(*) from public.players where game_id = 'GUC5'), 3::bigint);
   -- a finish WITHOUT a leaver carries no leaver and deletes no seat
   perform public.finish_uno_session('GUC7', (pg_temp.sess('GUC7')).updated_at, '{}'::jsonb, '[]'::jsonb);
   perform pg_temp.assert_eq('6ac no leaver key', (pg_temp.g('GUC7')).finish_bookkeeping ? 'leaver', false);
