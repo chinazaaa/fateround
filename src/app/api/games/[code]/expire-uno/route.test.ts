@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   roundMismatch: false,
   afterStatus: 'active' as string,
   afterRound: 3 as number,
+  afterStartedAt: 'x' as string,
   rereadError: false,
   reads: 0,
 }))
@@ -42,7 +43,13 @@ vi.mock('@/lib/supabase-admin', () => {
                   }
                 : state.rereadError
                   ? { data: null, error: { message: 'boom' } }
-                  : { data: { status: state.afterStatus, sessions_played: state.afterRound, session_started_at: 'x' } }
+                  : {
+                      data: {
+                        status: state.afterStatus,
+                        sessions_played: state.afterRound,
+                        session_started_at: state.afterStartedAt,
+                      },
+                    }
             },
           }),
         }),
@@ -64,6 +71,7 @@ describe('POST /api/games/[code]/expire-uno', () => {
     state.finishError = false
     state.roundMismatch = false
     state.afterRound = 3
+    state.afterStartedAt = 'x'
     state.rereadError = false
   })
 
@@ -105,6 +113,14 @@ describe('POST /api/games/[code]/expire-uno', () => {
     state.finished = false
     state.afterStatus = 'finished'
     state.afterRound = 4
+    expect((await call()).status).toBe(409)
+  })
+
+  it('a lost claim whose reread shows a finished round with the same count but another start time is a 409', async () => {
+    state.finished = false
+    state.afterStatus = 'finished'
+    state.afterRound = 3
+    state.afterStartedAt = 'y'
     expect((await call()).status).toBe(409)
   })
 

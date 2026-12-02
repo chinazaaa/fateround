@@ -1841,10 +1841,18 @@ export async function PATCH(req: NextRequest) {
  * Best-effort: a failure to unsubscribe must not turn a successful leave into an error.
  */
 async function unsubscribeRetainedPlayer(gameId: string, playerId: string): Promise<void> {
-  await Promise.all([
-    getSupabaseAdmin().from('push_subscriptions').delete().eq('game_id', gameId).eq('player_id', playerId),
-    getSupabaseAdmin().from('mobile_push_tokens').delete().eq('game_id', gameId).eq('player_id', playerId),
-  ]).catch(() => {})
+  try {
+    // query builders resolve with { error } instead of rejecting: read both results
+    const results = await Promise.all([
+      getSupabaseAdmin().from('push_subscriptions').delete().eq('game_id', gameId).eq('player_id', playerId),
+      getSupabaseAdmin().from('mobile_push_tokens').delete().eq('game_id', gameId).eq('player_id', playerId),
+    ])
+    for (const { error } of results) {
+      if (error) console.error(`players: unsubscribe of retained player failed for ${gameId}`, error)
+    }
+  } catch (err) {
+    console.error(`players: unsubscribe of retained player threw for ${gameId}`, err)
+  }
 }
 
 export async function DELETE(req: NextRequest) {

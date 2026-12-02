@@ -2,9 +2,15 @@ import { describe, it, expect, vi } from 'vitest'
 import { NextRequest } from 'next/server'
 
 vi.mock('server-only', () => ({}))
-const state = vi.hoisted(() => ({ result: { finished: true } as { finished: boolean; error?: string } }))
+const state = vi.hoisted(() => ({
+  result: { finished: true } as { finished: boolean; error?: string },
+  calls: [] as unknown[][],
+}))
 vi.mock('@/lib/scrabble', () => ({
-  finishExpiredScrabbleGame: async () => state.result,
+  finishExpiredScrabbleGame: async (...args: unknown[]) => {
+    state.calls.push(args)
+    return state.result
+  },
   scrabbleGameSessionExpired: () => true,
 }))
 vi.mock('@/lib/supabase-admin', () => ({
@@ -18,6 +24,7 @@ vi.mock('@/lib/supabase-admin', () => ({
               status: 'active',
               game_type: 'scrabble',
               session_started_at: 'x',
+              sessions_played: 4,
               game_duration_seconds: 1,
             },
           }),
@@ -38,6 +45,14 @@ describe('POST /api/games/[code]/expire-scrabble', () => {
   it('a finished round answers expired + finished', async () => {
     state.result = { finished: true }
     expect(await (await call()).json()).toEqual({ expired: true, finished: true })
+  })
+
+  it('the round identity the expiry was decided from reaches the finish call', async () => {
+    state.result = { finished: true }
+    state.calls.length = 0
+    await call()
+    expect(state.calls).toHaveLength(1)
+    expect(state.calls[0][1]).toMatchObject({ sessions_played: 4, session_started_at: 'x', game_duration_seconds: 1 })
   })
 
   it('a claim lost to a running round answers finished: false (not an error)', async () => {

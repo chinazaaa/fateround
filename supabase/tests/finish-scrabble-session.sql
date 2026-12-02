@@ -499,6 +499,7 @@ begin
   -- another game's player id never matches this game's rows
   perform pg_temp.assert_eq('6i other game untouched', public.remove_scrabble_lobby_seat('GSI', pg_temp.pid(111))->>'status', 'removed');
   perform pg_temp.assert_eq('6i other game rows intact', (select count(*) from public.players where id = pg_temp.pid(111)), 1::bigint);
+  perform pg_temp.assert_eq('6i other game score row intact', (select score from public.scrabble_player_state where game_id = 'GSC' and player_id = pg_temp.pid(111)), 10);
   -- an ORPHAN playing session under a `waiting` game (an old deal that never activated): its listed seat is a lobby seat
   insert into public.games (id, title, host_token, game_type, status) values ('GSO', 'orphan', 'tok-GSO', 'scrabble', 'waiting');
   insert into public.players (id, game_id, name) values (pg_temp.pid(221), 'GSO', 'A'), (pg_temp.pid(222), 'GSO', 'B');
@@ -735,6 +736,12 @@ begin
     jsonb_build_object('turn_order', '[2:4]={' || pg_temp.pid(911) || ',' || pg_temp.pid(912) || ',' || pg_temp.pid(913) || '}'), '[]'::jsonb)->>'reason', 'patch_value');
   perform pg_temp.assert_eq('6k3 move: nonstandard lower bound', public.apply_scrabble_move('GZK1', v_v,
     jsonb_build_object('turn_order', '[2:4]={' || pg_temp.pid(911) || ',' || pg_temp.pid(912) || ',' || pg_temp.pid(913) || '}'), '[]'::jsonb)->>'reason', 'turn_index');
+  perform pg_temp.assert_eq('6k3 finish: zero-based lower bound', public.finish_scrabble_session('GZK1', v_v,
+    jsonb_build_object('turn_order', '[0:2]={' || pg_temp.pid(911) || ',' || pg_temp.pid(912) || ',' || pg_temp.pid(913) || '}'), '[]'::jsonb)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6k3 finish: substituted seat', public.finish_scrabble_session('GZK1', v_v,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(999), pg_temp.pid(912), pg_temp.pid(913))), '[]'::jsonb)->>'reason', 'turn_order');
+  perform pg_temp.assert_eq('6k3 finish: added seat', public.finish_scrabble_session('GZK1', v_v,
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(911), pg_temp.pid(912), pg_temp.pid(913), pg_temp.pid(999))), '[]'::jsonb)->>'reason', 'turn_order');
   -- checked BEFORE the fixture is rewritten: none of the rejected calls advanced the version it was claimed against
   perform pg_temp.assert_eq('6k3 nothing written', (pg_temp.sess('GZK1')).updated_at = v_rejected, true);
   update public.scrabble_sessions set current_turn_index = 0 where game_id = 'GZK1';

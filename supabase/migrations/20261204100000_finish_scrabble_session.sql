@@ -197,12 +197,20 @@ begin
      and array_ndims((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order) > 1 then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
   end if;
-  -- a supplied rotation names real seats and is one-based: a null element or a [2:n] lower bound would publish a rotation the
+  -- a supplied rotation names real seats and is one-based: a null element or a lower bound other than 1 ([0:n], [2:n]) would publish a rotation the
   -- one-based turn lookups cannot read
   if p_session_patch ? 'turn_order' and (
        exists (select 1 from unnest((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order) t where t is null)
-       or array_lower((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order, 1) > 1) then
+       or array_lower((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order, 1) <> 1) then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end if;
+
+  -- a supplied rotation may only SHRINK the locked round's rotation (the finishing leave drops the leaver): it can never add or
+  -- substitute a seat the round does not have. Compared with the session row locked above, not the caller's earlier read.
+  if p_session_patch ? 'turn_order' and exists (
+       select 1 from unnest((jsonb_populate_record(null::public.scrabble_sessions, p_session_patch)).turn_order) t
+       where t <> all (coalesce(v_session.turn_order, '{}'::uuid[]))) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_order', 'games_flipped', false);
   end if;
 
   -- Every state write: an object, a non-null uuid-shaped player_id that has a state row in THIS game, only known keys
