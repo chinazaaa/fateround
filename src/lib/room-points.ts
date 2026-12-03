@@ -2,7 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { buildLudoStandings } from '@/lib/ludo'
 import { whotPlacementOrder } from '@/lib/whot'
 import { crazyEightsPlacementOrder } from '@/lib/crazy-eights'
-import { unoPlacementOrder } from '@/lib/uno'
+import { parseUnoMode, unoPlacementOrder } from '@/lib/uno'
 import { buildSnakeLadderStandings } from '@/lib/snake-and-ladder'
 import { totalScore } from '@/lib/yahtzee'
 import { tallyTriviaPlayerScores } from '@/lib/trivia'
@@ -157,7 +157,13 @@ export async function getCompetitiveStandings(
   supabase: SupabaseClient,
   gameId: string,
   gameType: GameType,
-  players: RoomPlayerRow[]
+  players: RoomPlayerRow[],
+  /**
+   * A lease-owned award must not rank from a partial read: with `throwOnReadError` a failed UNO session / hand / settings read
+   * THROWS (the bookkeeping step fails and the marker stays for a retry) instead of answering a winner-only list that would
+   * stamp participation points for a finished round. Off (the default), the legacy best-effort answer is kept.
+   */
+  opts: { throwOnReadError?: boolean } = {}
 ): Promise<string[]> {
   if (isYahtzeeGame(gameType)) {
     const { data: rows } = await supabase
@@ -234,23 +240,33 @@ export async function getCompetitiveStandings(
   }
 
   if (isUnoGame(gameType)) {
-    const [{ data: session }, { data: hands }, { data: gameRow }] = await Promise.all([
+    const [
+      { data: session, error: sessionError },
+      { data: hands, error: handsError },
+      { data: gameRow, error: gameRowError },
+    ] = await Promise.all([
       supabase
         .from('uno_sessions')
         .select('winner_player_id, turn_order, finish_order, left_player_ids, eliminated_player_ids')
         .eq('game_id', gameId)
         .maybeSingle(),
       supabase.from('uno_player_hands').select('player_id, cards').eq('game_id', gameId),
-      supabase.from('games').select('uno_team_mode').eq('id', gameId).maybeSingle(),
+      supabase.from('games').select('uno_team_mode, uno_mode').eq('id', gameId).maybeSingle(),
     ])
+    // A failed read is not "no hands": ranking from the winner alone (or from the wrong Team-Up rule) would stamp the wrong points.
+    const readError = sessionError ?? handsError ?? gameRowError
+    if (readError && opts.throwOnReadError)
+      throw new Error(`getCompetitiveStandings: uno standings read failed: ${readError.message}`)
     if (!hands?.length) return session?.winner_player_id ? [session.winner_player_id] : []
     return unoPlacementOrder(
       hands as { player_id: string; cards: UnoCard[] }[],
       session?.turn_order ?? [],
       session?.finish_order ?? [],
-      gameRow?.uno_team_mode === true,
+      // the effective rule: Team-Up is disabled in No Mercy (a lobby can still store the flag), as the round's finish ranks it
+      gameRow?.uno_team_mode === true && parseUnoMode(gameRow?.uno_mode) !== 'no_mercy',
       (session?.left_player_ids as string[] | undefined) ?? [],
-      (session?.eliminated_player_ids as string[] | undefined) ?? []
+      (session?.eliminated_player_ids as string[] | undefined) ?? [],
+      session?.winner_player_id ?? null
     )
   }
 
@@ -413,15 +429,26 @@ export async function awardRoomGamePoints(
 ): Promise<'done' | 'lost_lease'> {
   const id = gameId.toUpperCase()
 
-  const { data: roomGame } = await supabase
+  const { data: roomGame, error: roomGameError } = await supabase
     .from('room_games')
     .select('id, room_id, points_awarded_at')
     .eq('game_id', id)
     .maybeSingle()
 
+  // A TRACKED finish (it holds the bookkeeping lease) must not read a failed lookup as "no room game": answering `done` would let the
+  // runner clear the marker (and a finishing leaver's seat) with the points never awarded. Throwing keeps the marker for the retry.
+  if (roomGameError && leaseOwner)
+    throw new Error(`awardRoomGamePoints: room game lookup failed: ${roomGameError.message}`)
+
   if (!roomGame || roomGame.points_awarded_at) return 'done'
 
-  const { data: game } = await supabase.from('games').select('game_type, status').eq('id', id).maybeSingle()
+  const { data: game, error: gameError } = await supabase
+    .from('games')
+    .select('game_type, status')
+    .eq('id', id)
+    .maybeSingle()
+
+  if (gameError && leaseOwner) throw new Error(`awardRoomGamePoints: game lookup failed: ${gameError.message}`)
 
   if (!game || game.status !== 'finished') return 'done'
 
@@ -444,7 +471,9 @@ export async function awardRoomGamePoints(
 
   if (playerToMember.size > 0) {
     if (isCompetitiveRoomGame(gameType)) {
-      const standings = await getCompetitiveStandings(supabase, id, gameType, (players ?? []) as RoomPlayerRow[])
+      const standings = await getCompetitiveStandings(supabase, id, gameType, (players ?? []) as RoomPlayerRow[], {
+        throwOnReadError: Boolean(leaseOwner),
+      })
       const rankedMembers = new Set<string>()
 
       if (standings.length > 0) {

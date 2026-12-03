@@ -1,0 +1,358 @@
+-- Finishing a UNO round in ONE transaction.
+--
+-- A finish used to be several separate statements issued by the app (claim the session row, write the final hand rows, add the round's
+-- series points, flip games.status), each of which could be overtaken between two of them: a hand written before a claim that then
+-- lost (a duplicated card), series points awarded twice by two expiries, a round published before its hands landed, a ranking computed
+-- from rows that another request had already changed. None of those windows exists when the whole finish is one transaction under a
+-- lock, so this function is that transaction. The app still computes the ranking, hands and points in memory exactly as before and
+-- passes the result as a payload; the function only VALIDATES and APPLIES it.
+--
+-- finish_uno_session() takes FOR UPDATE on the games row and then the uno_sessions row, and decides against the CURRENT rows:
+--   * `p_round` (optional) names the round the caller decided about ({session_started_at, sessions_played, game_duration_seconds}); a
+--     mismatch with the games row under the lock -> `lost` (reason `round`), so an expiry decided from a snapshot can never finish a
+--     LATER round after a rematch or one whose time limit was extended.
+--   * session already `finished`  -> `already_finished`. Nothing is re-ranked, no hand is rewritten, no series points are awarded;
+--     the only thing completed is the games-row flip, and only for a game that is still `active` (a replayed game is back to
+--     `waiting`). This is the repair path for a finish whose games flip failed.
+--   * `updated_at` differs from the caller's expected value -> `lost` (the compare-and-swap, now inside the function: a stale caller
+--     changes nothing).
+--   * a `waiting` game has no live round -> `invalid` (`game_waiting`); a game ended otherwise (Admin End) accepts only the bare
+--     finalization of its session, a gameplay finish is `lost` (`game_ended`).
+--   * otherwise, atomically: the session patch (+ phase finished, turn_deadline_at null), the final hand rows / stats, the series
+--     points (added in SQL, only while scoring is on and no series winner exists), the spectator flags, and the games-row flip (status
+--     finished, finished_at, and the durable finish_bookkeeping marker owed by exactly this finish) -> `finished`.
+--   * a malformed payload (non-object patch, unknown / protected column, a changed departure list, a hand / series / spectator entry that
+--     is null, mistyped, duplicated or not part of THIS game) -> `invalid` with a `reason`, nothing written.
+-- jsonb outcome: { status: finished | already_finished | lost | invalid, games_flipped: bool, finished_at?, reason? }
+--
+-- Execute is revoked from public / anon / authenticated and granted to service_role only (the API routes call it with the service
+-- role). NULL arguments for the required parameters raise.
+--
+-- Everything here is new functions; no existing function or table is changed.
+
+-- A JSON null aimed at a NOT NULL column is a malformed payload: it converts fine, and the UPDATE / INSERT would then
+-- RAISE (outside any handler) instead of answering `invalid`. The functions below reject it first, before writing.
+create or replace function public.session_payload_nulls_required_column(p_table text, p_payload jsonb)
+returns boolean
+language sql
+stable
+set search_path = public, pg_temp
+as $fn$
+  select exists (
+    select 1
+    from jsonb_each(p_payload) as e(k, v)
+    join information_schema.columns c
+      on c.table_schema = 'public' and c.table_name = p_table and c.column_name = e.k
+    where e.v = 'null'::jsonb and c.is_nullable = 'NO'
+  )
+$fn$;
+
+revoke execute on function public.session_payload_nulls_required_column(text, jsonb) from public, anon, authenticated;
+grant execute on function public.session_payload_nulls_required_column(text, jsonb) to service_role;
+
+-- A hand is an array of card OBJECTS that each carry a string id: `[null]` or `[1]` stores fine and breaks the next card lookup.
+create or replace function public.uno_cards_malformed(p_cards jsonb)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $fn$
+  select case when jsonb_typeof(p_cards) = 'array' then
+    exists (select 1 from jsonb_array_elements(p_cards) c where jsonb_typeof(c) is distinct from 'object' or jsonb_typeof(c->'id') is distinct from 'string')
+  else false end
+$fn$;
+
+revoke execute on function public.uno_cards_malformed(jsonb) from public, anon, authenticated;
+grant execute on function public.uno_cards_malformed(jsonb) to service_role;
+
+-- A jsonb column holds ONE shape (an array of cards, an object): a number or a string stored there converts fine and only
+-- breaks the next move that spreads it. The function rejects a mistyped value as `invalid` before writing.
+create or replace function public.session_json_shapes_ok(p_table text, p_payload jsonb)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $fn$
+  select case when jsonb_typeof(p_payload) is distinct from 'object' then true else
+    (case p_table
+      when 'uno_sessions' then
+        (not (p_payload ? 'draw_pile') or (jsonb_typeof(p_payload->'draw_pile') = 'array' and not public.uno_cards_malformed(p_payload->'draw_pile')))
+        and (not (p_payload ? 'discard_pile') or (jsonb_typeof(p_payload->'discard_pile') = 'array' and not public.uno_cards_malformed(p_payload->'discard_pile')))
+        and (not (p_payload ? 'left_player_ids') or jsonb_typeof(p_payload->'left_player_ids') = 'array')
+        and (not (p_payload ? 'last_play_cards') or jsonb_typeof(p_payload->'last_play_cards') in ('array', 'null'))
+        and (not (p_payload ? 'top_card') or jsonb_typeof(p_payload->'top_card') in ('object', 'null'))
+      else true end)
+  end
+$fn$;
+
+revoke execute on function public.session_json_shapes_ok(text, jsonb) from public, anon, authenticated;
+grant execute on function public.session_json_shapes_ok(text, jsonb) to service_role;
+
+create or replace function public.finish_uno_session(
+  p_game_id text,
+  p_expected_updated_at timestamptz,
+  p_session_patch jsonb,
+  p_hand_writes jsonb,
+  p_series jsonb default null,
+  p_spectator_ids uuid[] default null,
+  p_round jsonb default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id text;
+  v_game public.games%rowtype;
+  v_session public.uno_sessions%rowtype;
+  v_now timestamptz;
+  v_bad text;
+  v_cols text;
+  v_elem jsonb;
+  v_winner text;
+  v_winner_uuid uuid;
+  v_points integer;
+  v_totals jsonb;
+  v_total integer;
+  v_flipped boolean;
+begin
+  if p_game_id is null or p_expected_updated_at is null or p_session_patch is null or p_hand_writes is null then
+    raise exception 'finish_uno_session: game id, expected version, session patch and hand writes are required';
+  end if;
+  v_id := upper(p_game_id);
+
+  select * into v_game from public.games where id = v_id for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_missing', 'games_flipped', false);
+  end if;
+  select * into v_session from public.uno_sessions where game_id = v_id for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid', 'reason', 'session_missing', 'games_flipped', false);
+  end if;
+
+  -- The finish must apply only to the round the caller decided about (an expiry decided from a snapshot must never
+  -- finish a LATER round after a rematch): compare the round identity under the same lock.
+  if p_round is not null then
+    -- Every supplied field is validated BEFORE it is cast or compared (a malformed value is `invalid`, never a cast
+    -- error); an omitted key is not compared, an explicit null is compared as NULL.
+    -- the type is checked BEFORE the key scan (OR operands have no guaranteed evaluation order, and jsonb_object_keys raises on a non-object)
+    if jsonb_typeof(p_round) is distinct from 'object' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'round', 'games_flipped', false);
+    end if;
+    if exists (
+         select 1 from jsonb_object_keys(p_round) k
+         where k not in ('session_started_at', 'sessions_played', 'game_duration_seconds')
+       )
+       or (p_round ? 'sessions_played' and not (
+            jsonb_typeof(p_round->'sessions_played') = 'null'
+            or (jsonb_typeof(p_round->'sessions_played') = 'number' and (p_round->>'sessions_played') ~ '^-?[0-9]{1,9}$')))
+       or (p_round ? 'game_duration_seconds' and not (
+            jsonb_typeof(p_round->'game_duration_seconds') = 'null'
+            or (jsonb_typeof(p_round->'game_duration_seconds') = 'number' and (p_round->>'game_duration_seconds') ~ '^-?[0-9]{1,9}$')))
+       or (p_round ? 'session_started_at' and jsonb_typeof(p_round->'session_started_at') not in ('null', 'string')) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'round', 'games_flipped', false);
+    end if;
+    if p_round ? 'session_started_at' and jsonb_typeof(p_round->'session_started_at') = 'string' then
+      begin
+        perform (p_round->>'session_started_at')::timestamptz;
+      exception when others then
+        return jsonb_build_object('status', 'invalid', 'reason', 'round', 'games_flipped', false);
+      end;
+    end if;
+    -- The round identity (a rematch changes it) AND the time limit the expiry was decided with (a host extension
+    -- changes it): a decision made about another round / an older limit must not finish this one.
+    if (p_round ? 'sessions_played' and v_game.sessions_played is distinct from (p_round->>'sessions_played')::integer)
+       or (p_round ? 'session_started_at' and v_game.session_started_at is distinct from (p_round->>'session_started_at')::timestamptz)
+       or (p_round ? 'game_duration_seconds' and v_game.game_duration_seconds is distinct from (p_round->>'game_duration_seconds')::integer) then
+      return jsonb_build_object('status', 'lost', 'reason', 'round', 'games_flipped', false);
+    end if;
+  end if;
+
+  -- Already finished: never re-rank / re-award / rewrite.
+  -- Only complete the flip of a game that is still ACTIVE (a replayed game is back to `waiting` and keeps this
+  -- finished session row until it is re-dealt: a stale request must not finish it again).
+  if v_session.phase = 'finished' then
+    -- the instant the result is PUBLISHED (taken right before the games write, after every earlier lock wait)
+    v_now := clock_timestamp();
+    update public.games
+      set status = 'finished',
+          finished_at = v_now,
+          finish_bookkeeping = jsonb_build_object('finished_at', v_now, 'attempts', 0)
+      where id = v_id and status = 'active';
+    v_flipped := found;
+    return jsonb_build_object('status', 'already_finished', 'games_flipped', v_flipped);
+  end if;
+
+  if v_session.updated_at <> p_expected_updated_at then
+    return jsonb_build_object('status', 'lost', 'games_flipped', false);
+  end if;
+
+  -- A round that has not been published as started cannot be finished: a `waiting` game has no live round (the start
+  -- deals and activates in one transaction), so a finish here would publish a winner before the game began.
+  if v_game.status = 'waiting' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_waiting', 'games_flipped', false);
+  end if;
+  -- A game that is no longer ACTIVE (ended otherwise by Admin End) has published its result: a GAMEPLAY finish (one that carries a
+  -- patch, hand writes, series points or spectator flags) must not write a new one over it. Only the bare finalization of the
+  -- session (nothing but the phase) still lands, without flipping the game.
+  if v_game.status is distinct from 'active'
+     and (p_session_patch is distinct from '{}'::jsonb or p_hand_writes is distinct from '[]'::jsonb
+          or p_series is not null or p_spectator_ids is not null) then
+    return jsonb_build_object('status', 'lost', 'reason', 'game_ended', 'games_flipped', false);
+  end if;
+
+  -- ---- validation (nothing is written until all of it passes) ----
+  if jsonb_typeof(p_session_patch) <> 'object' or jsonb_typeof(p_hand_writes) <> 'array' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape', 'games_flipped', false);
+  end if;
+
+  select string_agg(k, ',') into v_bad
+    from jsonb_object_keys(p_session_patch) as k
+    where k in ('id', 'game_id', 'created_at', 'updated_at', 'phase')
+       or not exists (
+         select 1 from information_schema.columns c
+         where c.table_schema = 'public' and c.table_name = 'uno_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
+       );
+  if v_bad is not null then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad, 'games_flipped', false);
+  end if;
+  if public.session_payload_nulls_required_column('uno_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column', 'games_flipped', false);
+  end if;
+  if not public.session_json_shapes_ok('uno_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape', 'games_flipped', false);
+  end if;
+  -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
+  begin
+    perform jsonb_populate_record(null::public.uno_sessions, p_session_patch);
+  exception when others then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end;
+  -- the rotation is one-dimensional AND one-based (a `[2:3]={..}` array literal keeps its lower bound through jsonb_populate_record,
+  -- and the turn logic indexes it from 1)
+  if p_session_patch ? 'turn_order'
+     and (array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).turn_order) > 1
+          or array_lower((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).turn_order, 1) is distinct from 1) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end if;
+
+  -- Every hand write: an object, a non-null uuid-shaped player_id that holds a hand row in THIS game, only known keys,
+  -- and no player twice.
+  for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
+    -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no
+    -- guaranteed evaluation order, and jsonb_object_keys / ::uuid raise instead of answering `invalid`)
+    if jsonb_typeof(v_elem) is distinct from 'object'
+       or (v_elem->>'player_id') is null
+       or jsonb_typeof(v_elem->'player_id') <> 'string'
+       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
+    end if;
+    if exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats'))
+       or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
+       or (v_elem ? 'cards' and public.uno_cards_malformed(v_elem->'cards'))
+       or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object')
+       or not exists (
+         select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = (v_elem->>'player_id')::uuid
+       ) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
+    end if;
+  end loop;
+  if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_hand_writes) e) <> jsonb_array_length(p_hand_writes) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_duplicate', 'games_flipped', false);
+  end if;
+
+  if p_series is not null then
+    -- IS DISTINCT FROM: a missing key makes jsonb_typeof() NULL, and a plain `<>` would let that through.
+    if jsonb_typeof(p_series) is distinct from 'object'
+       or jsonb_typeof(p_series->'winner_id') is distinct from 'string'
+       or coalesce(p_series->>'winner_id', '') = ''
+       or jsonb_typeof(p_series->'points') is distinct from 'number'
+       or (p_series->>'points') !~ '^[0-9]{1,9}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
+    end if;
+    -- The winner is parsed ONCE: membership is compared as a uuid and the canonical text is the score key, so two
+    -- spellings of one player (upper / lower case) can neither be rejected nor accumulate under two keys.
+    begin
+      v_winner_uuid := (p_series->>'winner_id')::uuid;
+    exception when others then
+      return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
+    end;
+    if not exists (select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = v_winner_uuid) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
+    end if;
+  end if;
+
+  -- A NULL element matches no player, so it is rejected by the same test.
+  if p_spectator_ids is not null and (
+       array_ndims(p_spectator_ids) > 1
+       or (select count(distinct sid) from unnest(p_spectator_ids) sid) <> cardinality(p_spectator_ids)
+       or exists (
+         select 1 from unnest(p_spectator_ids) sid
+         where not exists (select 1 from public.players p where p.id = sid and p.game_id = v_id)
+       )
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'spectators', 'games_flipped', false);
+  end if;
+  -- A gameplay finish never writes departure markers: a patch that named a seat in left_player_ids would publish that seat as departed
+  -- although it never left, and the cleanup that follows a departure reads a marker as a committed one. An omitted or unchanged list
+  -- is the normal case.
+  if p_session_patch ? 'left_player_ids'
+     and (jsonb_populate_record(v_session, p_session_patch)).left_player_ids is distinct from v_session.left_player_ids then
+    return jsonb_build_object('status', 'invalid', 'reason', 'departures_changed', 'games_flipped', false);
+  end if;
+
+  -- ---- apply, atomically ----
+  select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;
+  if v_cols is not null then
+    execute format(
+      'update public.uno_sessions s set (%1$s) = (select %1$s from jsonb_populate_record(null::public.uno_sessions, $1)) where s.game_id = $2',
+      v_cols
+    ) using p_session_patch, v_id;
+  end if;
+  update public.uno_sessions set phase = 'finished', turn_deadline_at = null where game_id = v_id;
+
+  for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
+    update public.uno_player_hands
+      set cards = coalesce(v_elem->'cards', cards),
+          stats = coalesce(v_elem->'stats', stats)
+      where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+  end loop;
+
+  -- Series points: added here, against the CURRENT totals, only while scoring is on and no series winner exists.
+  if p_series is not null and v_game.uno_series_scoring = true and v_game.uno_series_winner_id is null then
+    v_winner := v_winner_uuid::text;
+    v_points := (p_series->>'points')::integer;
+    v_totals := coalesce(v_game.uno_series_scores, '{}'::jsonb);
+    v_total := coalesce((v_totals->>v_winner)::integer, 0) + v_points;
+    v_totals := jsonb_set(v_totals, array[v_winner], to_jsonb(v_total));
+    update public.games
+      set uno_series_scores = v_totals,
+          uno_series_winner_id = case when v_total >= v_game.uno_series_target then v_winner else uno_series_winner_id end
+      where id = v_id;
+  end if;
+
+  if p_spectator_ids is not null then
+    update public.players set spectator = true where game_id = v_id and id = any (p_spectator_ids);
+  end if;
+
+  -- the instant the result is PUBLISHED: taken after the final row writes (scores, hands), right before the games write
+  v_now := clock_timestamp();
+  update public.games
+    set status = 'finished',
+        finished_at = v_now,
+        -- the durable marker owed by exactly this finish (the same tracked mechanism game-finish.ts / settle_host_leave use): the
+        -- post-finish bookkeeping (room points, round facts, tournament work) runs under it
+        finish_bookkeeping = jsonb_build_object('finished_at', v_now, 'attempts', 0)
+    where id = v_id and status = 'active';
+  v_flipped := found;
+
+  -- the publication time of THIS call only when it published the game; otherwise the time already stored on the game row
+  return jsonb_build_object('status', 'finished', 'games_flipped', v_flipped,
+    'finished_at', case when v_flipped then v_now else (select g.finished_at from public.games g where g.id = v_id) end);
+end;
+$$;
+
+revoke execute on function public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], jsonb) from public, anon, authenticated;
+grant execute on function public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], jsonb) to service_role;
