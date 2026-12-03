@@ -867,8 +867,12 @@ async function loadGameState(
   rules: UnoRules
   playerNames: Map<string, string>
 }> {
-  const [sessionRes, handsRes, gameRes, playersRes] = await Promise.all([
-    supabase.from('uno_sessions').select('*').eq('game_id', gameId).maybeSingle(),
+  // The session is read BEFORE the hands (not in parallel): every finish claims the session version it read, so a hand read
+  // that happens after the session read can only be as new as, or newer than, that version. A draw that commits in between
+  // moves the version and the claim is lost; the opposite order (hands first) could pair pre-draw hands with a post-draw
+  // version and let an expiry rank stale hands under a claim that still wins.
+  const sessionRes = await supabase.from('uno_sessions').select('*').eq('game_id', gameId).maybeSingle()
+  const [handsRes, gameRes, playersRes] = await Promise.all([
     supabase.from('uno_player_hands').select('*').eq('game_id', gameId).order('player_order'),
     supabase
       .from('games')
@@ -1131,8 +1135,10 @@ async function finalizeIfGameExpired(
 const UNO_TIMES_UP_ERROR = "Time's up — the game has ended"
 
 /** Result for a move on a round whose timer expired: it was ended (error), lost the finish race (skipped) or just ended. */
-function expiredPlayResult(expired: FinishResult): { error?: string; skipped?: boolean } {
+function expiredPlayResult(expired: FinishResult): { error?: string; skipped?: boolean; already?: boolean } {
   if (expired.error) return { error: expired.error }
+  // `already`: another finisher committed first, the round is over (a timer request treats it as idle, not as a conflict)
+  if (expired.already) return { skipped: true, already: true }
   return expired.won ? { error: UNO_TIMES_UP_ERROR } : { skipped: true }
 }
 
@@ -1999,6 +2005,10 @@ export async function processUnoPlay(
     if (missed) await writeHand(supabase, gameId, missed.playerId, missed.hand)
   }
 
+  // The mover's folded stats land BEFORE any knockout: a knockout credits the mover's row (uno_hs_knockouts) on top of
+  // them, so writing them afterwards would erase that credit.
+  await writeUnoStats(supabase, gameId, playerId, moverStats)
+
   // Mercy: a 0-rotation can hand a seat 25+ cards. Attribute to whoever played the 0.
   if (rules.mode === 'no_mercy' && isZero && rotatedWrites) {
     for (const w of rotatedWrites) {
@@ -2017,8 +2027,6 @@ export async function processUnoPlay(
       }
     }
   }
-
-  await writeUnoStats(supabase, gameId, playerId, moverStats)
 
   // (a play that ends the round was finished above, in one transaction)
   if (wentOut) {
@@ -2784,8 +2792,8 @@ export async function processUnoChoose(
       timerSeconds,
       session.updated_at
     )
-    if (persisted.error) return { error: persisted.error }
-    if (persisted.won) await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
+    if (!persisted.won) return persisted.error ? { error: persisted.error } : { skipped: true }
+    await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
     return {}
   }
 
@@ -2809,8 +2817,8 @@ export async function processUnoChoose(
       timerSeconds,
       session.updated_at
     )
-    if (persisted.error) return { error: persisted.error }
-    if (persisted.won) await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
+    if (!persisted.won) return persisted.error ? { error: persisted.error } : { skipped: true }
+    await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
     return {}
   }
 
@@ -2835,9 +2843,8 @@ export async function processUnoChoose(
         timerSeconds,
         session.updated_at
       )
-      if (persisted.error) return { error: persisted.error }
-      if (persisted.won)
-        await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
+      if (!persisted.won) return persisted.error ? { error: persisted.error } : { skipped: true }
+      await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
       return {}
     }
     // Stacking (or challenge disabled): the penalty passes to the next player, who may stack
@@ -2867,8 +2874,8 @@ export async function processUnoChoose(
       timerSeconds,
       session.updated_at
     )
-    if (persisted.error) return { error: persisted.error }
-    if (persisted.won) await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
+    if (!persisted.won) return persisted.error ? { error: persisted.error } : { skipped: true }
+    await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
     return {}
   }
 
@@ -2888,8 +2895,8 @@ export async function processUnoChoose(
     timerSeconds,
     session.updated_at
   )
-  if (persisted.error) return { error: persisted.error }
-  if (persisted.won) await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
+  if (!persisted.won) return persisted.error ? { error: persisted.error } : { skipped: true }
+  await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
   return {}
 }
 
@@ -3032,54 +3039,26 @@ async function processUnoColorRouletteReveal(
   // unrelated draws would silently earn either trophy on a mid-round roulette.
   const priorReveals = session.color_roulette_reveals ?? 0
   const revealCount = priorReveals + 1
+  // The caster is whoever played the Wild Colour Roulette (credited with the reveal count and any knockout).
+  const casterId = session.last_play_player_id ?? null
 
+  let patch: Partial<UnoSession>
   if (!matched) {
     // Keep revealing — same seat, same phase; the card lands in the hand and the player
     // clicks Draw again for the next reveal.
-    const persisted = await persistSession(
-      supabase,
-      gameId,
-      {
-        draw_pile: pile,
-        discard_pile: discard,
-        color_roulette_reveals: revealCount,
-        status_message: `${playerName(playerNames, playerId)} revealed a ${cardLabel(card)} — still hunting ${UNO_COLOR_LABELS[color]}`,
-      },
-      timerSeconds,
-      session.updated_at
-    )
-    if (!persisted.won) return persisted.error ? { error: persisted.error } : { skipped: true }
-    await writeHand(supabase, gameId, playerId, targetHand)
-
-    // A long unlucky reveal streak can push the target past 25 mid-roulette — same Mercy
-    // check as the match branch. Attribution: the Colour Roulette caster.
-    if (rules.mode === 'no_mercy' && targetHand.length >= UNO_MERCY_HAND_LIMIT) {
-      const casterId = session.last_play_player_id ?? null
-      const knockout = await applyMercyKnockout(
-        supabase,
-        gameId,
-        playerId,
-        targetHand.length,
-        playerNames,
-        rules.noMercyWin,
-        casterId
-      )
-      if (knockout.error) return knockout
+    patch = {
+      draw_pile: pile,
+      discard_pile: discard,
+      color_roulette_reveals: revealCount,
+      status_message: `${playerName(playerNames, playerId)} revealed a ${cardLabel(card)} — still hunting ${UNO_COLOR_LABELS[color]}`,
     }
-    return {}
-  }
-
-  // Match: resolve the roulette. Card lands in hand, required_color persists (the next
-  // player must match this colour on their normal turn), turn advances.
-  const direction = session.direction < 0 ? -1 : 1
-  const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
-  const nextPlayerId = session.turn_order[nextIndex]
-  const status = `${playerName(playerNames, playerId)} hit ${UNO_COLOR_LABELS[color]} — ${playerName(playerNames, nextPlayerId)}'s turn`
-
-  const persisted = await persistSession(
-    supabase,
-    gameId,
-    {
+  } else {
+    // Match: resolve the roulette. Card lands in hand, required_color persists (the next
+    // player must match this colour on their normal turn), turn advances.
+    const direction = session.direction < 0 ? -1 : 1
+    const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
+    const nextPlayerId = session.turn_order[nextIndex]
+    patch = {
       draw_pile: pile,
       discard_pile: discard,
       pending_wild: null,
@@ -3087,27 +3066,67 @@ async function processUnoColorRouletteReveal(
       color_roulette_reveals: null,
       phase: 'playing',
       current_turn_index: nextIndex,
-      status_message: status,
-    },
-    timerSeconds,
-    session.updated_at
-  )
+      status_message: `${playerName(playerNames, playerId)} hit ${UNO_COLOR_LABELS[color]} — ${playerName(playerNames, nextPlayerId)}'s turn`,
+    }
+  }
+  // the caster's running max reveal count lands only with a match (the reveal that resolves the roulette)
+  const casterRevealStats = (): Record<string, number> | null => {
+    if (!matched || revealCount <= 0 || !casterId || casterId === playerId) return null
+    const stats = { ...currentUnoStats(hands, casterId) }
+    bumpMaxU(stats, 'uno_hs_max_roulette_dealt', revealCount)
+    return stats
+  }
+
+  // Mercy: a reveal can push the target past the knockout limit (a long unlucky streak mid-roulette, or the matching card).
+  const mercyKnockout = rules.mode === 'no_mercy' && targetHand.length >= UNO_MERCY_HAND_LIMIT
+  // A reveal whose knockout ENDS the round is ONE finish that carries the reveal itself (the card, the turn handover, the
+  // Roulette close, the zeroed hand, the caster's stats and knockout credit): if the finish fails or loses its claim,
+  // nothing of the reveal was written, so the target's own retry replays it. Writing the reveal first and the knockout
+  // after would leave a target who cannot retry (the turn moved on, or the reveal consumed) in a round that never ends.
+  if (mercyKnockout && !((session.eliminated_player_ids as string[] | null) ?? []).includes(playerId)) {
+    const outcome = mercyKnockoutOutcome(session, playerId, rules.noMercyWin)
+    if (outcome.endsRound) {
+      const note = `${playerName(playerNames, playerId)} hit ${targetHand.length} cards — knocked out (High Stakes 25-card limit)`
+      const end = mercyKnockoutEnd(session, outcome.standing, note, playerNames)
+      const writes: UnoHandWrite[] = [{ player_id: playerId, cards: [] }]
+      // the caster is credited with the knockout it caused; a seat without a hand row (it left) takes no stats write
+      if (casterId && casterId !== playerId && hands.some((h) => h.player_id === casterId)) {
+        const stats = casterRevealStats() ?? { ...currentUnoStats(hands, casterId) }
+        writes.push({ player_id: casterId, stats: { ...stats, uno_hs_knockouts: (stats.uno_hs_knockouts ?? 0) + 1 } })
+      }
+      const ended = await finishUnoRound(supabase, gameId, session, {
+        patch: {
+          ...patch,
+          eliminated_player_ids: outcome.nextEliminated,
+          draw_pile: shuffle([...pile, ...targetHand]),
+          winner_player_id: end.winnerId,
+          status_message: end.statusMessage,
+        },
+        hands: writes,
+        series: seriesAward(
+          end.winnerId,
+          withHandWrites(hands, [{ player_id: playerId, cards: [] }]),
+          outcome.nextEliminated.length,
+          session
+        ),
+        spectatorIds: [playerId],
+      })
+      return finishOutcome(ended)
+    }
+  }
+
+  const persisted = await persistSession(supabase, gameId, patch, timerSeconds, session.updated_at)
   if (!persisted.won) return persisted.error ? { error: persisted.error } : { skipped: true }
   await writeHand(supabase, gameId, playerId, targetHand)
 
-  // High Stakes — record the largest single roulette reveal count on the CASTER's row
-  // (last_play_player_id captured whoever played the Wild Colour Roulette). unoFacts turns
+  // High Stakes — record the largest single roulette reveal count on the CASTER's row. unoFacts turns
   // this into Roulette Master (>=5) and Roulette Executioner (>=8).
-  const casterId = session.last_play_player_id ?? null
-  if (revealCount > 0 && casterId && casterId !== playerId) {
-    const casterStats = { ...currentUnoStats(hands, casterId) }
-    bumpMaxU(casterStats, 'uno_hs_max_roulette_dealt', revealCount)
-    await writeUnoStats(supabase, gameId, casterId, casterStats)
-  }
+  const casterStats = casterRevealStats()
+  if (casterId && casterStats) await writeUnoStats(supabase, gameId, casterId, casterStats)
 
-  // Mercy: revealing a huge stack of cards can push the target past the knockout limit.
-  // Attribution: the Colour Roulette caster (whoever played the wild that queued this phase).
-  if (rules.mode === 'no_mercy' && targetHand.length >= UNO_MERCY_HAND_LIMIT) {
+  // Mercy knockout that does not end the round (or one that is already recorded). Attribution: the Colour Roulette caster.
+  // (A knockout that ends the round was finished above together with the reveal.)
+  if (mercyKnockout) {
     const knockout = await applyMercyKnockout(
       supabase,
       gameId,
@@ -3493,8 +3512,16 @@ async function expireUnoTurn(
   if (!currentId) return { error: 'No current player' }
 
   // A delegated move that found the game timer expired ended the round itself: for a turn expiry that is success.
-  const settle = (result: { error?: string; skipped?: boolean }): { error?: string; skipped?: boolean } =>
-    result.error === UNO_TIMES_UP_ERROR ? {} : result
+  // A delegated move that found the round already finished by another finisher is idle (not a lost claim).
+  const settle = (result: {
+    error?: string
+    skipped?: boolean
+    already?: boolean
+  }): { error?: string; skipped?: boolean; idle?: boolean } => {
+    if (result.error === UNO_TIMES_UP_ERROR) return {}
+    if (result.already) return { skipped: true, idle: true }
+    return result
+  }
 
   const hand = handForPlayer(hands, currentId)
   if (hand.length === 0) {
