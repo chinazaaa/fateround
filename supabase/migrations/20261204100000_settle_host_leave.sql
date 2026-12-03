@@ -502,7 +502,11 @@ begin
     if v_participant_id is not null then
       delete from public.participants where id = v_participant_id and game_id = upper(p_game_id);
     else
-      delete from public.participants where id = any (coalesce(v_name_ids, '{}'::uuid[]));
+      -- Re-checked at the delete: a claim linking one of these rows to another seat takes no games lock, so it can commit after the
+      -- selection above (this statement's fresh snapshot sees it; one racing the delete fails its foreign-key check).
+      delete from public.participants pt
+        where pt.id = any (coalesce(v_name_ids, '{}'::uuid[]))
+          and not exists (select 1 from public.players pl where pl.participant_id = pt.id);
     end if;
   end if;
   -- A leaving HOST whose successor was locked above hands over in THIS transaction (the locked successor cannot sit out before

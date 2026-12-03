@@ -432,9 +432,9 @@ select pg_temp.assert_eq('16 end_game_if_host_alone: the only other human has le
 -- 17. The same-name participants a removal counts are LOCKED by that statement and are the rows deleted.
 select pg_temp.assert_eq('17 remove_player_if_game_open locks the counted participants',
   pg_get_functiondef('public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean)'::regprocedure) ~* 'pt\.name = p_participant_name[^;]*for update', true);
-select pg_temp.assert_eq('17 it deletes exactly the locked rows, never by name again',
+select pg_temp.assert_eq('17 it deletes exactly the locked rows that no seat references at the delete, never by name again',
   (select count(*) from pg_proc where proname = 'remove_player_if_game_open' and pronamespace = 'public'::regnamespace
-     and pg_get_functiondef(oid) ~* 'delete from public.participants where id = any \(coalesce\(v_name_ids'
+     and pg_get_functiondef(oid) ~* 'delete from public.participants pt\s+where pt.id = any \(coalesce\(v_name_ids[^;]*and not exists \(select 1 from public.players pl where pl.participant_id = pt.id\)'
      and pg_get_functiondef(oid) !~* 'delete from public.participants where game_id = [^;]* and name = '), 1::bigint);
 
 -- The finish transaction records the bookkeeping marker, bound to its own finished_at, for EVERY finish path (the route resumes

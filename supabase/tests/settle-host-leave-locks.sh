@@ -51,6 +51,12 @@ set -euo pipefail
 
 DB="${DB:-postgresql://postgres:postgres@127.0.0.1:54322/postgres}"
 psqlq() { psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
+# A worker session: its name is set IN the session (not through PGAPPNAME, which an application_name in $DB would override), so the
+# waits and the exit cleanup that find it by name keep working with any connection string. The extra -c runs first, before any lock.
+worker() { # name, then psql arguments
+  local name="$1"; shift
+  psql "$DB" -c "set application_name = '$APP-$name'" "$@"
+}
 
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
 APP="shl-$RUN"
@@ -91,7 +97,7 @@ wait_blocked() { # description, waiter app suffix, blocker app suffix
 }
 
 start_gate() {
-  PGAPPNAME="$APP-gate" psql "$DB" -X -q -c "select pg_advisory_lock($GATE); select pg_sleep(120)" >/dev/null 2>&1 &
+  worker "gate" -X -q -c "select pg_advisory_lock($GATE); select pg_sleep(120)" >/dev/null 2>&1 &
   GATE_PID=$!
   # THIS run's own holder (matched by its application name), not just "somebody holds the key": another run that happens to
   # derive the same advisory key must not make this check pass while this run's holder is still queued behind it.
@@ -109,7 +115,7 @@ insert into public.players (id, game_id, name) values ('$HOST', '$GA', 'Host');
 update public.games set host_player_id = '$HOST' where id = '$GA';
 SQL
 start_gate
-PGAPPNAME="$APP-join" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+worker "join" -v ON_ERROR_STOP=1 -X -q -c "
   begin;
   select 1 from public.games where id = '$GA' for key share;
   select pg_advisory_xact_lock($GATE);
@@ -118,7 +124,7 @@ PGAPPNAME="$APP-join" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
 JOIN_PID=$!
 wait_for "join holds its KEY SHARE (FOR UPDATE conflicts with it, FOR NO KEY UPDATE would not)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-join' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_A="$OUT_DIR/out_a"
-PGAPPNAME="$APP-end" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.end_game_if_host_alone('$GA', '$HOST', null, 1, false)->>'status'" >"$OUT_A" 2>&1 &
+worker "end" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.end_game_if_host_alone('$GA', '$HOST', null, 1, false)->>'status'" >"$OUT_A" 2>&1 &
 END_PID=$!
 wait_blocked "end_game_if_host_alone waits on the join" end join
 [ "$(psqlq -c "select status from public.games where id = '$GA'")" = "waiting" ] || fail "the lobby was finished while a join was in flight"
@@ -136,14 +142,14 @@ insert into public.players (id, game_id, name, joined_at) values ('$OTHER', '$GB
 SQL
 start_gate
 OUT_S="$OUT_DIR/out_s"
-PGAPPNAME="$APP-settle" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+worker "settle" -v ON_ERROR_STOP=1 -X -q -c "
   begin;
   select public.settle_host_leave('$GB', '$GONE', null, null, 1, false);
   select pg_advisory_xact_lock($GATE);
   commit;" >"$OUT_S" 2>&1 &
 SETTLE_PID=$!
 wait_for "settle holds its locks" "select exists (select 1 from pg_stat_activity where application_name = '$APP-settle' and wait_event_type = 'Lock' and wait_event = 'advisory')"
-PGAPPNAME="$APP-del" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "delete from public.players where id = '$OTHER'" >/dev/null 2>&1 &
+worker "del" -v ON_ERROR_STOP=1 -X -q -c "delete from public.players where id = '$OTHER'" >/dev/null 2>&1 &
 DEL_PID=$!
 wait_blocked "the nominee's DELETE waits for the nomination" del settle
 open_gate
@@ -160,14 +166,14 @@ insert into public.players (id, game_id, name, joined_at) values ('$OTHER2', '$G
 SQL
 start_gate
 OUT_S2="$OUT_DIR/out_s2"
-PGAPPNAME="$APP-settle2" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+worker "settle2" -v ON_ERROR_STOP=1 -X -q -c "
   begin;
   select public.settle_host_leave('$GC', '$GONE', null, null, 1, false);
   select pg_advisory_xact_lock($GATE);
   commit;" >"$OUT_S2" 2>&1 &
 SETTLE2_PID=$!
 wait_for "settle holds its locks (case C)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-settle2' and wait_event_type = 'Lock' and wait_event = 'advisory')"
-PGAPPNAME="$APP-flag" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "update public.players set spectator = true where id = '$OTHER2'" >/dev/null 2>&1 &
+worker "flag" -v ON_ERROR_STOP=1 -X -q -c "update public.players set spectator = true where id = '$OTHER2'" >/dev/null 2>&1 &
 FLAG_PID=$!
 wait_blocked "the spectator-flag UPDATE waits for the nomination" flag settle2
 [ "$(psqlq -c "select spectator from public.players where id = '$OTHER2'")" = "f" ] || fail "case C: the flag changed while the nomination was in flight"
@@ -183,7 +189,7 @@ insert into public.games (id, title, host_token, game_type, status) values ('$GD
 insert into public.players (id, game_id, name) values ('$SEATED', '$GD', 'Seated');
 SQL
 start_gate
-PGAPPNAME="$APP-finish" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+worker "finish" -v ON_ERROR_STOP=1 -X -q -c "
   begin;
   update public.games set status = 'finished', finished_at = now() where id = '$GD';
   select pg_advisory_xact_lock($GATE);
@@ -191,7 +197,7 @@ PGAPPNAME="$APP-finish" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
 FINISH_PID=$!
 wait_for "the finish holds its uncommitted update" "select exists (select 1 from pg_stat_activity where application_name = '$APP-finish' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_R="$OUT_DIR/out_r"
-PGAPPNAME="$APP-remove" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GD', '$SEATED')->>'status'" >"$OUT_R" 2>&1 &
+worker "remove" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GD', '$SEATED')->>'status'" >"$OUT_R" 2>&1 &
 REMOVE_PID=$!
 wait_blocked "the removal waits for the finish" remove finish
 [ "$(psqlq -c "select count(*) from public.players where id = '$SEATED'")" = "1" ] || fail "case D: the seat was deleted while a finish was in flight"
@@ -211,14 +217,14 @@ update public.games set pending_host_player_id = '$NOMINEE' where id = '$GE';
 SQL
 start_gate
 OUT_E="$OUT_DIR/out_e"
-PGAPPNAME="$APP-settle3" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "
+worker "settle3" -v ON_ERROR_STOP=1 -X -q -t -A -c "
   begin;
   select public.settle_host_leave('$GE', '$GONE', null, null, 1, false)->>'status';
   select pg_advisory_xact_lock($GATE);
   commit;" >"$OUT_E" 2>&1 &
 SETTLE3_PID=$!
 wait_for "settle holds its locks (case E)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-settle3' and wait_event_type = 'Lock' and wait_event = 'advisory')"
-PGAPPNAME="$APP-flag2" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "update public.players set spectator = true where id = '$NOMINEE'" >/dev/null 2>&1 &
+worker "flag2" -v ON_ERROR_STOP=1 -X -q -c "update public.players set spectator = true where id = '$NOMINEE'" >/dev/null 2>&1 &
 FLAG2_PID=$!
 wait_blocked "the spectator update of the nominee waits for the settlement" flag2 settle3
 [ "$(psqlq -c "select spectator from public.players where id = '$NOMINEE'")" = "f" ] || fail "case E: the nominee's flag changed while the settlement was in flight"
@@ -239,7 +245,7 @@ start_gate
 # A join in flight holds exactly the KEY SHARE its foreign key takes on the games row; it is taken explicitly here because
 # the lobby's AFTER INSERT trigger (players_touch_game_activity) would otherwise also take a NO KEY UPDATE lock, which
 # would hide whether the host-leave lock itself conflicts. The joiner appears (and commits) only after the gate opens.
-PGAPPNAME="$APP-joink" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+worker "joink" -v ON_ERROR_STOP=1 -X -q -c "
   begin;
   select 1 from public.games where id = '$GK' for key share;
   select pg_advisory_xact_lock($GATE);
@@ -248,7 +254,7 @@ PGAPPNAME="$APP-joink" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
 JOINK_PID=$!
 wait_for "the join holds its KEY SHARE (case K)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-joink' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_K="$OUT_DIR/out_k"
-PGAPPNAME="$APP-hostleave" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GK', '$HOSTK', p_host_leave => true, p_sessions_played => 1)->>'status'" >"$OUT_K" 2>&1 &
+worker "hostleave" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GK', '$HOSTK', p_host_leave => true, p_sessions_played => 1)->>'status'" >"$OUT_K" 2>&1 &
 HOSTLEAVE_PID=$!
 wait_blocked "the host leave waits for the join (the games row lock)" hostleave joink
 open_gate
@@ -268,7 +274,7 @@ psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('$GL', 'lock test L', 'tok-$RUN-l', 'uno', 'waiting');
 SQL
 start_gate
-PGAPPNAME="$APP-finl" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+worker "finl" -v ON_ERROR_STOP=1 -X -q -c "
   begin;
   update public.games set status = 'finished', result_reason = 'host_ended', finished_at = clock_timestamp() where id = '$GL';
   select pg_advisory_xact_lock($GATE);
@@ -276,7 +282,7 @@ PGAPPNAME="$APP-finl" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
 FINL_PID=$!
 wait_for "the finish holds its uncommitted update (case L)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-finl' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_L="$OUT_DIR/out_l"
-PGAPPNAME="$APP-joinl" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "insert into public.players (id, game_id, name) values ('$JOINERL', '$GL', 'Joiner')" >"$OUT_L" 2>&1 &
+worker "joinl" -v ON_ERROR_STOP=1 -X -q -c "insert into public.players (id, game_id, name) values ('$JOINERL', '$GL', 'Joiner')" >"$OUT_L" 2>&1 &
 JOINL_PID=$!
 wait_blocked "the join waits for the finish (the games row lock)" joinl finl
 open_gate
@@ -298,14 +304,14 @@ insert into public.players (id, game_id, name) values ('$seat', '$g', 'Dup');
 insert into public.participants (game_id, name) values ('$g', 'Dup');
 SQL
   start_gate
-  PGAPPNAME="$APP-ins$c" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+  worker "ins$c" -v ON_ERROR_STOP=1 -X -q -c "
     begin;
     insert into public.participants (game_id, name) values ('$g', 'Dup');
     select pg_advisory_xact_lock($GATE);
     commit;" >/dev/null 2>&1 &
   local ins_pid=$!
   wait_for "the insert holds its uncommitted participant (case $c)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-ins$c' and wait_event_type = 'Lock' and wait_event = 'advisory')"
-  PGAPPNAME="$APP-rm$c" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "$call" >"$out" 2>&1 &
+  worker "rm$c" -v ON_ERROR_STOP=1 -X -q -t -A -c "$call" >"$out" 2>&1 &
   local rm_pid=$!
   wait_blocked "the removal waits for the participant insert (the games row lock, case $c)" "rm$c" "ins$c"
   open_gate
@@ -324,7 +330,7 @@ insert into public.players (id, game_id, name, joined_at) values ('$SHOST', '$GS
 update public.games set host_player_id = '$SHOST' where id = '$GS';
 SQL
 start_gate
-PGAPPNAME="$APP-spec" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
+worker "spec" -v ON_ERROR_STOP=1 -X -q -c "
   begin;
   update public.players set spectator = true where id = '$SSUCC';
   select pg_advisory_xact_lock($GATE);
@@ -332,7 +338,7 @@ PGAPPNAME="$APP-spec" psql "$DB" -v ON_ERROR_STOP=1 -X -q -c "
 SPEC_PID=$!
 wait_for "the spectate holds its uncommitted update (case S)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-spec' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_S="$OUT_DIR/out_s"
-PGAPPNAME="$APP-hostleave" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GS', '$SHOST', p_host_leave => true, p_sessions_played => (select sessions_played from public.games where id = '$GS'))->>'status'" >"$OUT_S" 2>&1 &
+worker "hostleave" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GS', '$SHOST', p_host_leave => true, p_sessions_played => (select sessions_played from public.games where id = '$GS'))->>'status'" >"$OUT_S" 2>&1 &
 HL_PID=$!
 wait_blocked "the host leave waits for the successor's spectate update (the successor lock)" hostleave spec
 open_gate

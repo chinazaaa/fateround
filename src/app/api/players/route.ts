@@ -1238,7 +1238,12 @@ export async function POST(req: NextRequest) {
       .single()
 
     if (playerError) {
-      await getSupabaseAdmin().from('participants').delete().eq('id', participant.id)
+      // A rejection is clean only once the seatless participant is gone: report the cleanup failure instead (and name the orphan).
+      const { error: cleanupError } = await getSupabaseAdmin().from('participants').delete().eq('id', participant.id)
+      if (cleanupError) {
+        console.error(`players: participant ${participant.id} is orphaned after a refused seat insert`, cleanupError)
+        return NextResponse.json({ error: internalErrorMessage('players', cleanupError) }, { status: 500 })
+      }
       return playerInsertFailure(playerError)
     }
 
@@ -1456,7 +1461,12 @@ export async function POST(req: NextRequest) {
       .single()
 
     if (playerError) {
-      await getSupabaseAdmin().from('participants').delete().eq('id', participant.id)
+      // A rejection is clean only once the seatless participant is gone: report the cleanup failure instead (and name the orphan).
+      const { error: cleanupError } = await getSupabaseAdmin().from('participants').delete().eq('id', participant.id)
+      if (cleanupError) {
+        console.error(`players: participant ${participant.id} is orphaned after a refused seat insert`, cleanupError)
+        return NextResponse.json({ error: internalErrorMessage('players', cleanupError) }, { status: 500 })
+      }
       return playerInsertFailure(playerError)
     }
 
@@ -1860,7 +1870,28 @@ export async function DELETE(req: NextRequest) {
   const res = await removePlayer(req, ctx)
   if (!ctx.handoff) return res
   const settled = await settleHostLeave(ctx.handoff, res.status < 400)
-  if (settled === 'ok') return res
+  if (settled === 'ok') {
+    // A Codewords removal whose response was lost reports a 500 although its transaction (seat delete plus handoff) can have
+    // committed; the handoff above then settled as an already-complete one. The leaver's resume token no longer resolves
+    // once the seat is gone, so read the seat back instead of inviting a retry nothing can honour.
+    if (res.status >= 500 && isCodewordsGame(parseGameType(ctx.handoff.gameType))) {
+      const seatNow = await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId)
+      if (seatNow === 'absent') {
+        // The board read repairs a team left without a spymaster or operatives (repairBrokenCodewordsRoster).
+        return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
+      }
+      if (seatNow === 'unknown') {
+        return NextResponse.json(
+          {
+            error:
+              'Leaving the game may or may not have completed (your seat could not be checked). Repeating the leave may not work.',
+          },
+          { status: 500 }
+        )
+      }
+    }
+    return res
+  }
   if (res.status >= 400) {
     // The removal's own failure is what the caller sees. If it had ALREADY deleted the seat (Codewords deletes the seat,
     // then its team reconcile can fail), the handoff is unresolved too, and the response says so alongside the original
@@ -2229,13 +2260,19 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
   // only finish its retained-seat cleanup may act on. A request that observed none cleans up nothing.
   let observedFinishedAt: string | null = null
   if (!hostToken) {
-    const { data: gameRow } = await getSupabaseAdmin()
+    const { data: gameRow, error: gameRowError } = await getSupabaseAdmin()
       .from('games')
       .select(
         'status, game_type, host_player_id, host_user_id, pending_host_player_id, session_started_at, sessions_played, finished_at'
       )
       .eq('id', id)
       .maybeSingle()
+    // Whether this seat is the host's cannot be told without this read, and every removal path below would delete it
+    // blind (a waiting Chess host's lobby fallback included, with nobody left to nominate): fail before deleting anything.
+    if (gameRowError) {
+      console.error('players: host state read failed before a leave', gameRowError)
+      return NextResponse.json({ error: 'Could not read the game — try again' }, { status: 503 })
+    }
     // This read is newer than the one that authorised the leave: a finish that landed in between must be seen.
     // (Whatever it says: a Codewords room reopened by Play Again in between must take the removal path, not the retained one.)
     if (gameRow?.status) (game as { status?: string }).status = gameRow.status

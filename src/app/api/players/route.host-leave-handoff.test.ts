@@ -92,6 +92,10 @@ let failPlayerDelete = false
 let playerDeleteLosesResponse = false
 /** Reading the players table fails (the read-back after an ambiguous delete cannot tell what happened). */
 let failPlayersRead = false
+/** The guarded removal answers an error that deleted nothing; 'unreadable' also makes the seat read-back fail afterwards. */
+let removalRejected: 'present' | 'unreadable' | null = null
+/** The games read that captures the leaver's host state (before any removal) fails. */
+let failHostStateRead = false
 /** The games read that captures the Word Rush session identity before the roster change fails. */
 let failGamesSessionRead = false
 /** Runs right after a players delete committed (and its ON DELETE SET NULL ran): e.g. a claim lands. */
@@ -174,6 +178,9 @@ function builder(table: string) {
       return { data: rows.map((r) => ({ ...r })), error: null }
     }
     if (table === 'players' && failPlayersRead) return { data: null, error: { message: 'read failed' } }
+    if (table === 'games' && failHostStateRead && selectedCols?.includes('host_player_id, host_user_id')) {
+      return { data: null, error: { message: 'read failed' } }
+    }
     if (table === 'games' && failGamesSessionRead && selectedCols === 'session_started_at, sessions_played') {
       return { data: null, error: { message: 'read failed' } }
     }
@@ -265,9 +272,8 @@ const FINISHED_AT = '2026-05-05T05:05:05.000Z'
 let inTxnSettles: SettleArgs[] = []
 /**
  * Whether the removal's answer carries the settlement that committed with the seat deletion (the real function always does for
- * a nominated / settled handoff). Unset: on for Codewords (its guarded removal acknowledges, as in production), off for the
- * other games, whose tests mostly exercise the route's OWN settlement (the paths whose first answer was lost, or that did not
- * settle); the tests that pin the in-transaction answer turn it on. `false` is the transport-loss case (a lost acknowledgement).
+ * a nominated / settled handoff). Unset: on, for every game. `false` is the lost-acknowledgement case (an older function or a
+ * response that never arrived): the route then settles itself, and only tests of that path opt in.
  */
 let answerWithHandoff: boolean | null = null
 /** A player recorded as a leaver of the game's Word Rush session: seated, but never a successor or a reason to continue. */
@@ -435,6 +441,11 @@ async function rpc(name: string, args: Record<string, unknown>) {
       p_participant_name?: string
     }
     removeArgs.push(a)
+    // The removal is rejected with an error that left the seat alone (and, for 'unreadable', later reads of the seat fail).
+    if (removalRejected) {
+      if (removalRejected === 'unreadable') failPlayersRead = true
+      return { data: null, error: { message: 'removal failed' } }
+    }
     const g = tables.games.find((x) => x.id === a.p_game_id.toUpperCase())
     if (!g) return { data: { status: 'game_missing' }, error: null }
     // A host leave of ANOTHER generation changes nothing (the SQL rejects it before touching anything).
@@ -518,10 +529,9 @@ async function rpc(name: string, args: Record<string, unknown>) {
     if (deleteCommitsButErrors) return { data: null, error: { message: 'response lost' } }
     // The real function answers with the settlement that committed WITH the seat deletion (nominated / settled only).
     const settledStatus = (inTxnResult as { status?: string } | null)?.status
-    // The real function always acknowledges a handoff it committed. `answerWithHandoff = false` scripts the exception: a lost
-    // acknowledgement / an older database function, after which the caller settles itself. (Left unset, the guarded Codewords
-    // removal acknowledges, as it does in production; the other games' tests opt in.)
-    const acknowledges = answerWithHandoff ?? g.game_type === 'codewords'
+    // The real function always acknowledges a handoff it committed, whatever the game. `answerWithHandoff = false` scripts the
+    // exception: a lost acknowledgement / an older database function, after which the caller settles itself.
+    const acknowledges = answerWithHandoff ?? true
     if (acknowledges && (settledStatus === 'nominated' || settledStatus === 'settled')) {
       return { data: { status: 'deleted', handoff_settled: true, handoff: inTxnResult }, error: null }
     }
@@ -660,6 +670,8 @@ beforeEach(() => {
   participantDeletes = []
   playerDeleteLosesResponse = false
   failPlayersRead = false
+  failHostStateRead = false
+  removalRejected = null
   rummy.result = { error: null }
   rummy.commits = false
   failGamesSessionRead = false
@@ -752,6 +764,7 @@ describe('DELETE /api/players: what the leave captures and hands to the database
     '%s: a leave with a successor succeeds with exactly one settle call, tracked only for Word Rush',
     async (type) => {
       setup(type)
+      answerWithHandoff = false
       const res = await leave()
       expect(res.status).toBe(200)
       expect(settleCalls).toHaveLength(1)
@@ -808,7 +821,9 @@ describe('DELETE /api/players: what the leave captures and hands to the database
     answerWithHandoff = false
     removal.reconcileError = 'cleanup failed'
     const res = await leave()
-    expect(res.status).toBe(500)
+    // The seat is gone and the handoff settled: only the team repair is pending, and a retry could not authenticate.
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
   })
@@ -1034,6 +1049,7 @@ describe('DELETE /api/players: the handoff commits WITH the guarded seat deletio
 
   it('without the handoff in the answer (a lost response, an older database function) the route settles itself', async () => {
     setup('trivia')
+    answerWithHandoff = false
     expect((await leave()).status).toBe(200)
     expect(settleCalls).toHaveLength(1)
   })
@@ -1118,6 +1134,7 @@ describe('DELETE /api/players: an older leave never finishes a REPLAYED session'
 
   it('a replay between the removal and the settlement: the new session is left alone (settled, not finished)', async () => {
     setup('trivia')
+    answerWithHandoff = false
     // A successor is seated through the removal (whose own transaction hands over to them); the replay lands right after it.
     afterPlayerDelete = () => Object.assign(tables.games[0], { sessions_played: 2 })
     const res = await leave()
@@ -1135,6 +1152,7 @@ describe('DELETE /api/players: an older leave never finishes a REPLAYED session'
 describe('DELETE /api/players: a finish observed by the settlement is cleaned up per generation', () => {
   it('a finish of the SAME generation (only session_started_at moved) is cleaned up even when the settlement merely observed it', async () => {
     setup('trivia')
+    answerWithHandoff = false
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
     // The first settle's answer was lost after it committed the finish: the retry only observes it.
     afterPlayerDelete = () =>
@@ -1157,6 +1175,7 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
 
   it("a finish that is replaced between the settlement and the cleanup (Play Again, then another host-ended finish) is not this leave's to clean up", async () => {
     setup('trivia')
+    answerWithHandoff = false
     tables.rounds = [{ id: 'new', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
     afterPlayerDelete = () =>
       Object.assign(tables.games[0], {
@@ -1176,6 +1195,7 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
 
   it('a finish of a REPLAYED generation is left to its own leave', async () => {
     setup('trivia')
+    answerWithHandoff = false
     tables.rounds = [{ id: 'later', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
     afterPlayerDelete = () =>
       Object.assign(tables.games[0], {
@@ -1192,6 +1212,7 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
 
   it('a stale nomination reports the changed session', async () => {
     setup('trivia')
+    answerWithHandoff = false
     afterPlayerDelete = () => Object.assign(tables.games[0], { status: 'active', sessions_played: 3 })
     await leave()
     // The removal's own transaction already nominated the successor; the route's settlement only reports the changed session.
@@ -1209,6 +1230,7 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
       // A successor stays seated through the guarded removal (so the removal deletes the host seat instead of finishing the
       // game) and leaves right after it: the settlement then sees the host seat absent and nobody left.
       setup('trivia')
+      answerWithHandoff = false
       beforeEndCheck = () => Object.assign(tables.games[0], change)
       afterPlayerDelete = () => {
         tables.players = tables.players.filter((p) => p.id === HOST_PID)
@@ -1552,10 +1574,26 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     answerWithHandoff = false
     removal.reconcileError = 'cleanup failed'
     const res = await leave()
-    expect(res.status).toBe(500)
-    const body = (await res.json()) as { error: string; handoff?: string }
-    expect(body.handoff).toBeUndefined()
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+  })
+
+  it('a Codewords removal error whose seat is still there keeps the error (a retry still works)', async () => {
+    setup('codewords')
+    removalRejected = 'present'
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(((await res.json()) as { error: string }).error).not.toMatch(/may or may not/)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+
+  it('a Codewords removal error whose seat cannot be read back is an uncertain outcome, not a clean error', async () => {
+    setup('codewords')
+    removalRejected = 'unreadable'
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(((await res.json()) as { error: string }).error).toMatch(/may or may not have completed/)
   })
 })
 
@@ -1759,6 +1797,24 @@ describe('DELETE /api/players: a forfeit cleanup whose delete response was lost'
   })
 })
 
+describe('DELETE /api/players: a leave whose host state cannot be read deletes nothing', () => {
+  it.each(['chess', 'trivia', 'codewords'])(
+    '%s: the host-state read fails, so the answer is a retryable error and no seat is removed or settled',
+    async (type) => {
+      setup(type, { status: 'waiting' })
+      failHostStateRead = true
+      const res = await leave()
+      expect(res.status).toBe(503)
+      expect(removeArgs).toEqual([])
+      expect(settleCalls).toHaveLength(0)
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      // The same leave goes through once the read works again.
+      failHostStateRead = false
+      expect((await leave()).status).toBe(200)
+    }
+  )
+})
+
 describe('DELETE /api/players: joiners mode removes the participant and the seat in ONE guarded database step', () => {
   it('passes the participant name to the same conditional removal, and deletes both', async () => {
     setup('trivia', { participant_mode: 'joiners' })
@@ -1774,12 +1830,15 @@ describe('DELETE /api/players: joiners mode removes the participant and the seat
 
   it('a finish that lands before the delete keeps BOTH rows and answers a retained leave', async () => {
     setup('trivia', { participant_mode: 'joiners' })
+    // An UNLINKED seat's participant (matched by name): an eager delete outside the guarded removal would take it.
+    tables.participants = [{ id: 'p-host', game_id: 'ABCD', name: 'Host' }]
     beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
     const res = await leave()
     expect(res.status).toBe(200)
     expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     expect(participantDeletes).toEqual([])
+    expect(tables.participants.map((r) => r.id)).toEqual(['p-host'])
   })
 
   it('other modes never pass a participant name', async () => {
