@@ -170,7 +170,10 @@ describe('awardRoomGamePoints: a failed lookup of a TRACKED finish is retried, n
 describe('a failed UNO standings read is never ranked as "the winner only" for a lease-owned award', () => {
   const num = (id: string, value: number) => ({ id, color: 'red', kind: 'number', value })
   type Answer = { data: unknown; error: { message: string } | null }
-  const world = (fail: 'uno_sessions' | 'uno_player_hands' | 'games.settings' | null, hands: unknown[] | null) => {
+  const world = (
+    fail: 'uno_sessions' | 'uno_player_hands' | 'games.settings' | 'players' | 'room_members' | null,
+    hands: unknown[] | null
+  ) => {
     const awards: unknown[] = []
     const answer = (table: string, cols?: string): Answer => {
       const failing =
@@ -287,4 +290,16 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
     )
     expect(points.mB).toBeGreaterThan(points.mA)
   })
+
+  it.each([
+    ['players', /players lookup failed/],
+    ['room_members', /room members lookup failed/],
+  ] as const)(
+    'a failed %s read under a lease throws and stamps nothing (an empty or partial award list must not close the game)',
+    async (fail, message) => {
+      const failed = world(fail, handRows)
+      await expect(awardRoomGamePoints(failed.client, 'g', 'lease-owner')).rejects.toThrow(message)
+      expect(failed.awards).toEqual([])
+    }
+  )
 })

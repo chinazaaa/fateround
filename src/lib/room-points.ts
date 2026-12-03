@@ -452,10 +452,16 @@ export async function awardRoomGamePoints(
 
   if (!game || game.status !== 'finished') return 'done'
 
-  const [{ data: players }, { data: members }] = await Promise.all([
+  const [{ data: players, error: playersError }, { data: members, error: membersError }] = await Promise.all([
     supabase.from('players').select('id, name, room_member_id, spectator').eq('game_id', id),
     supabase.from('room_members').select('id, display_name').eq('room_id', roomGame.room_id),
   ])
+  // A failed roster or member read must not become an empty / partial award list: the fenced award would stamp the game as
+  // awarded with nobody credited (and a retry would answer already_awarded). A lease owner throws, so the marker stays and
+  // the retry awards the points.
+  if (playersError && leaseOwner) throw new Error(`awardRoomGamePoints: players lookup failed: ${playersError.message}`)
+  if (membersError && leaseOwner)
+    throw new Error(`awardRoomGamePoints: room members lookup failed: ${membersError.message}`)
 
   const memberRows = members ?? []
   const playerToMember = new Map<string, string>()

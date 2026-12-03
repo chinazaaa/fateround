@@ -32,7 +32,7 @@ esac
 # Every run gets its OWN application names, advisory-lock gate, fixture game ids and player ids, and its cleanup only
 # touches those: a second run against the same database never terminates the first run's sessions or deletes its rows.
 RUN="$(printf '%04x' $((RANDOM % 65536)))"
-S="${RUN^^}" # game ids are upper-cased by the functions: the per-run suffix must already be upper case
+S="$(printf '%s' "$RUN" | tr 'a-f' 'A-F')" # game ids are upper-cased by the functions: the per-run suffix must already be upper case
 TMPD=""
 GATE=$((100000 + RANDOM))
 # Every database call is bounded: finite connect, statement and lock timeouts, so a conflicting lock held by some other

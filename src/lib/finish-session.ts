@@ -71,7 +71,10 @@ export async function callFinishRpc(
   }
   if (outcome.games_flipped) {
     const bookkeeping = await recoverFinishBookkeeping(supabase, gameId)
-    if (bookkeeping.error) internalErrorMessage(context, bookkeeping.error)
+    // internalErrorMessage LOGS (console.error) and returns the generic line; the finish itself stays a success and the retained
+    // marker is retried by the sweep, so the log is the only trace of a failed attempt: name the game in it.
+    if (bookkeeping.error)
+      internalErrorMessage(context, `finish bookkeeping for game ${gameId} failed: ${bookkeeping.error}`)
   }
   return outcome.status === 'finished' ? { won: true } : { won: false, already: true }
 }

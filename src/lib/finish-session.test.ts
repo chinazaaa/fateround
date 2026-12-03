@@ -76,7 +76,11 @@ describe('callFinishRpc', () => {
 
   it('a bookkeeping failure does not turn a landed finish into a failure', async () => {
     recover.mockResolvedValue({ state: 'error', error: 'x' })
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
     expect(await call({ data: { status: 'finished', games_flipped: true } })).toEqual({ won: true })
+    // the failed attempt is logged with the game it belongs to (the marker is retried by the sweep, so this is the only trace)
+    expect(logged).toHaveBeenCalledWith('[uno]', expect.stringContaining('finish bookkeeping for game G failed: x'))
+    logged.mockRestore()
   })
 })
 
