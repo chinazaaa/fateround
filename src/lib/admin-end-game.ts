@@ -105,6 +105,13 @@ export async function cleanupFinishedSession(
   return roundsError ?? wipeError
 }
 
+/** Two timestamptz renderings of the same instant (millisecond value and any sub-millisecond digits both equal). */
+function sameInstant(a: string, b: string): boolean {
+  const ms = (v: string) => Date.parse(v)
+  const micros = (v: string) => (/\.(\d+)/.exec(v)?.[1] ?? '').padEnd(6, '0').slice(3, 6)
+  return !Number.isNaN(ms(a)) && ms(a) === ms(b) && micros(a) === micros(b)
+}
+
 /**
  * Finish the leftovers of a host-left finish (see `end_game_if_host_alone` / `settle_host_leave`). Does nothing unless the game is
  * currently a finished session that was ended by a host leaving, and runs the shared cleanup (rounds and Codewords chat
@@ -114,7 +121,8 @@ export async function cleanupFinishedSession(
  */
 export async function completeHostLeftCleanup(
   supabase: SupabaseClient,
-  gameId: string
+  gameId: string,
+  expectedFinishedAt: string | null
 ): Promise<{ finished: boolean; error: string | null }> {
   const { data: game, error } = await supabase
     .from('games')
@@ -124,6 +132,11 @@ export async function completeHostLeftCleanup(
   if (error) return { finished: false, error: internalErrorMessage('admin-end-game', error) }
   if (game?.status !== 'finished') return { finished: false, error: null }
   if (game.result_reason !== 'host_ended' || !game.finished_at) return { finished: true, error: null }
+  // The locked row decides, not the caller's earlier read: only the finish this caller observed or committed is its to
+  // clean up. A Play Again followed by another host-ended finish in between is another session's, and the stale caller
+  // must not close its rounds or wipe its chat (the new finish's own request cleans up after it). No observed identity
+  // means nothing proves the finish is this caller's, so nothing is touched.
+  if (!expectedFinishedAt || !sameInstant(expectedFinishedAt, game.finished_at)) return { finished: true, error: null }
   return {
     finished: true,
     error: await cleanupFinishedSession(supabase, gameId, parseGameType(game.game_type), game.finished_at),

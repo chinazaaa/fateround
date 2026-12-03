@@ -535,8 +535,12 @@ select pg_temp.assert_eq('24 a hostless room: the next eligible player is nomina
 -- 25. end_game_if_host_alone names the finish it read when the game finished for another reason.
 select pg_temp.remk('STH', 'active');
 update public.games set host_player_id = pg_temp.late('STH'), status = 'finished', finished_at = '2030-03-03T00:00:00Z', result_reason = 'admin_ended' where id = 'STH';
-select pg_temp.assert_eq('25 another-reason finish: continue, with its finished_at and generation',
-  (select (r->>'status') || ':' || (r->>'finished_at')::timestamptz::text || ':' || (r->>'generation_matches') from (select public.end_game_if_host_alone('STH', pg_temp.late('STH'), null, (pg_temp.g('STH')).sessions_played, true) r) q),
-  'continue:2030-03-03 00:00:00+00:true');
+-- (finished_at is compared as a timestamptz, never as text: the text form follows the session time zone)
+select pg_temp.assert_eq('25 another-reason finish: continue, with its generation',
+  (select (r->>'status') || ':' || (r->>'generation_matches') from (select public.end_game_if_host_alone('STH', pg_temp.late('STH'), null, (pg_temp.g('STH')).sessions_played, true) r) q),
+  'continue:true');
+select pg_temp.assert_eq('25 another-reason finish: its own finished_at instant',
+  (select (r->>'finished_at')::timestamptz from (select public.end_game_if_host_alone('STH', pg_temp.late('STH'), null, (pg_temp.g('STH')).sessions_played, true) r) q),
+  '2030-03-03T00:00:00Z'::timestamptz);
 
 rollback;

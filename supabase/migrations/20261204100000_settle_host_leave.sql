@@ -474,7 +474,10 @@ begin
   -- participant_id is read before the delete; the name is only the fallback for a seat that has none. One transaction.
   if p_participant_name is not null then
     select participant_id into v_participant_id from public.players
-      where id = p_player_id and game_id = upper(p_game_id);
+      where id = p_player_id and game_id = upper(p_game_id)
+      -- locked: a concurrent claim that relinks the seat to another participant (it does not take the games lock) waits, so the
+      -- participant read here is the one the seat still has when it is deleted below (lock order: games, then this seat)
+      for update;
     -- A seat with no linked participant is matched by NAME only when that is unambiguous: two participants with the same
     -- name must never both go with one seat (and neither can be proven to be this seat's). Refuse BEFORE anything is
     -- deleted, so the seat delete is not committed either.

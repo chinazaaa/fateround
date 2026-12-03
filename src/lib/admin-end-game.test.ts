@@ -22,11 +22,11 @@ type Recorded = {
   gameUpdates: Array<Record<string, unknown>>
   /** Tables a session wipe deleted from. */
   deletes: string[]
-  /** The `created_at <=` bound of each wipe that has one. */
-  deleteBounds: string[]
+  /** The `[column, value]` `<=` bound of each wipe that has one (created_at). */
+  deleteBounds: Array<[string, string]>
   roundUpdates: number
-  /** `started_at <=` bounds of the round updates. */
-  roundBounds: string[]
+  /** `[column, value]` of each `<=` bound of the round updates (started_at). */
+  roundBounds: Array<[string, string]>
 }
 
 const FINISHED_AT = '2026-01-01T00:00:00.000Z'
@@ -46,7 +46,7 @@ function mockSupabase(
         const chain: Record<string, unknown> = {}
         chain.eq = () => chain
         chain.is = () => chain
-        chain.lte = (_col: string, v: string) => (recorded.roundBounds.push(v), chain)
+        chain.lte = (col: string, v: string) => (recorded.roundBounds.push([col, v]), chain)
         // Awaitable at any point in the chain — the rounds update ends on `.eq`, the
         // result_reason update ends on `.is`.
         chain.then = (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>
@@ -57,7 +57,7 @@ function mockSupabase(
         const chain: Record<string, unknown> = {}
         chain.eq = () => chain
         // Codewords chat has no session column: its wipe is bound in time to the finish (`created_at <=`).
-        chain.lte = (_col: string, v: string) => (recorded.deleteBounds.push(v), chain)
+        chain.lte = (col: string, v: string) => (recorded.deleteBounds.push([col, v]), chain)
         chain.then = (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => {
           recorded.deletes.push(table)
           return Promise.resolve({ error: opts.deleteError ?? null }).then(resolve, reject)
@@ -246,7 +246,7 @@ describe('cleanupFinishedSession — the one session-bound cleanup', () => {
     const { supabase, recorded } = mockSupabase()
     expect(await cleanupFinishedSession(supabase, 'G', 'two_truths', FINISHED_AT)).toBeNull()
     expect(recorded.roundUpdates).toBe(1)
-    expect(recorded.roundBounds).toEqual([FINISHED_AT])
+    expect(recorded.roundBounds).toEqual([['started_at', FINISHED_AT]])
     expect(revealFinishedTtlRounds).toHaveBeenCalledWith(supabase, 'G', FINISHED_AT)
   })
 
@@ -254,7 +254,7 @@ describe('cleanupFinishedSession — the one session-bound cleanup', () => {
     const { supabase, recorded } = mockSupabase()
     expect(await cleanupFinishedSession(supabase, 'G', 'codewords', FINISHED_AT)).toBeNull()
     expect(recorded.deletes).toEqual(['codewords_messages'])
-    expect(recorded.deleteBounds).toEqual([FINISHED_AT])
+    expect(recorded.deleteBounds).toEqual([['created_at', FINISHED_AT]])
   })
 
   it.each(['anonymous_messages', 'secret_message'])('%s: wipes the room messages and bans', async (gameType) => {
@@ -268,7 +268,7 @@ describe('cleanupFinishedSession — the one session-bound cleanup', () => {
     const error = await cleanupFinishedSession(supabase, 'G', 'codewords', FINISHED_AT)
     expect(error).toBeTruthy()
     expect(recorded.deletes).toEqual(['codewords_messages'])
-    expect(recorded.deleteBounds).toEqual([FINISHED_AT])
+    expect(recorded.deleteBounds).toEqual([['created_at', FINISHED_AT]])
   })
 
   it('wipes nothing for a game type that keeps no deletable session data', async () => {
@@ -302,24 +302,45 @@ describe('completeHostLeftCleanup — recovery bound to the finished session', (
 
   it('runs the shared cleanup bound to the session finished_at', async () => {
     const { supabase, recorded } = mockSupabase({ gameRow: FINISHED })
-    expect(await completeHostLeftCleanup(supabase, 'G')).toEqual({ finished: true, error: null })
-    expect(recorded.roundBounds).toEqual([FINISHED_AT])
+    expect(await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)).toEqual({ finished: true, error: null })
+    expect(recorded.roundBounds).toEqual([['started_at', FINISHED_AT]])
     expect(revealFinishedTtlRounds).toHaveBeenCalledTimes(1)
   })
 
   it('wipes the per-feature data of the finished session too (Codewords chat)', async () => {
     const { supabase, recorded } = mockSupabase({ gameRow: { ...FINISHED, game_type: 'codewords' } })
-    await completeHostLeftCleanup(supabase, 'G')
+    await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)
     expect(recorded.deletes).toEqual(['codewords_messages'])
-    expect(recorded.deleteBounds).toEqual([FINISHED_AT])
+    expect(recorded.deleteBounds).toEqual([['created_at', FINISHED_AT]])
   })
 
   it('reports a still-failing cleanup so the leave can be retried', async () => {
     revealFinishedTtlRounds.mockResolvedValue(false)
     const { supabase } = mockSupabase({ gameRow: FINISHED })
-    const result = await completeHostLeftCleanup(supabase, 'G')
+    const result = await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)
     expect(result.finished).toBe(true)
     expect(result.error).toBeTruthy()
+  })
+
+  it.each([
+    ['a later finish of the same game (Play Again, then another host-ended finish)', '2026-01-01T00:00:05.000Z'],
+    ['a finish a hundred microseconds later', '2026-01-01T00:00:00.000100Z'],
+    ['no observed finish at all', null],
+  ])('touches nothing when the finish on the row is not the one observed: %s', async (_name, expected) => {
+    const { supabase, recorded } = mockSupabase({
+      gameRow: { ...FINISHED, game_type: 'codewords' },
+    })
+    expect(await completeHostLeftCleanup(supabase, 'G', expected)).toEqual({ finished: true, error: null })
+    expect(recorded.roundUpdates).toBe(0)
+    expect(recorded.deletes).toEqual([])
+  })
+
+  it('runs for the matching finish whatever the timestamp rendering (Z or +00:00, microseconds kept)', async () => {
+    const { supabase, recorded } = mockSupabase({
+      gameRow: { ...FINISHED, game_type: 'codewords', finished_at: '2026-01-01T00:00:00.123456+00:00' },
+    })
+    await completeHostLeftCleanup(supabase, 'G', '2026-01-01T00:00:00.123456Z')
+    expect(recorded.deletes).toEqual(['codewords_messages'])
   })
 
   it.each([
@@ -328,7 +349,7 @@ describe('completeHostLeftCleanup — recovery bound to the finished session', (
     ['a finished game with no finished_at', { ...FINISHED, finished_at: null }, true],
   ])('touches nothing for %s', async (_name, gameRow, finished) => {
     const { supabase, recorded } = mockSupabase({ gameRow })
-    expect(await completeHostLeftCleanup(supabase, 'G')).toEqual({ finished, error: null })
+    expect(await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)).toEqual({ finished, error: null })
     expect(recorded.roundUpdates).toBe(0)
     expect(recorded.deletes).toEqual([])
     expect(revealFinishedTtlRounds).not.toHaveBeenCalled()

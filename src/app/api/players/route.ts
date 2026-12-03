@@ -2024,7 +2024,9 @@ async function settleHostLeave(
     // finished it.
     if (!foreign && outcome.finished_now && outcome.finished_at)
       await runHostLeftBookkeeping(admin, h, outcome.finished_at)
-    const cleanup = foreign ? { error: null } : await completeHostLeftCleanup(admin, h.gameId)
+    const cleanup = foreign
+      ? { error: null }
+      : await completeHostLeftCleanup(admin, h.gameId, outcome.finished_at ?? null)
     // The seat is gone, so a failed cleanup has no later leave to retry it: surface it for an operator.
     if (cleanup.error) console.error(`players: cleanup after host-left finish failed for ${h.gameId}`, cleanup.error)
   }
@@ -2051,7 +2053,9 @@ async function runHostLeftBookkeeping(admin: ReturnType<typeof getSupabaseAdmin>
  * `host_ended` (and, for Word Rush, its bookkeeping marker) written by the same UPDATE. Returns 'finished' (including a repeat after a
  * lost response), 'continue' (remove the seat and settle the handoff against the current row) or 'error'.
  */
-async function endGameIfHostAlone(h: HostHandoff): Promise<'finished' | 'closed' | 'continue' | 'error'> {
+async function endGameIfHostAlone(
+  h: HostHandoff
+): Promise<{ result: 'finished' | 'closed' | 'continue' | 'error'; finishedAt: string | null }> {
   const admin = getSupabaseAdmin()
   for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt++) {
     const { data, error } = await admin.rpc('end_game_if_host_alone', {
@@ -2070,12 +2074,15 @@ async function endGameIfHostAlone(h: HostHandoff): Promise<'finished' | 'closed'
     if (status === 'finished') {
       // A 'finished' answer falls into the finished-game branch, which cleans up; this call's own finish owes its bookkeeping.
       if (finished_now && finished_at) await runHostLeftBookkeeping(admin, h, finished_at)
-      return 'finished'
+      return { result: 'finished', finishedAt: finished_at ?? null }
     }
     // Finished for another reason (read under the lock): the host's seat belongs to a result and must not be removed.
-    return (data as { game_status?: string }).game_status === 'finished' ? 'closed' : 'continue'
+    const d = data as { game_status?: string; finished_at?: string }
+    return d.game_status === 'finished'
+      ? { result: 'closed', finishedAt: d.finished_at ?? null }
+      : { result: 'continue', finishedAt: null }
   }
-  return 'error'
+  return { result: 'error', finishedAt: null }
 }
 
 /**
@@ -2086,7 +2093,7 @@ async function endGameIfHostAlone(h: HostHandoff): Promise<'finished' | 'closed'
 async function completeHostEndedByRemoval(h: HostHandoff, finishedAt: string): Promise<string | null> {
   const admin = getSupabaseAdmin()
   await runHostLeftBookkeeping(admin, h, finishedAt)
-  const cleanup = await completeHostLeftCleanup(admin, h.gameId)
+  const cleanup = await completeHostLeftCleanup(admin, h.gameId, finishedAt)
   if (cleanup.error) console.error(`players: cleanup after host-left finish failed for ${h.gameId}`, cleanup.error)
   // The seat was KEPT, so a failed cleanup can be retried by the host leaving again (the finished-game branch reruns
   // it): the caller answers an error instead of a success that would stop anyone from repeating it.
@@ -2218,17 +2225,21 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
    *     integrity. Whoever follows is chosen after the seat is gone, by `settle_host_leave`.
    */
   let leavingHost: HostHandoff | null = null
+  // The finish this request itself observed (read from the game row, or answered by the locked host-alone check): the
+  // only finish its retained-seat cleanup may act on. A request that observed none cleans up nothing.
+  let observedFinishedAt: string | null = null
   if (!hostToken) {
     const { data: gameRow } = await getSupabaseAdmin()
       .from('games')
       .select(
-        'status, game_type, host_player_id, host_user_id, pending_host_player_id, session_started_at, sessions_played'
+        'status, game_type, host_player_id, host_user_id, pending_host_player_id, session_started_at, sessions_played, finished_at'
       )
       .eq('id', id)
       .maybeSingle()
     // This read is newer than the one that authorised the leave: a finish that landed in between must be seen.
     // (Whatever it says: a Codewords room reopened by Play Again in between must take the removal path, not the retained one.)
     if (gameRow?.status) (game as { status?: string }).status = gameRow.status
+    if (gameRow?.status === 'finished') observedFinishedAt = gameRow.finished_at ?? null
     if (gameRow && gameRow.host_player_id === playerId) {
       leavingHost = {
         gameId: id,
@@ -2239,7 +2250,8 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
       }
       // Also with a pending nominee: the database counts a nominee only while it is eligible (a spectator is no successor).
       if (gameRow.status === 'waiting' || gameRow.status === 'active') {
-        const ended = await endGameIfHostAlone(leavingHost)
+        const { result: ended, finishedAt: endedAt } = await endGameIfHostAlone(leavingHost)
+        if (endedAt) observedFinishedAt = endedAt
         // Nothing is removed yet: a failed end must not fall through and delete the host from a live game.
         if (ended === 'error') {
           return NextResponse.json({ error: 'Could not end the game — try again' }, { status: 500 })
@@ -2285,7 +2297,7 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
     // the response that carried the finish) was lost, the game can no longer be ended again, so every leave of
     // the retained host seat re-runs it, bound to the finished session.
     if (leavingHost) {
-      const cleanup = await completeHostLeftCleanup(getSupabaseAdmin(), id)
+      const cleanup = await completeHostLeftCleanup(getSupabaseAdmin(), id, observedFinishedAt)
       if (cleanup.error) return NextResponse.json({ error: cleanup.error }, { status: 500 })
     }
     const pending = await completePendingFinishedLeave(
@@ -2355,7 +2367,18 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
       id,
       removedTeam
     )
-    if (reconcileError) return NextResponse.json({ error: reconcileError }, { status: 500 })
+    if (reconcileError) {
+      // The removal AND the host handoff committed together (the settlement was acknowledged, so DELETE settles nothing
+      // after this and its "unresolved" handling never runs): the leaver is gone and their resume token no longer
+      // resolves, so a 500 that invites a retry would be a lie that nothing can honour. Say they left and that only the
+      // team repair is pending; the board read repairs a team left without a spymaster or operatives
+      // (repairBrokenCodewordsRoster), so it completes without the leaver. Logged for the operator.
+      if (handoffSettled) {
+        console.error(`players: team reconcile after a committed Codewords leave failed for ${id}`, reconcileError)
+        return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
+      }
+      return NextResponse.json({ error: reconcileError }, { status: 500 })
+    }
 
     return NextResponse.json({ success: true, ...outcome })
   }

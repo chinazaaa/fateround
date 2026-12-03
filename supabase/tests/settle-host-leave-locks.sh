@@ -225,7 +225,7 @@ wait_blocked "the spectator update of the nominee waits for the settlement" flag
 open_gate
 reap "$SETTLE3_PID" "settle (case E): $(cat "$OUT_E")"
 reap "$FLAG2_PID" "nominee spectator update"
-grep -q "settled" "$OUT_E" || fail "case E: expected 'settled', got '$(cat "$OUT_E")'"
+[ "$(tr -d '[:space:]' <"$OUT_E")" = "settled" ] || fail "case E: expected exactly 'settled', got '$(cat "$OUT_E")'"
 
 # ---- Case K: a join vs a host leave that may finish the game (remove_player_if_game_open, p_host_leave) --------------
 # The host-leave path takes the games row FOR UPDATE, which conflicts with the KEY SHARE a join holds through its foreign
