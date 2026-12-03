@@ -566,8 +566,13 @@ async function rpc(name: string, args: Record<string, unknown>) {
     const g = tables.games.find((x) => x.id === a.p_game_id.toUpperCase())
     if (!g) return { data: { status: 'game_missing' }, error: null }
     if (a.p_require_open && g.status === 'finished') return { data: { status: 'game_finished' }, error: null }
-    const seats = builder('players') as unknown as { delete: () => { eq: (k: string, v: unknown) => Promise<unknown> } }
-    await seats.delete().eq('id', a.p_player_id)
+    const seats = builder('players') as unknown as {
+      delete: () => { eq: (k: string, v: unknown) => Promise<{ error: { message: string } | null }> }
+    }
+    // The builder's own answer decides: a blocked delete keeps the seat and errors; a delete that commits but loses its response
+    // errors too. `deleted` only when the delete itself succeeded.
+    const { error: deleteError } = await seats.delete().eq('id', a.p_player_id)
+    if (deleteError) return { data: null, error: deleteError }
     return { data: { status: 'deleted' }, error: null }
   }
   if (name === 'end_game_if_host_alone') {
@@ -1420,6 +1425,8 @@ describe('DELETE /api/players: a per-game engine seat delete never erases the se
       beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'normal' })
       const res = await leave()
       expect(res.status).toBe(200)
+      // The route reports the retained leave, not a plain success (the seat is kept in either case; only the body tells them apart).
+      expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
       expect(seatDeleteCalls).toHaveLength(1)
       expect(seatDeleteCalls[0].p_require_open).toBe(true)
       expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
@@ -2011,6 +2018,25 @@ describe('DELETE /api/players: a joiners-mode delete whose response was lost sti
 })
 
 describe('DELETE /api/players: a per-game helper whose delete response was lost', () => {
+  it('the delete committed, the response was lost and the handoff settled: a confirmed departure for any game (no team repair outside Codewords)', async () => {
+    setup('uno')
+    removal.uno.error = 'Something went wrong. Please try again.'
+    removal.uno.onCall = () => deletePlayers([HOST_PID])
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true })
+    expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+  })
+
+  it('the same lost response with the seat still there keeps the removal error (a retry still works)', async () => {
+    setup('uno')
+    removal.uno.error = 'Something went wrong. Please try again.'
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(((await res.json()) as { left?: boolean }).left).toBeUndefined()
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+
   it('the seat is gone (the delete committed) and the settle step is unreachable: unresolved, no retry advice', async () => {
     setup('uno')
     removal.uno.error = 'Something went wrong. Please try again.'
@@ -2311,5 +2337,39 @@ describe('PATCH /api/players on a finished Codewords game', () => {
     )
     expect(res.status).toBe(400)
     expect(tables.players.find((p) => p.id === HOST_PID)?.name).toBe('Host')
+  })
+})
+
+describe('DELETE /api/players: a host-token removal of the current host seat', () => {
+  const HOST_TOKEN = 'host-token-1'
+  const removeWithHostToken = (playerId: string) =>
+    DELETE(
+      new NextRequest('https://x.test/api/players', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ gameCode: 'abcd', playerId, hostToken: HOST_TOKEN }),
+      })
+    )
+
+  // Decided: such a removal carries no host-leave handoff, so the locked database row refuses it, and the route answers a definite 400 that
+  // says what to do (leave from the host's own seat), NOT the "game was reset" 409 (nothing is stale, and a retry would only repeat it).
+  it.each(['codewords', 'trivia'])(
+    '%s: refused with a 400 that is not the stale-leave 409; the seat stays',
+    async (type) => {
+      setup(type, { host_token: HOST_TOKEN })
+      const res = await removeWithHostToken(HOST_PID)
+      expect(res.status).toBe(400)
+      const { error } = (await res.json()) as { error: string }
+      expect(error).toMatch(/host's own seat/)
+      expect(error).not.toMatch(/reset/)
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    }
+  )
+
+  it.each(['codewords', 'trivia'])('%s: the host token still removes any OTHER player', async (type) => {
+    setup(type, { host_token: HOST_TOKEN })
+    const res = await removeWithHostToken(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)
   })
 })

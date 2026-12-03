@@ -22,8 +22,12 @@ function rpcCallPattern(fn: string): RegExp {
   return new RegExp(`\\.rpc\\s*\\(\\s*['"\`]${fn}['"\`]`, 'g')
 }
 
+// Not source: dependencies and build output (a mobile or package install can carry thousands of files).
+const SKIPPED_DIRS = new Set(['node_modules', 'dist', 'build', '.next', '.expo', 'ios', 'android', 'coverage'])
+
 function sourceFiles(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir)) {
+    if (SKIPPED_DIRS.has(name)) continue
     const full = join(dir, name)
     if (statSync(full).isDirectory()) sourceFiles(full, out)
     else if (/\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name)) out.push(full)
@@ -44,7 +48,12 @@ describe('the RPC call matcher', () => {
 })
 
 describe('service-role-only database functions', () => {
-  const files = sourceFiles(join(process.cwd(), 'src'))
+  // The web app AND every other client of the same database (the mobile app, the shared packages): a mobile module that calls one of
+  // these would meet the permission error only when it runs that path, so it is part of the inventory, not exempt from it.
+  const files = ['src', 'apps/mobile', 'packages'].flatMap((root) => {
+    const dir = join(process.cwd(), root)
+    return statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? sourceFiles(dir) : []
+  })
 
   it.each(Object.entries(ALLOWED))('%s is called only from the audited call sites', (fn, allowed) => {
     const pattern = rpcCallPattern(fn)

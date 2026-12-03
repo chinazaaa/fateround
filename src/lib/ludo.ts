@@ -1200,9 +1200,11 @@ export async function removeLudoPlayer(
     const { error: sessionError } = await supabase.from('ludo_sessions').update(update).eq('game_id', gameId)
     if (sessionError) return { error: internalErrorMessage('ludo', sessionError) }
 
-    await supabase.from('ludo_player_state').delete().eq('game_id', gameId).eq('player_id', playerId)
     if (finishing) await markGameFinished(supabase, gameId)
-    return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: false })
+    // Only a leave that finished the game itself may delete the seat of a finished game; any other keeps the finished-game guard
+    // (a finish by another request in between owns the result). The ludo_player_state row is not deleted here: it goes with the seat
+    // (ON DELETE CASCADE), so a refused delete keeps it.
+    return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: !finishing })
   }
 
   // Lobby, spectator, already-finished, or not in the turn order — just drop their state + row.

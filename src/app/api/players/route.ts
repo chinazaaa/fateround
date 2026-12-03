@@ -1871,16 +1871,23 @@ export async function DELETE(req: NextRequest) {
   if (!ctx.handoff) return res
   const settled = await settleHostLeave(ctx.handoff, res.status < 400)
   if (settled === 'ok') {
-    // A Codewords removal whose response was lost reports a 500 although its transaction (seat delete plus handoff) can have
-    // committed; the handoff above then settled as an already-complete one. The leaver's resume token no longer resolves
-    // once the seat is gone, so read the seat back instead of inviting a retry nothing can honour.
-    if (res.status >= 500 && isCodewordsGame(parseGameType(ctx.handoff.gameType))) {
+    // A removal whose response was lost reports a 500 although its transaction (seat delete plus handoff) can have committed (an
+    // Uno, Codewords, ... delete that committed and was never acknowledged); the handoff above then settled as an already-complete
+    // one. The leaver's resume token no longer resolves once the seat is gone, so read the seat back instead of inviting a retry
+    // nothing can honour. Whatever the game type: the seat's absence is what proves the departure.
+    if (res.status >= 500) {
       const seatNow = await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId)
       if (seatNow === 'absent') {
-        // The board read repairs a team left without a spymaster or operatives (repairBrokenCodewordsRoster).
-        return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
+        // Only Codewords has a team to repair: the board read repairs a team left without a spymaster or operatives
+        // (repairBrokenCodewordsRoster).
+        return NextResponse.json(
+          isCodewordsGame(parseGameType(ctx.handoff.gameType))
+            ? { success: true, left: true, teamRepair: 'pending' }
+            : { success: true, left: true }
+        )
       }
-      if (seatNow === 'unknown') {
+      // (Other games' removals already word an unreadable seat themselves; Codewords' 500 is the bare removal error.)
+      if (seatNow === 'unknown' && isCodewordsGame(parseGameType(ctx.handoff.gameType))) {
         return NextResponse.json(
           {
             error:
@@ -2137,6 +2144,11 @@ async function completeHostEndedByRemoval(h: HostHandoff, finishedAt: string): P
 }
 
 const STALE_LEAVE_MESSAGE = 'The game was reset while you were leaving — try again'
+// A removal made with the HOST TOKEN carries no host-leave handoff (that is built only for a leave from the host's own seat), so the
+// database refuses it when the locked game row says the target IS the host's seat (a plain delete would leave the room without a host
+// or nominee). That is a definite, repeatable refusal, not a stale session: the host leaves from their own seat, which hands the room over.
+const HOST_SEAT_VIA_TOKEN_MESSAGE =
+  "The host's own seat can't be removed this way — leave the game from your own seat so another player can take over, or transfer hosting first"
 const CLEANUP_RETRY_ERROR = 'Could not finish leaving the game — try again'
 
 /** A leave of a finished game keeps the seat (the result stays intact); the leaver just stops being pushed to. */
@@ -2390,6 +2402,7 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
     // The game moved to another generation (or the host changed) after this leave captured it: nothing was removed.
     if (sessionChanged) {
       ctx.handoff = null
+      if (hostToken) return NextResponse.json({ error: HOST_SEAT_VIA_TOKEN_MESSAGE }, { status: 400 })
       return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
     }
     // The handoff committed in the transaction that deleted the seat: settling it again would only add a way to fail.
@@ -2572,6 +2585,7 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
   if (removal.sessionChanged) {
     await undoRosterChange()
     ctx.handoff = null
+    if (hostToken) return NextResponse.json({ error: HOST_SEAT_VIA_TOKEN_MESSAGE }, { status: 400 })
     return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
   }
   // The handoff committed in the transaction that deleted the seat (and answered with its result): not settled a second time.

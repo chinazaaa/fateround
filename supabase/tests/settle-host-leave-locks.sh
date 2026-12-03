@@ -67,6 +67,14 @@
 # DELETE of the nominee would hold the seat first and wait for the games row: PostgreSQL would abort one of the two as a deadlock.
 # Both complete, the host's seat and the nominee's are gone, and the room is left with the third player as the nominee.
 #
+# Case Y (a spectator update of the EXISTING nominee in flight vs the host seat's deletion): the delete trigger locks the nominee
+# before it decides the nomination may stay, so it waits for the demotion, sees a spectator and elects the third player (without the
+# lock it reads the nominee as eligible, keeps it, and the room ends up with a spectator as its only nominee although another eligible
+# player is seated).
+#
+# Case Z (the reverse order): the host seat's deletion is in flight and has locked the eligible nominee; the demotion waits for it. The
+# nomination the deletion kept is the one that was committed, and the demotion then applies (no deadlock: the demotion holds one lock).
+#
 # Sessions are coordinated through pg_stat_activity and an advisory-lock gate, not timing. Fixtures are committed (two
 # sessions cannot share a transaction) and removed on exit. Every identifier is run-specific (worker names, fixture game
 # and player ids, the gate key) and cleanup touches only those, so concurrent runs on one database do not interfere.
@@ -84,10 +92,11 @@ worker() { # name, then psql arguments
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
 APP="shl-$RUN"
 GATE=$(( ((0x${RUN} * 131 + $$) % 2000000000) + 1 ))
-GT="SHT$RUN"; GU="SHU$RUN"; GV="SHV$RUN"; GW="SHW$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"; GX="SHX$RUN"
+GT="SHT$RUN"; GU="SHU$RUN"; GV="SHV$RUN"; GW="SHW$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"; GX="SHX$RUN"; GM="SHM$RUN"; GN="SHN$RUN"
 new_uuid() { psqlq -c "select gen_random_uuid()"; }
 HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; QSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"
 TH="$(new_uuid)"; TN="$(new_uuid)"; TZ="$(new_uuid)"; UH="$(new_uuid)"; UN="$(new_uuid)"; UZ="$(new_uuid)"; VS="$(new_uuid)"; WH="$(new_uuid)"; WS="$(new_uuid)"; XH="$(new_uuid)"; XN="$(new_uuid)"; XZ="$(new_uuid)"
+MH="$(new_uuid)"; MN="$(new_uuid)"; MZ="$(new_uuid)"; NH="$(new_uuid)"; NN="$(new_uuid)"; NZ="$(new_uuid)"
 WORKERS=()
 # Every worker's output lives in ONE run-specific directory that cleanup removes (no temp files are left behind).
 OUT_DIR="$(mktemp -d)"
@@ -95,7 +104,7 @@ OUT_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GW', '$GX')" >/dev/null 2>&1 || true
+  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GW', '$GX', '$GM', '$GN')" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -492,5 +501,50 @@ reap "$XDEL_PID" "nominee seat delete (case X): $(cat "$OUT_XN")"
 [ "$(tr -d '[:space:]' <"$OUT_XN")" = "deleted" ] || fail "case X: expected the nominee's seat delete to complete, got '$(cat "$OUT_XN")'"
 [ "$(psqlq -c "select count(*) from public.players where id in ('$XH', '$XN')")" = "0" ] || fail "case X: a seat is still there"
 [ "$(psqlq -c "select coalesce(pending_host_player_id::text, 'none') from public.games where id = '$GX'")" = "$XZ" ] || fail "case X: the room was left without the third player as nominee"
+
+# ---- Case Y / Z: a spectator update of the EXISTING nominee vs the host seat's deletion (both orders) ------------------------------
+# The delete trigger keeps the nomination only for a nominee that is still ELIGIBLE, and it locks that nominee to decide (games row, then
+# the nominee). Three seated players: the host, the nominated successor and a third eligible player.
+nominee_demotion_race() { # case letter, game id, host id, nominee id, third id, mode (demotion_first | delete_first)
+  local c="$1" g="$2" h="$3" n="$4" z="$5" mode="$6"
+  psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('$g', 'lock test $c', 'tok-$RUN-$c', 'trivia', 'active');
+insert into public.players (id, game_id, name, joined_at) values ('$h', '$g', 'Host', now() - interval '3 minutes'), ('$n', '$g', 'Nominee', now() - interval '2 minutes'), ('$z', '$g', 'Third', now() - interval '1 minute');
+update public.games set host_player_id = '$h', pending_host_player_id = '$n', pending_host_nominated_at = now() where id = '$g';
+SQL
+  start_gate
+  local demote="update public.players set spectator = true where id = '$n'" delete_host="delete from public.players where id = '$h'"
+  local first_sql second_sql first_name="first$c" second_name="second$c"
+  if [ "$mode" = demotion_first ]; then
+    # Case Y: the demotion is in flight (uncommitted); the host seat's deletion reads the nominee as eligible UNLESS it waits for
+    # the demotion: it must wait, then see the nominee as a spectator and elect the third player instead.
+    first_sql="$demote"; second_sql="$delete_host"
+  else
+    # Case Z: the host seat's deletion is in flight and has locked the nominee; the demotion waits for it (the nomination was kept
+    # because the nominee WAS eligible when the deletion decided, and nothing can change that before it commits).
+    first_sql="$delete_host"; second_sql="$demote"
+  fi
+  worker "$first_name" -v ON_ERROR_STOP=1 -X -q -c "
+    begin;
+    $first_sql;
+    select pg_advisory_xact_lock($GATE);
+    commit;" >/dev/null 2>&1 &
+  local first_pid=$!
+  wait_for "the first transaction holds its uncommitted change (case $c)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-$first_name' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+  worker "$second_name" -v ON_ERROR_STOP=1 -X -q -c "$second_sql" >/dev/null 2>&1 &
+  local second_pid=$!
+  wait_blocked "the second statement waits for the first (case $c)" "$second_name" "$first_name"
+  open_gate
+  reap "$first_pid" "first transaction (case $c)"
+  reap "$second_pid" "second statement (case $c)"
+  [ "$(psqlq -c "select count(*) from public.players where id = '$h'")" = "0" ] || fail "case $c: the host's seat was not deleted"
+  [ "$(psqlq -c "select spectator from public.players where id = '$n'")" = "t" ] || fail "case $c: the demotion did not apply"
+  local want="$z"
+  [ "$mode" = demotion_first ] || want="$n"
+  [ "$(psqlq -c "select coalesce(pending_host_player_id::text, 'none') from public.games where id = '$g'")" = "$want" ] \
+    || fail "case $c: expected nominee $want, got $(psqlq -c "select coalesce(pending_host_player_id::text, 'none') from public.games where id = '$g'")"
+}
+nominee_demotion_race Y "$GM" "$MH" "$MN" "$MZ" demotion_first
+nominee_demotion_race Z "$GN" "$NH" "$NN" "$NZ" delete_first
 
 echo "ok"

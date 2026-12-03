@@ -38,6 +38,26 @@
 -- every other game's side effects run inline in the caller, exactly as for any other finish. Writing the marker for
 -- games whose Play Again does not honour it would let the cron sweep run a finish's bookkeeping against a replayed game.
 --
+-- LOCK ORDER (one rule for everything in this migration): the GAMES row first, then PLAYERS rows. Every function below that locks a
+-- seat (settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open, delete_seat_if_game_open) and
+-- the BEFORE DELETE trigger on players takes the games row before it touches any seat, and each statement locks at most ONE seat
+-- besides the one being deleted: the nominee being checked, or the elected successor, chosen by the total order (joined_at, id).
+-- The locked row decides: the nominee / successor is read WITH the lock, and a locking read re-evaluates its filter on the row it
+-- waited for, so a seat that stopped being eligible while the lock was awaited is simply not returned.
+--   * A spectator / bot UPDATE of a seat takes NO games lock (and must not: PostgreSQL locks the row before a BEFORE ROW trigger
+--     runs, so such a trigger would hold the seat and then wait for the games row, the inversion of everything here). It only
+--     takes the seat lock, so it either waits for the transaction that holds the seat (and is then seen by whoever locks next) or
+--     commits first and is seen by the locking read. It can never be part of a wait cycle: it holds one lock and waits on none.
+--   * A BARE `DELETE` of a seat locks the seat first and then needs the games row (the trigger, ON DELETE SET NULL): against a
+--     transaction that holds the games row and wants that seat it is the one inversion left, and PostgreSQL aborts one of the two
+--     (a transient, retryable error, never a wrong outcome). The per-game engines in this change delete through
+--     delete_seat_if_game_open (games row first) so they are not exposed; engines outside it (Rummy, Whot, UNO, ...) still are.
+--   * A PROMOTION (spectator := false) is the same shape: the row lock is taken before the BEFORE UPDATE guard below can take the games
+--     row, so a promotion of a seat that a removal holds the games row to delete waits both ways and is aborted by PostgreSQL. Taking the
+--     games row first would need every promotion call site (ready, promote, start, viewers, session-clear, per-game engines) to go
+--     through one function, which is outside this change; the exposure is a spectator seat being deleted at the very moment it is
+--     promoted, and the outcome is a retryable error.
+
 -- What this migration changes, for deployers:
 --   * new functions: settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open, delete_seat_if_game_open,
 --     and the trigger functions players_hand_over_pending_host_before_delete / players_require_unfinished_game;
@@ -335,6 +355,7 @@ as $$
 declare
   v_game public.games%rowtype;
   v_successor uuid;
+  v_nominee_ok boolean;
 begin
   if not exists (
        select 1 from public.games
@@ -363,15 +384,23 @@ begin
       set pending_host_player_id = v_successor,
           pending_host_nominated_at = case when v_successor is null then pending_host_nominated_at else clock_timestamp() end
       where id = v_game.id and pending_host_player_id = old.id;
-  elsif v_game.host_player_id = old.id
-        and (v_game.pending_host_player_id is null
-             -- A nominee counts only while it is still ELIGIBLE (seated here, not a bot, not a spectator, not a recorded Word Rush
-             -- leaver): a nominee who has since spectated (that route does not touch the nomination) must not block the succession,
-             -- or the room would keep a nomination nobody can claim and have no host.
-             or not exists (
-               select 1 from public.players n
-               where n.id = v_game.pending_host_player_id and n.game_id = v_game.id and n.is_bot = false and n.spectator = false
-                 and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_game.id and n.id = any (s.leavers)))) then
+  elsif v_game.host_player_id = old.id then
+    -- A nominee counts only while it is still ELIGIBLE (seated here, not a bot, not a spectator, not a recorded Word Rush leaver): a
+    -- nominee who has since spectated (that route does not touch the nomination) must not block the succession, or the room would keep
+    -- a nomination nobody can claim and have no host. The nominee is LOCKED by the check itself (games row first, then this one row),
+    -- like settle_host_leave does: a spectate / bot update of it that is in flight WAITS for this transaction, or has committed and
+    -- is seen (the locking read re-evaluates the row it waited for), so "eligible" is still true when the deletion commits.
+    v_nominee_ok := false;
+    if v_game.pending_host_player_id is not null then
+      perform 1 from public.players n
+        where n.id = v_game.pending_host_player_id and n.game_id = v_game.id and n.is_bot = false and n.spectator = false
+          and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_game.id and n.id = any (s.leavers))
+        for no key update;
+      v_nominee_ok := found;
+    end if;
+    if v_nominee_ok then
+      return old; -- an eligible, locked nominee: the nomination stays
+    end if;
     v_successor := public.lock_host_successor(v_game.id, old.id);
     if v_successor is not null then
       update public.games
@@ -435,6 +464,7 @@ create trigger players_require_unfinished_game
 -- that committed after that read and before the finish would seat an eligible player in a `host_ended` game. The BEFORE UPDATE
 -- guard takes the same lock as the insert guard above (FOR NO KEY UPDATE, conflicting with every finish) and re-checks the
 -- status under it: a promotion that commits first is seen by the finish (the roster read follows the lock), one that waits is refused.
+-- (Row lock first, then this games lock: the one inversion a promotion can be part of is described under LOCK ORDER at the top.)
 create or replace function public.players_require_unfinished_game_on_promote()
 returns trigger
 language plpgsql
