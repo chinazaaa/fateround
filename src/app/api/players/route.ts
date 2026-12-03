@@ -2097,20 +2097,25 @@ async function endGameIfHostAlone(
       p_track_bookkeeping: isWordRushGame(parseGameType(h.gameType)),
     })
     if (error || !data) continue
-    const { status, finished_now, finished_at } = data as {
+    const { status, finished_now, finished_at, generation_matches } = data as {
       status?: string
       finished_now?: boolean
       finished_at?: string
+      generation_matches?: boolean
     }
+    // A finish OBSERVED under the lock that belongs to ANOTHER Play Again generation (the replay opened and finished while
+    // this leave was in flight) is not this leave's: the result is still 'finished' (the seat is retained), but its identity
+    // is never carried, so nothing of that session is cleaned up or settled by a leave that inspected an older one.
+    const foreign = generation_matches === false
     if (status === 'finished') {
       // A 'finished' answer falls into the finished-game branch, which cleans up; this call's own finish owes its bookkeeping.
       if (finished_now && finished_at) await runHostLeftBookkeeping(admin, h, finished_at)
-      return { result: 'finished', finishedAt: finished_at ?? null }
+      return { result: 'finished', finishedAt: foreign ? null : (finished_at ?? null) }
     }
     // Finished for another reason (read under the lock): the host's seat belongs to a result and must not be removed.
     const d = data as { game_status?: string; finished_at?: string }
     return d.game_status === 'finished'
-      ? { result: 'closed', finishedAt: d.finished_at ?? null }
+      ? { result: 'closed', finishedAt: foreign ? null : (d.finished_at ?? null) }
       : { result: 'continue', finishedAt: null }
   }
   return { result: 'error', finishedAt: null }

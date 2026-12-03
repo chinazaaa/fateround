@@ -218,7 +218,10 @@ function builder(table: string) {
       filters.push((r) => alts.some(([k, op, v]) => (op === 'is' ? (r[k] ?? null) === null : r[k] === v)))
       return api
     },
-    lte: (k: string, v: string) => (filters.push((r) => r[k] != null && (r[k] as string) <= v), api),
+    lte: (k: string, v: string) => (
+      filters.push((r) => r[k] != null && instantMicros(r[k] as string) <= instantMicros(v)),
+      api
+    ),
     in: (k: string, vs: unknown[]) => (filters.push((r) => vs.includes(r[k])), api),
     update: (p: Row) => ((patch = p), api),
     delete: () => ((deleting = true), api),
@@ -229,6 +232,13 @@ function builder(table: string) {
     then: (resolve: (v: unknown) => void, reject?: (e: unknown) => void) => run().then(resolve, reject),
   }
   return api
+}
+
+/** A timestamptz rendering as microseconds since the epoch (any offset, any number of fractional digits), as the database compares it. */
+function instantMicros(v: string): number {
+  const whole = Date.parse(v.replace(/\.\d+/, ''))
+  const frac = (/\.(\d+)/.exec(v)?.[1] ?? '').padEnd(6, '0').slice(0, 6)
+  return whole * 1000 + Number(frac)
 }
 
 type SettleArgs = {
@@ -1256,6 +1266,8 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
 
   it('a replay landing after the removal never lets the settlement finish the NEW generation', async () => {
     setup('trivia')
+    // No acknowledgement from the removal: the fallback settlement RUNS after the replay (it is what is under test).
+    answerWithHandoff = false
     afterPlayerDelete = () => {
       tables.players = tables.players.filter((p) => p.id === HOST_PID)
       deletePlayers([HOST_PID])
@@ -1263,6 +1275,7 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
     }
     const res = await leave()
     expect(res.status).toBe(200)
+    expect(settleCalls).toHaveLength(1)
     expect(tables.games[0].status).toBe('active')
     expect(tables.games[0].result_reason).toBeUndefined()
   })
@@ -1286,6 +1299,8 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
     // OTHER is a real roster row, so the taken-over state is the one the database would hold.
     tables.players = [tables.players[0], tables.players[1]]
     tables.rounds = [{ id: 'r', game_id: 'ABCD', status: 'active', started_at: '2999-01-01T00:00:00.000Z' }]
+    // No acknowledgement from the removal: the fallback settlement runs against the replayed row.
+    answerWithHandoff = false
     let hookRan = false
     // The replay lands after the guarded removal deleted the seat and before the settlement runs.
     afterPlayerDelete = () => {
@@ -1294,6 +1309,8 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
     }
     const res = await leave()
     expect(res.status).toBe(200)
+    // The settlement really ran after the replay (and changed nothing of it).
+    expect(settleCalls).toHaveLength(1)
     const g = tables.games[0]
     expect(g.status).toBe('active')
     expect(g.result_reason).toBeUndefined()
@@ -1455,6 +1472,18 @@ describe('DELETE /api/players: retained host leave (forfeit games)', () => {
     const res = await leave()
     expect(res.status).toBe(200)
     expect(tables.codewords_messages.map((r) => r.id)).toEqual(['newer-session', 'other-room'])
+  })
+
+  it('codewords: the wipe compares instants (microseconds included), not renderings of them', async () => {
+    const at = '2026-05-05T05:05:05.000Z'
+    setup('codewords', { ...hostLeft, finished_at: at })
+    tables.codewords_messages = [
+      { id: 'at-finish', game_id: 'ABCD', created_at: '2026-05-05T05:05:05.000000+00:00' },
+      { id: 'newer-100us', game_id: 'ABCD', created_at: '2026-05-05T05:05:05.000100+00:00' },
+    ]
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.codewords_messages.map((r) => r.id)).toEqual(['newer-100us'])
   })
 
   it('a failing session wipe fails the leave (repeatable: the seat is retained), and the next leave finishes it', async () => {
@@ -1628,6 +1657,36 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
     expect(tables.games[0].pending_host_player_id).toBeNull()
     expect(endCalls).toEqual([expect.objectContaining({ status: 'continue', game_status: 'finished' })])
   })
+
+  it.each([
+    ['host-ended', { result_reason: 'host_ended' }],
+    ['finished another way', { result_reason: 'admin_ended' }],
+  ])(
+    'a Codewords host leave whose generation was replayed AND finished (%s) before the end check keeps the seat and cleans up nothing of that other session',
+    async (name, reason) => {
+      setup('codewords')
+      tables.codewords_messages = [{ id: 'b-chat', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
+      tables.rounds = [{ id: 'r-b', game_id: 'ABCD', status: 'active', started_at: '2025-12-31T23:00:00.000Z' }]
+      // Generation B opened (Play Again) and finished before the locked end check of the leave that inspected generation A.
+      beforeEndCheck = () =>
+        Object.assign(tables.games[0], {
+          status: 'finished',
+          sessions_played: 2,
+          session_started_at: 'S2',
+          finished_at: '2026-01-01T00:00:00.000Z',
+          ...reason,
+        })
+      const res = await leave()
+      expect(res.status).toBe(200)
+      expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+      expect(endCalls.map((c) => c.status)).toEqual([name === 'host-ended' ? 'finished' : 'continue'])
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      // The finish is another session's: its chat and rounds are not this stale leave's to close or wipe.
+      expect(tables.codewords_messages).toHaveLength(1)
+      expect(roundUpdateLog).toEqual([])
+      expect(tables.rounds[0].status).toBe('active')
+    }
+  )
 
   it('a Codewords host whose game finishes AFTER the end check but before the delete keeps the seat (the delete itself is conditional)', async () => {
     setup('codewords')

@@ -311,9 +311,18 @@ $$;
 revoke execute on function public.lock_host_successor(text, uuid) from public, anon, authenticated;
 grant execute on function public.lock_host_successor(text, uuid) to service_role;
 
--- A pending host NOMINEE whose seat is removed hands the nomination to the next eligible player, in the same statement as the
--- removal (the foreign key would otherwise just null it and leave a hostless game with eligible players and nobody to hand over to).
--- Every deleter is covered (leave, kick, per-engine helpers, cascades); nobody eligible leaves it null, as before.
+-- The seat of the game's HOST or of its pending host NOMINEE is removed: whoever deletes it (leave, kick, per-engine helpers,
+-- cascades), the decision is made here, in the same statement as the removal, UNDER THE GAMES ROW LOCK (FOR NO KEY UPDATE, the
+-- level every removal uses; lock order: games row, then players). Two removals that race each other (the host's seat and the
+-- nominee's) therefore serialise on that lock and the second one decides against what the first COMMITTED:
+--   * the NOMINEE leaves while the host is still seated: the nomination is simply cleared (nominating the host would open a
+--     transfer to the player who already is host). If the host is gone (or their own removal is the one that just committed),
+--     the nomination moves to the next eligible player;
+--   * the HOST leaves with no nominee in place: the oldest eligible player is nominated (nobody eligible: nothing changes, and the
+--     settlement or the idle reaper ends the room). With a nominee in place the nomination simply stays.
+-- Without the lock, a nominee removal could judge the host seated, the host's removal commit, and the nomination be cancelled
+-- anyway: a live game with no host and no nominee. The cheap unlocked screen only decides whether this seat matters at all; every
+-- decision below is taken after the lock, against the current row.
 create or replace function public.players_hand_over_pending_host_before_delete()
 returns trigger
 language plpgsql
@@ -321,26 +330,43 @@ security definer
 set search_path = public, pg_temp
 as $$
 declare
+  v_game public.games%rowtype;
   v_successor uuid;
 begin
-  if exists (
+  if not exists (
        select 1 from public.games
-       where id = old.game_id and pending_host_player_id = old.id and status in ('waiting', 'active')) then
-    -- A CURRENT host who is still seated needs no successor: the cancelled nomination is simply cleared (nominating the host
-    -- would open a transfer to the player who already is host). A replacement is chosen only when the room is hostless.
-    if exists (select 1 from public.games g join public.players h on h.id = g.host_player_id and h.game_id = g.id
-               where g.id = old.game_id and g.host_player_id is distinct from old.id) then
-      v_successor := null;
+       where id = old.game_id and status in ('waiting', 'active')
+         and (pending_host_player_id = old.id or host_player_id = old.id)) then
+    return old;
+  end if;
+
+  select * into v_game from public.games where id = old.game_id for no key update;
+  if not found or v_game.status not in ('waiting', 'active') then
+    return old;
+  end if;
+
+  if v_game.pending_host_player_id = old.id then
+    -- A CURRENT host who is still seated needs no successor: the cancelled nomination is simply cleared. A replacement is chosen only
+    -- when the room is hostless (the host seat is gone, or is being removed by a transaction that has committed by now).
+    if v_game.host_player_id is distinct from old.id
+       and exists (select 1 from public.players h where h.id = v_game.host_player_id and h.game_id = v_game.id) then
       update public.games
         set pending_host_player_id = null, pending_host_nominated_at = null
-        where id = old.game_id and pending_host_player_id = old.id and status in ('waiting', 'active');
+        where id = v_game.id and pending_host_player_id = old.id;
       return old;
     end if;
-    v_successor := public.lock_host_successor(old.game_id, old.id);
+    v_successor := public.lock_host_successor(v_game.id, old.id);
     update public.games
       set pending_host_player_id = v_successor,
           pending_host_nominated_at = case when v_successor is null then pending_host_nominated_at else clock_timestamp() end
-      where id = old.game_id and pending_host_player_id = old.id and status in ('waiting', 'active');
+      where id = v_game.id and pending_host_player_id = old.id;
+  elsif v_game.host_player_id = old.id and v_game.pending_host_player_id is null then
+    v_successor := public.lock_host_successor(v_game.id, old.id);
+    if v_successor is not null then
+      update public.games
+        set pending_host_player_id = v_successor, pending_host_nominated_at = clock_timestamp()
+        where id = v_game.id and pending_host_player_id is null;
+    end if;
   end if;
   return old;
 end;
@@ -387,6 +413,38 @@ drop trigger if exists players_require_unfinished_game on public.players;
 create trigger players_require_unfinished_game
   before insert on public.players
   for each row execute function public.players_require_unfinished_game();
+
+-- A spectator is never promoted to a PLAYER in a game its host just ended. The finish (end_game_if_host_alone / settle_host_leave)
+-- reads the roster under the games row lock and ends the game because nobody eligible is left; a promotion (spectator := false)
+-- that committed after that read and before the finish would seat an eligible player in a `host_ended` game. The BEFORE UPDATE
+-- guard takes the same lock as the insert guard above (FOR NO KEY UPDATE, conflicting with every finish) and re-checks the
+-- status under it: a promotion that commits first is seen by the finish (the roster read follows the lock), one that waits is refused.
+create or replace function public.players_require_unfinished_game_on_promote()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_status text;
+  v_reason text;
+begin
+  select status, result_reason into v_status, v_reason from public.games where id = new.game_id for no key update;
+  if found and v_status = 'finished' and v_reason = 'host_ended' then
+    raise exception 'game_finished: cannot seat a player in a game its host ended' using errcode = 'P0001';
+  end if;
+  return new;
+end;
+$$;
+
+revoke execute on function public.players_require_unfinished_game_on_promote() from public, anon, authenticated;
+
+drop trigger if exists players_require_unfinished_game_on_promote on public.players;
+create trigger players_require_unfinished_game_on_promote
+  before update of spectator on public.players
+  for each row
+  when (new.spectator = false and old.spectator is distinct from false)
+  execute function public.players_require_unfinished_game_on_promote();
 
 -- Remove a player's seat only while the game is still open (the generic removal; the per-game engines that keep their own seat deletes are unchanged).
 -- The caller's own status read can be stale by the time it deletes (another request finishes the game in between), and

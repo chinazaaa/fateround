@@ -44,6 +44,22 @@
 # that player that is in flight makes the leave WAIT, and the leave then sees nobody eligible and ends the game with the host's
 # seat intact (instead of deleting the seat and finishing without it afterwards).
 #
+# Case T (the HOST's seat removal in flight vs the NOMINEE's removal): the nominee's delete waits for the host's and, once it has
+# committed, decides against that: the nomination is not just cancelled (the host looked seated before the commit) but moves to the
+# next eligible player, so the game never ends up with no host and no nominee. (What this can and cannot show: PostgreSQL's own
+# foreign-key locking already makes the nominee's delete wait for a host removal that has begun updating the game row, so this case
+# also passes for a trigger that reads first and locks later; the explicit lock-first order closes the same window without relying
+# on that. It guards the OUTCOME.)
+#
+# Case U (the reverse order): the nominee's removal holds the games row first, the host's removal waits for it and, with the
+# nomination gone, nominates the next eligible player itself (fails without the host-seat branch of the delete trigger).
+#
+# Case V (a spectator promotion vs a finish that is committing): the promotion waits for the finish and is then refused
+# (`game_finished`), exactly like a join (case L).
+#
+# Case W (a promotion in flight vs the host leaving alone): the promotion holds the games row first; the end check waits for it,
+# SEES the promoted player and does not end the game.
+#
 # Sessions are coordinated through pg_stat_activity and an advisory-lock gate, not timing. Fixtures are committed (two
 # sessions cannot share a transaction) and removed on exit. Every identifier is run-specific (worker names, fixture game
 # and player ids, the gate key) and cleanup touches only those, so concurrent runs on one database do not interfere.
@@ -61,9 +77,10 @@ worker() { # name, then psql arguments
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
 APP="shl-$RUN"
 GATE=$(( ((0x${RUN} * 131 + $$) % 2000000000) + 1 ))
-GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"
+GT="SHT$RUN"; GU="SHU$RUN"; GV="SHV$RUN"; GW="SHW$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"
 new_uuid() { psqlq -c "select gen_random_uuid()"; }
 HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; QSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"
+TH="$(new_uuid)"; TN="$(new_uuid)"; TZ="$(new_uuid)"; UH="$(new_uuid)"; UN="$(new_uuid)"; UZ="$(new_uuid)"; VS="$(new_uuid)"; WH="$(new_uuid)"; WS="$(new_uuid)"
 WORKERS=()
 # Every worker's output lives in ONE run-specific directory that cleanup removes (no temp files are left behind).
 OUT_DIR="$(mktemp -d)"
@@ -71,7 +88,7 @@ OUT_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS')" >/dev/null 2>&1 || true
+  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GW')" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -282,17 +299,18 @@ worker "finl" -v ON_ERROR_STOP=1 -X -q -c "
 FINL_PID=$!
 wait_for "the finish holds its uncommitted update (case L)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-finl' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_L="$OUT_DIR/out_l"
-worker "joinl" -v ON_ERROR_STOP=1 -X -q -c "insert into public.players (id, game_id, name) values ('$JOINERL', '$GL', 'Joiner')" >"$OUT_L" 2>&1 &
+worker "joinl" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -X -q -c "insert into public.players (id, game_id, name) values ('$JOINERL', '$GL', 'Joiner')" >"$OUT_L" 2>&1 &
 JOINL_PID=$!
 wait_blocked "the join waits for the finish (the games row lock)" joinl finl
 open_gate
 reap "$FINL_PID" "finish (case L)"
-# The join must FAIL (nonzero exit) with the trigger's own ERROR diagnostic: a NOTICE that merely mentions it, or a join that
-# was skipped silently, would not do. `wait` is checked explicitly so `set -e` cannot skip the check.
+# The join must FAIL (nonzero exit) with the trigger's own diagnostic, identified by its SQLSTATE and message (verbose error
+# output: `<SQLSTATE>: <message>`; the localised severity word in front of it is deliberately not part of the check): a NOTICE that
+# merely mentions it, or a join that was skipped silently, would not do. `wait` is checked explicitly so `set -e` cannot skip the check.
 JOINL_RC=0
 wait "$JOINL_PID" || JOINL_RC=$?
 [ "$JOINL_RC" -ne 0 ] || fail "case L: the join succeeded (exit 0) into a game its host ended"
-grep -Eq "ERROR:[[:space:]]+game_finished:" "$OUT_L" || fail "case L: the join was not refused by the trigger (got $(cat "$OUT_L"))"
+grep -Eq "P0001:[[:space:]]+game_finished:" "$OUT_L" || fail "case L: the join was not refused by the trigger (got $(cat "$OUT_L"))"
 [ "$(psqlq -c "select count(*) from public.players where game_id = '$GL'")" = "0" ] || fail "case L: a seat was inserted into the finished game"
 
 # ---- Case Q / R: a participant delete by NAME vs a same-name participant insert in flight --------------------------------
@@ -346,5 +364,96 @@ reap "$SPEC_PID" "spectate (case S)"
 reap "$HL_PID" "host leave (case S)"
 [ "$(tr -d '[:space:]' <"$OUT_S")" = "host_ended" ] || fail "case S: expected host_ended (nobody eligible once the spectate committed), got '$(cat "$OUT_S")'"
 [ "$(psqlq -c "select count(*) from public.players where id = '$SHOST'")" = "1" ] || fail "case S: the host's seat was deleted"
+
+# ---- Case T / U: the host seat and the nominee seat are removed by two sessions (one lock decides both) ----------------------
+# Three seated players: the host, the nominated successor and a third eligible player.
+host_nominee_race() { # case letter, game id, host id, nominee id, third id, mode (host_first | nominee_first)
+  local c="$1" g="$2" h="$3" n="$4" z="$5" mode="$6"
+  psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('$g', 'lock test $c', 'tok-$RUN-$c', 'trivia', 'active');
+insert into public.players (id, game_id, name, joined_at) values ('$h', '$g', 'Host', now() - interval '3 minutes'), ('$n', '$g', 'Nominee', now() - interval '2 minutes'), ('$z', '$g', 'Third', now() - interval '1 minute');
+update public.games set host_player_id = '$h', pending_host_player_id = '$n', pending_host_nominated_at = now() where id = '$g';
+SQL
+  start_gate
+  local first_id second_id hold=""
+  if [ "$mode" = host_first ]; then
+    # Case T: the HOST's removal is in flight and holds the games row (its delete trigger / foreign-key action took it); the
+    # nominee's removal arrives while the host still looks seated to any read that does not wait for it.
+    first_id="$h"; second_id="$n"
+    hold="select 1 from public.games where id = '$g' for no key update;"
+  else
+    # Case U: the nominee's removal is in flight (its trigger holds the games row until it commits); the host's removal waits for it.
+    first_id="$n"; second_id="$h"
+  fi
+  worker "first$c" -v ON_ERROR_STOP=1 -X -q -c "
+    begin;
+    $hold
+    delete from public.players where id = '$first_id';
+    select pg_advisory_xact_lock($GATE);
+    commit;" >/dev/null 2>&1 &
+  local first_pid=$!
+  wait_for "the first removal holds its uncommitted delete (case $c)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-first$c' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+  worker "second$c" -v ON_ERROR_STOP=1 -X -q -c "delete from public.players where id = '$second_id'" >/dev/null 2>&1 &
+  local second_pid=$!
+  wait_blocked "the second removal waits for the first (case $c)" "second$c" "first$c"
+  open_gate
+  reap "$first_pid" "first removal (case $c)"
+  reap "$second_pid" "second removal (case $c)"
+  [ "$(psqlq -c "select count(*) from public.players where id in ('$h', '$n')")" = "0" ] || fail "case $c: a removal did not complete"
+  [ "$(psqlq -c "select coalesce(pending_host_player_id::text, 'none') from public.games where id = '$g'")" = "$z" ] \
+    || fail "case $c: the game was left with no nominee although a player is eligible (got $(psqlq -c "select coalesce(pending_host_player_id::text, 'none') from public.games where id = '$g'"))"
+  [ "$(psqlq -c "select pending_host_nominated_at is not null from public.games where id = '$g'")" = "t" ] || fail "case $c: the nomination carries no timestamp"
+}
+host_nominee_race T "$GT" "$TH" "$TN" "$TZ" host_first
+host_nominee_race U "$GU" "$UH" "$UN" "$UZ" nominee_first
+
+# ---- Case V: a spectator promotion vs a finish that is committing ----------------------------------------------------------
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('$GV', 'lock test V', 'tok-$RUN-v', 'uno', 'waiting');
+insert into public.players (id, game_id, name, spectator) values ('$VS', '$GV', 'Watcher', true);
+SQL
+start_gate
+worker "finv" -v ON_ERROR_STOP=1 -X -q -c "
+  begin;
+  update public.games set status = 'finished', result_reason = 'host_ended', finished_at = clock_timestamp() where id = '$GV';
+  select pg_advisory_xact_lock($GATE);
+  commit;" >/dev/null 2>&1 &
+FINV_PID=$!
+wait_for "the finish holds its uncommitted update (case V)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-finv' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_V="$OUT_DIR/out_v"
+worker "promv" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -X -q -c "update public.players set spectator = false where id = '$VS'" >"$OUT_V" 2>&1 &
+PROMV_PID=$!
+wait_blocked "the promotion waits for the finish (the games row lock)" promv finv
+open_gate
+reap "$FINV_PID" "finish (case V)"
+PROMV_RC=0
+wait "$PROMV_PID" || PROMV_RC=$?
+[ "$PROMV_RC" -ne 0 ] || fail "case V: the promotion succeeded into a game its host ended"
+grep -Eq "P0001:[[:space:]]+game_finished:" "$OUT_V" || fail "case V: the promotion was not refused by the trigger (got $(cat "$OUT_V"))"
+[ "$(psqlq -c "select spectator from public.players where id = '$VS'")" = "t" ] || fail "case V: the spectator was promoted in a finished game"
+
+# ---- Case W: a promotion in flight vs the host leaving alone ---------------------------------------------------------------
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('$GW', 'lock test W', 'tok-$RUN-w', 'trivia', 'active');
+insert into public.players (id, game_id, name, spectator) values ('$WH', '$GW', 'Host', false), ('$WS', '$GW', 'Watcher', true);
+update public.games set host_player_id = '$WH' where id = '$GW';
+SQL
+start_gate
+worker "promw" -v ON_ERROR_STOP=1 -X -q -c "
+  begin;
+  update public.players set spectator = false where id = '$WS';
+  select pg_advisory_xact_lock($GATE);
+  commit;" >/dev/null 2>&1 &
+PROMW_PID=$!
+wait_for "the promotion holds its uncommitted update (case W)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-promw' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_W="$OUT_DIR/out_w"
+worker "endw" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.end_game_if_host_alone('$GW', '$WH', (select session_started_at from public.games where id = '$GW'), (select sessions_played from public.games where id = '$GW'), false)->>'status'" >"$OUT_W" 2>&1 &
+ENDW_PID=$!
+wait_blocked "the end check waits for the promotion (the games row lock)" endw promw
+open_gate
+reap "$PROMW_PID" "promotion (case W)"
+reap "$ENDW_PID" "end check (case W)"
+[ "$(tr -d '[:space:]' <"$OUT_W")" = "continue" ] || fail "case W: expected continue (the promoted player is eligible), got '$(cat "$OUT_W")'"
+[ "$(psqlq -c "select status from public.games where id = '$GW'")" = "active" ] || fail "case W: the game was ended over a promoted player"
 
 echo "ok"

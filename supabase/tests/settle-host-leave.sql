@@ -485,7 +485,7 @@ delete from public.word_rush_sessions where game_id = 'STY';
 delete from public.players where id in ('00000000-0000-0000-0000-000000000a01', '00000000-0000-0000-0000-000000000a02');
 create temp table y_host as select public.remove_player_if_game_open('STY', pg_temp.late('STY'), p_host_leave => true, p_sessions_played => (pg_temp.g('STY')).sessions_played) as r;
 select pg_temp.assert_eq('12 the host leaves', (select r->>'status' from y_host), 'deleted');
-select pg_temp.assert_eq('12 ...and the answer carries the handoff that committed with the seat deletion', (select (r->>'handoff_settled')::boolean::text || ':' || (r->'handoff'->>'status') from y_host), 'true:nominated');
+select pg_temp.assert_eq('12 ...and the answer carries the handoff that committed with the seat deletion (the delete trigger had nominated, the settlement found the nominee in place)', (select (r->>'handoff_settled')::boolean::text || ':' || (r->'handoff'->>'status') from y_host), 'true:settled');
 select pg_temp.assert_eq('12 ...and the successor is nominated by that very call', (pg_temp.g('STY')).pending_host_player_id, pg_temp.early('STY'));
 select pg_temp.assert_eq('12 the helper takes FOR NO KEY UPDATE', pg_get_functiondef('public.lock_host_successor(text, uuid)'::regprocedure) ~* 'for no key update;', true);
 
@@ -515,10 +515,54 @@ update public.games set status = 'waiting' where id = 'STY';
 select pg_temp.assert_eq('13 lobby host leave: deleted', public.remove_player_if_game_open('STY', pg_temp.late('STY'), p_host_leave => true, p_sessions_played => (pg_temp.g('STY')).sessions_played)->>'status', 'deleted');
 select pg_temp.assert_eq('13 ...and the successor is nominated by that call', (pg_temp.g('STY')).pending_host_player_id, pg_temp.early('STY'));
 
--- 12. The nominee hand-over never writes a nominee on a game that is no longer live.
-select pg_temp.assert_eq('12 BOTH hand-over updates repeat the live-status predicate (the cancel and the replacement)',
-  (select count(*) from regexp_matches(pg_get_functiondef('public.players_hand_over_pending_host_before_delete()'::regprocedure),
-     'pending_host_player_id = old\.id and status in \(''waiting'', ''active''\);', 'gi')), 2::bigint);
+-- 12. The hand-over decides under the games row lock and never writes a nominee on a game that is no longer live.
+select pg_temp.assert_eq('12 the delete trigger locks the games row (FOR NO KEY UPDATE) before it decides anything',
+  pg_get_functiondef('public.players_hand_over_pending_host_before_delete()'::regprocedure) ~* 'from public\.games where id = old\.game_id for no key update;', true);
+select pg_temp.assert_eq('12 ...and re-checks the live status on the LOCKED row',
+  pg_get_functiondef('public.players_hand_over_pending_host_before_delete()'::regprocedure) ~* 'v_game\.status not in \(''waiting'', ''active''\)', true);
+select pg_temp.remk('STG', 'finished');
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.late('STG') where id = 'STG';
+delete from public.players where id = pg_temp.late('STG');
+select pg_temp.assert_eq('12 a finished game gets no replacement nominee (only the foreign key clears the removed one)', (pg_temp.g('STG')).pending_host_player_id, null::uuid);
+
+-- 26. A HOST seat removed with no nominee in place nominates the next eligible player in the same statement (whoever deletes it);
+-- with a nominee in place the nomination stays; with nobody eligible nothing changes.
+select pg_temp.remk('STG', 'active');
+update public.games set host_player_id = pg_temp.late('STG') where id = 'STG';
+delete from public.players where id = pg_temp.late('STG');
+select pg_temp.assert_eq('26 a direct host-seat delete nominates the successor', (pg_temp.g('STG')).pending_host_player_id, pg_temp.early('STG'));
+select pg_temp.remk('STG', 'active');
+insert into public.players (id, game_id, name, joined_at) values ('00000000-0000-0000-0000-0000000005ee', 'STG', 'Third', now());
+update public.games set host_player_id = pg_temp.late('STG'), pending_host_player_id = '00000000-0000-0000-0000-0000000005ee', pending_host_nominated_at = now() where id = 'STG';
+delete from public.players where id = pg_temp.late('STG');
+select pg_temp.assert_eq('26 ...an existing nominee stays', (pg_temp.g('STG')).pending_host_player_id, '00000000-0000-0000-0000-0000000005ee'::uuid);
+select pg_temp.remk('STG', 'active');
+update public.games set host_player_id = pg_temp.late('STG') where id = 'STG';
+delete from public.players where id = pg_temp.early('STG');
+delete from public.players where id = pg_temp.late('STG');
+select pg_temp.assert_eq('26 ...nobody eligible: nothing is nominated', (pg_temp.g('STG')).pending_host_player_id, null::uuid);
+
+-- 27. A spectator is never promoted to a player in a game its host ended (the insert guard's twin); every other promotion and every demotion works.
+select pg_temp.remk('STG', 'active');
+update public.players set spectator = true where id = pg_temp.early('STG');
+update public.players set spectator = false where id = pg_temp.early('STG');
+select pg_temp.assert_eq('27 a promotion in a live game works', (select spectator from public.players where id = pg_temp.early('STG')), false);
+update public.players set spectator = true where id = pg_temp.early('STG');
+update public.games set status = 'finished', result_reason = 'admin_ended', finished_at = now() where id = 'STG';
+update public.players set spectator = false where id = pg_temp.early('STG');
+select pg_temp.assert_eq('27 a promotion in a game that finished another way still works (unchanged)', (select spectator from public.players where id = pg_temp.early('STG')), false);
+update public.players set spectator = true where id = pg_temp.early('STG');
+update public.games set result_reason = 'host_ended' where id = 'STG';
+do $$ begin
+  begin
+    update public.players set spectator = false where id = pg_temp.early('STG');
+    raise exception 'FAIL 27 the promotion into a host-ended game was allowed';
+  exception when sqlstate 'P0001' then
+    if sqlerrm not like 'game_finished:%' then raise; end if;
+  end;
+end $$;
+select pg_temp.assert_eq('27 ...the spectator stays a spectator', (select spectator from public.players where id = pg_temp.early('STG')), true);
+update public.players set name = 'Renamed' where id = pg_temp.early('STG');
 
 
 -- 24. A nominee who leaves while a CURRENT host is still seated just cancels the transfer (the host is never nominated to themselves);
