@@ -74,7 +74,14 @@ export function UnoFinalResultsShareBlock({
   const displayWinner = noWinner
     ? null
     : teamMode
-      ? [standings[0]?.name, standings[1]?.name].filter(Boolean).join(' & ') || null
+      ? // a teammate who left is not named (the finish names the remaining winner); filter AFTER taking the pair so an
+        // opponent never becomes a winner
+        standings
+          .slice(0, 2)
+          .filter((row) => !(session?.left_player_ids ?? []).includes(row.playerId))
+          .map((row) => row.name)
+          .filter(Boolean)
+          .join(' & ') || null
       : (winnerName ?? standings.find((row) => row.rank === 1)?.name ?? null)
 
   const winnerStanding = noWinner

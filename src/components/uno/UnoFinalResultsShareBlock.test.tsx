@@ -64,6 +64,12 @@ describe('UnoFinalResultsShareBlock winners follow the effective Team-Up rule', 
     expect(share).toHaveBeenLastCalledWith(expect.objectContaining({ whotWinnerName: 'Player A & Player C' }))
   })
 
+  it('Classic Team-Up does not name a teammate who left (the pair is taken first, then the leaver dropped)', () => {
+    renderBlock({ session: { turn_order: ['A', 'B', 'C', 'D'], winner_player_id: 'C', left_player_ids: ['A'] } })
+    expect(hero).toHaveBeenLastCalledWith(expect.objectContaining({ winnerName: 'Player C' }))
+    expect(share).toHaveBeenLastCalledWith(expect.objectContaining({ whotWinnerName: 'Player C' }))
+  })
+
   it('No Mercy keeps the stored Team-Up flag but ranks individually: ONE winner in the hero, the share and the standings', () => {
     renderBlock({ game: { uno_mode: 'no_mercy' }, session: { winner_player_id: 'A', finish_order: ['A'] } })
     expect(hero).toHaveBeenLastCalledWith(expect.objectContaining({ winnerName: 'Player A' }))

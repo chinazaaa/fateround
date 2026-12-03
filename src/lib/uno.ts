@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { internalErrorMessage } from '@/lib/api-errors'
+import { INTERNAL_ERROR_MESSAGE, internalErrorMessage } from '@/lib/api-errors'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import { callFinishRpc, roundPayload, type FinishResult, type FinishRound } from '@/lib/finish-session'
@@ -1588,7 +1588,12 @@ async function finishMoveWithKnockouts(
     patch: {
       ...move.patch,
       eliminated_player_ids: plan.nextEliminated,
-      draw_pile: shuffle([...((session.draw_pile as UnoCard[] | null) ?? []).filter(Boolean), ...koCards]),
+      // the pile AFTER the move's own penalty draws (a swap patch carries none, so it keeps the session pile): building it
+      // from the pre-move session pile would put a penalised card in both the pile and a surviving hand
+      draw_pile: shuffle([
+        ...(((move.patch.draw_pile ?? session.draw_pile) as UnoCard[] | null) ?? []).filter(Boolean),
+        ...koCards,
+      ]),
       winner_player_id: end.winnerId,
       status_message: end.statusMessage,
     },
@@ -3628,9 +3633,15 @@ async function expireUnoTurn(
     const result = await pending
     if (result.error === UNO_TIMES_UP_ERROR) return {}
     if (result.already) return { skipped: true, idle: true }
-    if (result.error) {
-      const { data: now } = await supabase.from('uno_sessions').select('phase').eq('game_id', gameId).maybeSingle()
-      if (now?.phase === 'finished') return { skipped: true, idle: true }
+    // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200
+    if (result.error && result.error !== INTERNAL_ERROR_MESSAGE) {
+      const { data: now, error: phaseError } = await supabase
+        .from('uno_sessions')
+        .select('phase')
+        .eq('game_id', gameId)
+        .maybeSingle()
+      // a failed phase read keeps the move's own error; only a finished round turns a refusal into idle
+      if (!phaseError && now?.phase === 'finished') return { skipped: true, idle: true }
     }
     return result
   }

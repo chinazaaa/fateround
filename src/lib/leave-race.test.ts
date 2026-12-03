@@ -292,6 +292,7 @@ function unoTables(): Tables {
 // every Math.random spy is undone after each test, also when an assertion in the middle of it fails
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.useRealTimers()
 })
 
 function recordWrites(db: ReturnType<typeof makeDb>) {
@@ -1014,12 +1015,14 @@ describe('processUnoExpireTurn: only a LOST finish is a conflict', () => {
 
   it('a game timer that expires inside the delegated move ends the round and counts as success for the poke', async () => {
     const t = due()
+    // the round's start and duration stay fixed (they identify the round); a fake clock runs past the deadline instead
+    vi.useFakeTimers({ toFake: ['Date'] })
     Object.assign(t.games[0], { game_duration_seconds: 60, session_started_at: new Date().toISOString() })
     let gameReads = 0
     const db = makeDb(t, {
       afterSessionRead: (table) => {
-        // the poke's own expiry check read the timer as still running; by the delegated move's read it has run out
-        if (table === 'games' && ++gameReads === 1) t.games[0].session_started_at = '2020-01-01T00:00:00.000Z'
+        // the poke's own expiry check read the timer as still running; by the delegated move's read (the second) it has run out
+        if (table === 'games' && ++gameReads === 2) vi.setSystemTime(Date.now() + 120_000)
       },
     })
     const rec = recordWrites(db)
@@ -1272,6 +1275,26 @@ describe('review round fixes (6173099944): a swap or rotation whose knockout end
   })
 })
 
+describe('review round fixes: delegated expiry keeps database errors', () => {
+  it('a failed hand read in the delegated move stays an error even when a competing finisher ended the round', async () => {
+    const t = going()
+    t.uno_sessions[0].turn_deadline_at = '2020-01-01T00:00:00.000Z'
+    let handReads = 0
+    let failNow = false
+    const db = makeDb(t, {
+      failSelect: (table) => {
+        if (table !== 'uno_player_hands') return false
+        failNow = ++handReads >= 2 // the poke's own read answers, the delegated move's reload fails
+        if (failNow) t.uno_sessions[0].phase = 'finished' // and the round is finished before the phase reread
+        return failNow
+      },
+    })
+    const result = await processUnoExpireTurn(db.supabase, 'G')
+    expect(result.error).toBe(INTERNAL_ERROR_MESSAGE)
+    expect(result.skipped).toBeUndefined()
+  })
+})
+
 describe('review round fixes: the game timer answers with the expiry outcome', () => {
   const timedTurn = () => {
     const t = going({ game_duration_seconds: 60 })
@@ -1386,6 +1409,7 @@ describe('review round fixes (6170669852): lost claims, delegated expiry, 0-rota
   it('a delegated move that finds the round finished by another finisher is idle for the timer, not a conflict', async () => {
     const t = going()
     t.uno_sessions[0].turn_deadline_at = '2020-01-01T00:00:00.000Z'
+    vi.useFakeTimers({ toFake: ['Date'] })
     Object.assign(t.games[0], { game_duration_seconds: 60, session_started_at: new Date().toISOString() })
     let gameReads = 0
     const db = makeDb(t, {
@@ -1393,8 +1417,10 @@ describe('review round fixes (6170669852): lost claims, delegated expiry, 0-rota
         if (table !== 'games') return
         gameReads += 1
         // the poke read the timer as running; the delegated move sees it run out, and a competing finisher got there first
-        if (gameReads === 1) t.games[0].session_started_at = '2020-01-01T00:00:00.000Z'
-        if (gameReads === 2) t.uno_sessions[0].phase = 'finished'
+        if (gameReads === 2) {
+          vi.setSystemTime(Date.now() + 120_000)
+          t.uno_sessions[0].phase = 'finished'
+        }
       },
     })
     expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true })
@@ -1422,6 +1448,48 @@ describe('review round fixes (6170669852): lost claims, delegated expiry, 0-rota
     expect(stats.uno_hs_knockouts).toBe(1)
     expect(Object.keys(stats).length).toBeGreaterThan(1)
   })
+
+  // every card id sits in exactly one place (draw pile, discard pile, the top card or a hand) once a terminal path has finished
+  const cardIds = (t: Tables) =>
+    [
+      t.uno_sessions[0].top_card as { id: string },
+      ...((t.uno_sessions[0].draw_pile as { id: string }[]) ?? []),
+      ...((t.uno_sessions[0].discard_pile as { id: string }[]) ?? []),
+      ...t.uno_player_hands.flatMap((h) => (h.cards as { id: string }[]) ?? []),
+    ]
+      .map((c) => c.id)
+      .sort()
+
+  for (const penalised of [false, true]) {
+    it(`a terminal 0 rotation conserves every card exactly once${penalised ? ' (a missed-UNO penalty drawn first)' : ''}`, async () => {
+      const t = going({ uno_mode: 'no_mercy', uno_no_mercy_win: 'last_standing' })
+      Object.assign(t.uno_sessions[0], {
+        turn_order: ['A', 'B'],
+        top_card: num('top', 'red', 3),
+        draw_pile: [num('p1', 'blue', 1), num('p2', 'blue', 2), num('p3', 'blue', 3)],
+        discard_pile: [],
+        uno_pending_player: penalised ? 'B' : null,
+        uno_called: false,
+      })
+      t.players = t.players.filter((p) => ['A', 'B'].includes(p.id as string))
+      t.uno_player_hands = t.uno_player_hands.filter((h) => ['A', 'B'].includes(h.player_id as string))
+      t.uno_player_hands[0].cards = [
+        num('zero', 'red', 0),
+        ...Array.from({ length: 25 }, (_, i) => num(`a${i}`, 'blue', 1)),
+      ]
+      t.uno_player_hands[1].cards = [num('B1', 'blue', 9)]
+      const before = cardIds(t)
+      const db = makeDb(t)
+      expect(await processUnoPlay(db.supabase, 'G', 'A', 'zero')).toEqual({})
+      expect(t.uno_sessions[0].phase).toBe('finished')
+      expect(t.uno_sessions[0].eliminated_player_ids).toEqual(['B'])
+      expect(cardIds(t)).toEqual(before)
+      if (penalised) {
+        // the penalty really drew from the pile: the penalised seat's cards moved on into the surviving hand
+        expect(((t.uno_sessions[0].draw_pile as unknown[]) ?? []).length).toBeGreaterThan(0)
+      }
+    })
+  }
 
   it('the loader reads the session BEFORE the hands (hands can only be as new as the version a finish claims)', async () => {
     const t = going()
