@@ -1086,8 +1086,10 @@ async function finishUnoRound(
 }
 
 /** Action result for a finish that must end the request: error -> error, lost CAS -> skipped, landed -> success. */
-function finishOutcome(finished: FinishResult): { error?: string; skipped?: boolean } {
+function finishOutcome(finished: FinishResult): { error?: string; skipped?: boolean; already?: boolean } {
   if (finished.error) return { error: finished.error }
+  // `already`: another finisher committed first, the round is over (a timer request treats it as idle, not as a conflict)
+  if (finished.already) return { skipped: true, already: true }
   return finished.won ? {} : { skipped: true }
 }
 
@@ -1130,6 +1132,18 @@ async function finalizeIfGameExpired(
     round: { sessionStartedAt, gameDurationSeconds },
   })
 }
+
+/**
+ * A delegated timer action acts only on the turn whose deadline the expiry observed: the session version it read (every
+ * turn change, move and deadline restart is a new version, and the claim of the action's own write compares the same
+ * version). A freshly loaded session with another version is a turn that is not due, so the action refuses without writing.
+ */
+function turnNoLongerDue(session: { updated_at: string }, observedVersion?: string): boolean {
+  return observedVersion !== undefined && session.updated_at !== observedVersion
+}
+
+/** Result of a delegated timer action that found the turn it was to expire already replaced. */
+const STALE_TURN_RESULT = { skipped: true, stale: true } as const
 
 /** The message of a manual action that found the round's timer expired and ended it. */
 const UNO_TIMES_UP_ERROR = "Time's up — the game has ended"
@@ -1796,8 +1810,8 @@ export async function processUnoPlay(
   playerId: string,
   cardId: string,
   callUno = false,
-  opts?: { jumpIn?: boolean }
-): Promise<{ error?: string; skipped?: boolean }> {
+  opts?: { jumpIn?: boolean; observedVersion?: string }
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
   const {
     error: loadError,
     session,
@@ -1810,6 +1824,7 @@ export async function processUnoPlay(
   } = await loadGameState(supabase, gameId)
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  if (turnNoLongerDue(session, opts?.observedVersion)) return STALE_TURN_RESULT
   if (session.phase === 'finished') return { error: 'Game is finished' }
 
   const expired = await finalizeIfGameExpired(
@@ -2395,8 +2410,9 @@ export async function processUnoPlayMulti(
 export async function processUnoDraw(
   supabase: SupabaseClient,
   gameId: string,
-  playerId: string
-): Promise<{ error?: string; skipped?: boolean }> {
+  playerId: string,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
   const {
     error: loadError,
     session,
@@ -2409,6 +2425,7 @@ export async function processUnoDraw(
   } = await loadGameState(supabase, gameId)
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
   if (session.phase === 'finished') return { error: 'Game is finished' }
 
   const expired = await finalizeIfGameExpired(
@@ -2472,7 +2489,9 @@ export async function processUnoDraw(
     if (hasPlayableCard(hand, session)) {
       return { error: 'Draw pile is empty — play a card from your hand' }
     }
-    if (!anyPlayerCanPlay(handsAfterPenalty, session)) {
+    // An unpaid forced No Mercy penalty (nothing could be drawn for it) ends the round exactly like the partial-draw branch:
+    // advancing would leave `draw_penalty` set on a seat that was handed no cards to pay it.
+    if ((penalty > 0 && rules.mode === 'no_mercy') || !anyPlayerCanPlay(handsAfterPenalty, session)) {
       // Rank on the penalised hands and commit that hand and the (now empty) piles in the same finish.
       const ended = await finishByLowestHand(
         supabase,
@@ -2753,8 +2772,9 @@ export async function processUnoDraw(
 export async function processUnoPass(
   supabase: SupabaseClient,
   gameId: string,
-  playerId: string
-): Promise<{ error?: string; skipped?: boolean }> {
+  playerId: string,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
   const {
     error: loadError,
     session,
@@ -2767,6 +2787,7 @@ export async function processUnoPass(
   } = await loadGameState(supabase, gameId)
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
   if (session.phase === 'finished') return { error: 'Game is finished' }
 
   const expired = await finalizeIfGameExpired(
@@ -2815,8 +2836,9 @@ export async function processUnoChoose(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  color: UnoColor
-): Promise<{ error?: string; skipped?: boolean }> {
+  color: UnoColor,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
   const {
     error: loadError,
     session,
@@ -2829,6 +2851,7 @@ export async function processUnoChoose(
   } = await loadGameState(supabase, gameId)
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
 
   // Wild Color Roulette resolves through the same endpoint but takes a different flow — the
   // player reveals cards from the pile until they hit their named colour. Dispatch early.
@@ -3252,8 +3275,9 @@ export async function processUnoChallenge(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  challenge: boolean
-): Promise<{ error?: string; skipped?: boolean }> {
+  challenge: boolean,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
   const {
     error: loadError,
     session,
@@ -3266,6 +3290,7 @@ export async function processUnoChallenge(
   } = await loadGameState(supabase, gameId)
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
 
   const expired = await finalizeIfGameExpired(
     supabase,
@@ -3422,8 +3447,9 @@ export async function processUnoSwap(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  targetId: string
-): Promise<{ error?: string; skipped?: boolean }> {
+  targetId: string,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
   const {
     error: loadError,
     session,
@@ -3436,6 +3462,7 @@ export async function processUnoSwap(
   } = await loadGameState(supabase, gameId)
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
 
   const expired = await finalizeIfGameExpired(
     supabase,
@@ -3628,11 +3655,12 @@ async function expireUnoTurn(
   // back, the locked row decides, so a round that is finished now is not an error. A genuine lost claim stays a
   // conflict (it is `skipped`, not an error) and a failed read keeps the move's own error.
   const settle = async (
-    pending: Promise<{ error?: string; skipped?: boolean; already?: boolean }>
+    pending: Promise<{ error?: string; skipped?: boolean; already?: boolean; stale?: boolean }>
   ): Promise<{ error?: string; skipped?: boolean; idle?: boolean }> => {
     const result = await pending
     if (result.error === UNO_TIMES_UP_ERROR) return {}
-    if (result.already) return { skipped: true, idle: true }
+    // the turn that was due has been replaced (a move landed after the due check): nothing is due, nothing was written
+    if (result.already || result.stale) return { skipped: true, idle: true }
     // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200
     if (result.error && result.error !== INTERNAL_ERROR_MESSAGE) {
       const { data: now, error: phaseError } = await supabase
@@ -3683,18 +3711,18 @@ async function expireUnoTurn(
   }
 
   if (session.phase === 'choose_color') {
-    return settle(processUnoChoose(supabase, gameId, currentId, dominantColor(hand)))
+    return settle(processUnoChoose(supabase, gameId, currentId, dominantColor(hand), session.updated_at))
   }
 
   if (session.phase === 'challenge_window') {
     // Auto-accept on timeout — the safe default.
-    return settle(processUnoChallenge(supabase, gameId, currentId, false))
+    return settle(processUnoChallenge(supabase, gameId, currentId, false, session.updated_at))
   }
 
   if (session.phase === 'swap_target') {
     // Auto-swap with the first other active player on timeout.
     const targetId = (session.turn_order ?? []).find((id) => id !== currentId && unoHandCount(hands, id) > 0)
-    if (targetId) return settle(processUnoSwap(supabase, gameId, currentId, targetId))
+    if (targetId) return settle(processUnoSwap(supabase, gameId, currentId, targetId, session.updated_at))
     // No one to swap with — just resume play.
     const direction = session.direction < 0 ? -1 : 1
     const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
@@ -3715,7 +3743,7 @@ async function expireUnoTurn(
 
   // Already drew this turn and idled — keep the card (auto-pass), the safe default.
   if (session.drawn_card_id) {
-    return settle(processUnoPass(supabase, gameId, currentId))
+    return settle(processUnoPass(supabase, gameId, currentId, session.updated_at))
   }
 
   if (hasPlayableCard(hand, session)) {
@@ -3724,10 +3752,14 @@ async function expireUnoTurn(
     const nonWild = playable.filter((c) => !isWildCard(c))
     const pool = nonWild.length > 0 ? nonWild : playable
     const card = [...pool].sort((a, b) => cardPoints(a) - cardPoints(b))[0]!
-    return settle(processUnoPlay(supabase, gameId, currentId, card.id, hand.length - 1 === 1))
+    return settle(
+      processUnoPlay(supabase, gameId, currentId, card.id, hand.length - 1 === 1, {
+        observedVersion: session.updated_at,
+      })
+    )
   }
 
-  return settle(processUnoDraw(supabase, gameId, currentId))
+  return settle(processUnoDraw(supabase, gameId, currentId, session.updated_at))
 }
 
 export async function finishExpiredUnoGame(

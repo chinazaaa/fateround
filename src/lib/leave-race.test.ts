@@ -1275,6 +1275,107 @@ describe('review round fixes (6173099944): a swap or rotation whose knockout end
   })
 })
 
+describe('review round fixes (6178630509): a delegated timer action acts only on the turn that was due', () => {
+  // each delegated action of the expiry: the state it fires in, and a mutator for the poke's first read
+  const cases: { name: string; setup: (t: Tables) => void }[] = [
+    { name: 'play (the last card)', setup: () => {} },
+    {
+      name: 'draw',
+      setup: (t) => {
+        t.uno_player_hands[0].cards = [num('A1', 'blue', 9)]
+        Object.assign(t.uno_sessions[0], {
+          draw_pile: [num('p1', 'green', 1), num('p2', 'green', 2)],
+          discard_pile: [],
+        })
+      },
+    },
+    { name: 'pass', setup: (t) => Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' }) },
+    {
+      name: 'choose a colour',
+      setup: (t) => Object.assign(t.uno_sessions[0], { phase: 'choose_color', top_card: { id: 'w', kind: 'wild' } }),
+    },
+    { name: 'challenge', setup: (t) => Object.assign(t.uno_sessions[0], { phase: 'challenge_window' }) },
+    { name: 'swap', setup: (t) => Object.assign(t.uno_sessions[0], { phase: 'swap_target' }) },
+  ]
+
+  for (const c of cases) {
+    const dueTurn = () => {
+      const t = going()
+      t.uno_sessions[0].turn_deadline_at = '2020-01-01T00:00:00.000Z'
+      c.setup(t)
+      return t
+    }
+
+    it(`${c.name}: a manual move that keeps the same player on a NEW turn between the due check and the action makes the expiry do nothing`, async () => {
+      const t = dueTurn()
+      let reads = 0
+      const db = makeDb(t, {
+        afterSessionRead: (table) => {
+          if (table !== 'uno_sessions' || ++reads !== 1) return
+          // the same seat is on turn again with a fresh deadline (a stacking/skip/reverse that returns the turn to it)
+          t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+          t.uno_sessions[0].turn_deadline_at = '2999-01-01T00:00:00.000Z'
+        },
+      })
+      const rec = recordWrites(db)
+      const expected = structuredClone(t)
+      Object.assign(expected.uno_sessions[0], {
+        updated_at: '2026-01-01T00:00:09.000Z',
+        turn_deadline_at: '2999-01-01T00:00:00.000Z',
+      })
+      expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true })
+      expect(rec.mutations).toEqual([])
+      expect(rec.rpcs).toEqual([])
+      // nothing was written: the tables are exactly what the manual move left
+      expect(t).toEqual(expected)
+    })
+
+    it(`${c.name}: with no move in between the same expiry does act (the guard is not a blanket refusal)`, async () => {
+      const t = dueTurn()
+      const db = makeDb(t)
+      const rec = recordWrites(db)
+      const result = await processUnoExpireTurn(db.supabase, 'G')
+      expect(result).not.toEqual({ skipped: true })
+      expect(rec.mutations.length + rec.rpcs.length).toBeGreaterThan(0)
+    })
+  }
+})
+
+describe('review round fixes (6178630509): already-finished outcomes and unpayable penalties', () => {
+  it('a delegated finishing play that finds the round finished by another request is idle, not a conflict', async () => {
+    const t = going()
+    t.uno_sessions[0].turn_deadline_at = '2020-01-01T00:00:00.000Z'
+    let reads = 0
+    const db = makeDb(t, {
+      afterSessionRead: (table) => {
+        // the delegated move's own read (the second) saw a live round; another request finishes it before the finish call
+        if (table === 'uno_sessions' && ++reads === 2) t.uno_sessions[0].phase = 'finished'
+      },
+    })
+    const rec = recordWrites(db)
+    expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true })
+    expect(finishCalls(rec)).toHaveLength(1)
+  })
+
+  it('No Mercy: a forced penalty that the empty deck cannot pay ends the round even when another seat could stack', async () => {
+    const t = going({ uno_mode: 'no_mercy' })
+    Object.assign(t.uno_sessions[0], {
+      draw_pile: [],
+      discard_pile: [],
+      draw_penalty: 2,
+      draw_penalty_kind: 'draw2',
+      draw_stack_chain: 0,
+    })
+    t.uno_player_hands[1].cards = [{ id: 'B1', color: 'blue', kind: 'draw2' }]
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
+    expect(finishCalls(rec)).toHaveLength(1)
+    expect(rec.mutations).toEqual([])
+    expect(t.uno_sessions[0].phase).toBe('finished')
+  })
+})
+
 describe('review round fixes: delegated expiry keeps database errors', () => {
   it('a failed hand read in the delegated move stays an error even when a competing finisher ended the round', async () => {
     const t = going()
@@ -1484,10 +1585,16 @@ describe('review round fixes (6170669852): lost claims, delegated expiry, 0-rota
       expect(t.uno_sessions[0].phase).toBe('finished')
       expect(t.uno_sessions[0].eliminated_player_ids).toEqual(['B'])
       expect(cardIds(t)).toEqual(before)
-      if (penalised) {
-        // the penalty really drew from the pile: the penalised seat's cards moved on into the surviving hand
-        expect(((t.uno_sessions[0].draw_pile as unknown[]) ?? []).length).toBeGreaterThan(0)
-      }
+      // where the cards are: the penalty draws from the END of the pile (p3, p2) into B's hand, and the 0 rotation hands
+      // B's hand to the surviving A; without the penalty the pile is untouched and A holds only B1
+      const ids = (cards: unknown) => ((cards as { id: string }[]) ?? []).map((c) => c.id)
+      const survivor = t.uno_player_hands.find((h) => h.player_id === 'A')!
+      expect(ids(survivor.cards).sort()).toEqual(penalised ? ['B1', 'p2', 'p3'] : ['B1'])
+      // (the knocked-out B's 25 cards return to the pile, so the pile is checked for these three cards only)
+      const pile = ids(t.uno_sessions[0].draw_pile)
+      expect(pile.filter((id) => ['p1', 'p2', 'p3'].includes(id)).sort()).toEqual(
+        penalised ? ['p1'] : ['p1', 'p2', 'p3']
+      )
     })
   }
 
