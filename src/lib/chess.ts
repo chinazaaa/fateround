@@ -1,5 +1,6 @@
 import { Chess } from 'chess.js'
 import { internalErrorMessage } from '@/lib/api-errors'
+import { deleteSeatIfGameOpen } from '@/lib/seat-removal'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { markGameFinished } from '@/lib/game-finish'
 import type { ChessColor, ChessSession } from '@/types'
@@ -502,7 +503,7 @@ export async function removeChessPlayer(
   gameId: string,
   playerId: string,
   playerName?: string
-): Promise<{ error: string | null }> {
+): Promise<{ error: string | null; gameFinished?: true }> {
   const { data: sessionRaw } = await supabase.from('chess_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as ChessSession | null
 
@@ -531,11 +532,10 @@ export async function removeChessPlayer(
     if (sessionError) return { error: internalErrorMessage('chess', sessionError) }
 
     await markGameFinished(supabase, gameId)
-    const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-    return { error: error?.message ?? null }
+    return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: false })
   }
 
   // Already finished, still in the lobby, or not one of the seated players — just drop the row.
-  const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-  return { error: error?.message ?? null }
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
+  return removal
 }

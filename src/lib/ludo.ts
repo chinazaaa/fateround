@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { finishedPieceCount } from './ludo-pieces'
 import { internalErrorMessage } from '@/lib/api-errors'
+import { deleteSeatIfGameOpen } from '@/lib/seat-removal'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import type { LudoColor, LudoDiceRoll, LudoPiece, LudoPlayerState, LudoSession, LudoVariant, Player } from '@/types'
@@ -1149,7 +1150,7 @@ export async function removeLudoPlayer(
   gameId: string,
   playerId: string,
   playerName?: string
-): Promise<{ error: string | null }> {
+): Promise<{ error: string | null; gameFinished?: true }> {
   const { data: sessionRaw } = await supabase.from('ludo_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as LudoSession | null
   const order = session ? [...(session.turn_order ?? [])] : []
@@ -1201,12 +1202,12 @@ export async function removeLudoPlayer(
 
     await supabase.from('ludo_player_state').delete().eq('game_id', gameId).eq('player_id', playerId)
     if (finishing) await markGameFinished(supabase, gameId)
-    const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-    return { error: error?.message ?? null }
+    return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: false })
   }
 
   // Lobby, spectator, already-finished, or not in the turn order — just drop their state + row.
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
+  if (removal.error || removal.gameFinished) return removal
   await supabase.from('ludo_player_state').delete().eq('game_id', gameId).eq('player_id', playerId)
-  const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-  return { error: error?.message ?? null }
+  return removal
 }

@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
+import { deleteSeatIfGameOpen } from '@/lib/seat-removal'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import type { Player, SnakeLadderColor, SnakeLadderEvent, SnakeLadderPlayerState, SnakeLadderSession } from '@/types'
@@ -458,7 +459,7 @@ export async function removeSnakeAndLadderPlayer(
   gameId: string,
   playerId: string,
   playerName?: string
-): Promise<{ error: string | null }> {
+): Promise<{ error: string | null; gameFinished?: true }> {
   const { data: sessionRaw } = await supabase
     .from('snake_ladder_sessions')
     .select('*')
@@ -511,14 +512,14 @@ export async function removeSnakeAndLadderPlayer(
 
     await supabase.from('snake_ladder_player_state').delete().eq('game_id', gameId).eq('player_id', playerId)
     if (finishing) await markGameFinished(supabase, gameId)
-    const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-    return { error: error?.message ?? null }
+    return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: false })
   }
 
   // Lobby, spectator, already-finished, or not in the turn order — just drop their state + row.
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
+  if (removal.error || removal.gameFinished) return removal
   await supabase.from('snake_ladder_player_state').delete().eq('game_id', gameId).eq('player_id', playerId)
-  const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-  return { error: error?.message ?? null }
+  return removal
 }
 
 export type SnakeLadderHostMode = 'spectator' | 'player'

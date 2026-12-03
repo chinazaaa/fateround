@@ -261,6 +261,11 @@ describe('cleanupFinishedSession — the one session-bound cleanup', () => {
     const { supabase, recorded } = mockSupabase()
     expect(await cleanupFinishedSession(supabase, 'G', gameType as never, FINISHED_AT)).toBeNull()
     expect(recorded.deletes).toEqual(['anonymous_messages', 'anonymous_room_bans'])
+    // Bound to the finished session: a Play Again's messages and bans (created after the finish) are never reached.
+    expect(recorded.deleteBounds).toEqual([
+      ['created_at', FINISHED_AT],
+      ['created_at', FINISHED_AT],
+    ])
   })
 
   it('a failing round update still runs the Codewords chat wipe bound to FINISHED_AT, and returns the round error', async () => {

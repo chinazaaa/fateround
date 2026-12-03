@@ -14,6 +14,12 @@ const ALLOWED: Record<string, Record<string, number>> = {
   settle_host_leave: { 'src/app/api/players/route.ts': 1 },
   end_game_if_host_alone: { 'src/app/api/players/route.ts': 1 },
   remove_player_if_game_open: { 'src/lib/codewords.ts': 1 },
+  delete_seat_if_game_open: { 'src/lib/seat-removal.ts': 1 },
+}
+
+/** A literal `.rpc('fn', …)` call: whitespace may sit before the parenthesis and between it and the name (`.rpc ('fn'`). */
+function rpcCallPattern(fn: string): RegExp {
+  return new RegExp(`\\.rpc\\s*\\(\\s*['"\`]${fn}['"\`]`, 'g')
 }
 
 function sourceFiles(dir: string, out: string[] = []): string[] {
@@ -25,11 +31,23 @@ function sourceFiles(dir: string, out: string[] = []): string[] {
   return out
 }
 
+describe('the RPC call matcher', () => {
+  it.each([`.rpc('f', {})`, `.rpc ('f', {})`, `.rpc(\n 'f',`, `.rpc\n(\n"f"`, '.rpc(`f`)'])(
+    'counts %j as a call of f',
+    (src) => {
+      expect(src.match(rpcCallPattern('f'))).toHaveLength(1)
+    }
+  )
+  it('does not count another function that merely starts with the name', () => {
+    expect(`.rpc('fg', {})`.match(rpcCallPattern('f'))).toBeNull()
+  })
+})
+
 describe('service-role-only database functions', () => {
   const files = sourceFiles(join(process.cwd(), 'src'))
 
   it.each(Object.entries(ALLOWED))('%s is called only from the audited call sites', (fn, allowed) => {
-    const pattern = new RegExp(`\\.rpc\\(\\s*['"]${fn}['"]`, 'g')
+    const pattern = rpcCallPattern(fn)
     const callers: Record<string, number> = {}
     for (const f of files) {
       const count = (readFileSync(f, 'utf8').match(pattern) ?? []).length

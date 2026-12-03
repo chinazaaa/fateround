@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { markGameFinished } from '@/lib/game-finish'
+import { deleteSeatIfGameOpen } from '@/lib/seat-removal'
 import { mahjongRulesetConfig, parseMahjongRuleOptions, parseMahjongRuleset } from '@/lib/mahjong-rulesets'
 import type {
   MahjongClaimType,
@@ -1281,10 +1282,12 @@ export async function removeMahjongPlayer(
   gameId: string,
   playerId: string,
   playerName?: string
-): Promise<{ error: string | null }> {
+): Promise<{ error: string | null; gameFinished?: true }> {
   const { data: sessionRaw } = await supabase.from('mahjong_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as MahjongSession | null
   const now = new Date().toISOString()
+  // Whether this call closed the table itself (a forfeit): then the seat goes with the leaver whatever the game's status is.
+  let closedByThisLeave = false
 
   if (session && session.phase !== 'finished' && session.turn_order.includes(playerId)) {
     const turnOrder = session.turn_order.filter((id) => id !== playerId)
@@ -1306,15 +1309,16 @@ export async function removeMahjongPlayer(
 
     const finish = await markGameFinished(supabase, gameId, now)
     if (finish.error) return { error: finish.error.message }
+    closedByThisLeave = true
   }
 
+  // The seat first (the state rows cascade off it): a finished game whose result landed after the session read keeps it.
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: !closedByThisLeave })
+  if (removal.error || removal.gameFinished) return removal
   const { error: stateError } = await supabase
     .from('mahjong_player_state')
     .delete()
     .eq('game_id', gameId)
     .eq('player_id', playerId)
-  if (stateError) return { error: stateError.message }
-
-  const { error: playerError } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-  return { error: playerError?.message ?? null }
+  return { error: stateError?.message ?? null }
 }

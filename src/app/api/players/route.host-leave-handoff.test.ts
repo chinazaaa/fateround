@@ -86,6 +86,8 @@ let endCommitThenLose = 0
 let failEndCheck = false
 /** A finished host's seat is retained by the removal helper, so host_player_id keeps naming them. */
 let keepSeat = false
+/** Calls of the per-game engines' guarded seat delete. */
+let seatDeleteCalls: Array<{ p_game_id: string; p_player_id: string; p_require_open: boolean }> = []
 /** Deleting a players row fails (the forfeit cleanup cannot remove the seat). */
 let failPlayerDelete = false
 /** A players DELETE commits and then reports an error (its response was lost). */
@@ -483,7 +485,14 @@ async function rpc(name: string, args: Record<string, unknown>) {
       g.status !== 'finished' &&
       g.host_player_id === a.p_player_id &&
       g.sessions_played === (a.p_sessions_played ?? null) &&
-      !tables.players.some((p) => p.game_id === g.id && p.id !== a.p_player_id && !p.is_bot && !p.spectator)
+      !tables.players.some(
+        (p) =>
+          p.game_id === g.id &&
+          p.id !== a.p_player_id &&
+          !p.is_bot &&
+          !p.spectator &&
+          !recordedLeaver(g.id as string, p.id)
+      )
     ) {
       Object.assign(g, {
         status: 'finished',
@@ -545,6 +554,20 @@ async function rpc(name: string, args: Record<string, unknown>) {
     if (acknowledges && (settledStatus === 'nominated' || settledStatus === 'settled')) {
       return { data: { status: 'deleted', handoff_settled: true, handoff: inTxnResult }, error: null }
     }
+    return { data: { status: 'deleted' }, error: null }
+  }
+  // The per-game engines' seat delete (delete_seat_if_game_open): the game row decides, the caller's earlier reads do not.
+  if (name === 'delete_seat_if_game_open') {
+    const a = args as { p_game_id: string; p_player_id: string; p_require_open: boolean }
+    seatDeleteCalls.push(a)
+    const hook = beforeSeatDelete
+    beforeSeatDelete = null
+    hook?.()
+    const g = tables.games.find((x) => x.id === a.p_game_id.toUpperCase())
+    if (!g) return { data: { status: 'game_missing' }, error: null }
+    if (a.p_require_open && g.status === 'finished') return { data: { status: 'game_finished' }, error: null }
+    const seats = builder('players') as unknown as { delete: () => { eq: (k: string, v: unknown) => Promise<unknown> } }
+    await seats.delete().eq('id', a.p_player_id)
     return { data: { status: 'deleted' }, error: null }
   }
   if (name === 'end_game_if_host_alone') {
@@ -653,6 +676,7 @@ beforeEach(() => {
   inTxnSettles = []
   answerWithHandoff = null
   keepSeat = false
+  seatDeleteCalls = []
   failPlayerDelete = false
   afterPlayerDelete = null
   beforeEndCheck = null
@@ -1374,6 +1398,54 @@ describe('DELETE /api/players: an unreachable settle step is an UNRESOLVED hando
     const body = (await res.json()) as { error: string; handoff?: string }
     expect(body.handoff).toBeUndefined()
     expect(body.error).toContain('Game changed')
+  })
+})
+
+describe('DELETE /api/players: a per-game engine seat delete never erases the seat of a game that finished during the leave', () => {
+  // A finish (a normal one, not this leaver's forfeit) commits after the route's reads and before the engine's seat delete.
+  it.each([
+    'chess',
+    'checkers',
+    'checkers_international',
+    'ayo',
+    'yahtzee',
+    'snake_and_ladder',
+    'ludo',
+    'mahjong',
+    'tic_tac_toe',
+  ])(
+    '%s: a host leave whose game finishes before the seat delete keeps the seat and answers the retained leave',
+    async (type) => {
+      setup(type)
+      beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'normal' })
+      const res = await leave()
+      expect(res.status).toBe(200)
+      expect(seatDeleteCalls).toHaveLength(1)
+      expect(seatDeleteCalls[0].p_require_open).toBe(true)
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      // ...and the finished result is untouched (this leave did not end it).
+      expect(tables.games[0].result_reason).toBe('normal')
+      expect(tables.games[0].status).toBe('finished')
+    }
+  )
+
+  it('the same leave with the game still open deletes the seat (the guard only refuses a finished game)', async () => {
+    setup('chess')
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(seatDeleteCalls[0].p_require_open).toBe(true)
+    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
+  })
+
+  it("a forfeit that finished the game itself deletes the leaver's own seat (requireOpen false)", async () => {
+    setup('chess')
+    tables.chess_sessions = [
+      { game_id: 'ABCD', status: 'active', player_white_id: HOST_PID, player_black_id: OTHER_PID, updated_at: 'T' },
+    ]
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(seatDeleteCalls.map((c) => c.p_require_open)).toEqual([false])
+    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
   })
 })
 
@@ -2209,6 +2281,20 @@ describe('DELETE /api/players: the last successor leaves between the end check a
     expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
     // ...and so did the finish's bookkeeping, independently of the round cleanup.
     expect(bookkeeping.calls).toEqual([['ABCD', expect.any(String), false]])
+  })
+
+  it('the last successor RECORDS a leave (seat kept) between the end check and the removal: the guarded removal counts nobody eligible, finishes the game and keeps the host seat', async () => {
+    setup('trivia')
+    // Eligible when the end check ran; recorded as having left (the seat itself stays) by the time the removal runs.
+    beforeSeatDelete = () => {
+      tables.word_rush_sessions = [{ id: 'WR-S1', game_id: 'ABCD', leavers: [OTHER_PID] }]
+    }
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(removeArgs[0].p_host_leave).toBe(true)
+    expect(tables.games[0].status).toBe('finished')
+    expect(tables.games[0].result_reason).toBe('host_ended')
+    expect(tables.players.map((p) => p.id)).toEqual(expect.arrayContaining([HOST_PID, OTHER_PID]))
   })
 })
 

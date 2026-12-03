@@ -84,9 +84,8 @@ async function finishGameRounds(
 /**
  * The ONE cleanup of a finished session's leftovers: its rounds (plus the Two Truths reveal), and the per-feature
  * session data that is deleted rather than kept (Codewords chat; Anonymous Messages messages and bans, which the
- * Secret Message Board shares). Rounds and chat are bound in time to `finishedAt`, the `finished_at` the finish wrote
- * (a replayed session's rows are all created after it); an anonymous room's messages are wiped as a whole, exactly as
- * every other finish of those rooms does. Idempotent. Runs every step and reports the first failure so a retry can
+ * Secret Message Board shares). Rounds, chat, messages and bans are all bound in time to `finishedAt`, the `finished_at` the
+ * finish wrote (a replayed session's rows are all created after it, so a stale cleanup never reaches them). Idempotent. Runs every step and reports the first failure so a retry can
  * finish the rest.
  */
 export async function cleanupFinishedSession(
@@ -100,7 +99,7 @@ export async function cleanupFinishedSession(
   if (isCodewordsGame(gameType)) {
     wipeError = (await clearCodewordsChat(supabase, gameId, finishedAt)).error
   } else if (isAnonymousMessagesGame(gameType) || isSecretMessageGame(gameType)) {
-    wipeError = (await clearAnonymousRoomSessionData(supabase, gameId)).error
+    wipeError = (await clearAnonymousRoomSessionData(supabase, gameId, finishedAt)).error
   }
   return roundsError ?? wipeError
 }

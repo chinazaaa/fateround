@@ -1,4 +1,5 @@
 import { internalErrorMessage } from '@/lib/api-errors'
+import { deleteSeatIfGameOpen } from '@/lib/seat-removal'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { markGameFinished } from '@/lib/game-finish'
 import type { CheckersColor, Draughts10Session, Draughts10Variant } from '@/types'
@@ -1083,7 +1084,7 @@ export async function removeDraughts10Player(
   gameId: string,
   playerId: string,
   playerName?: string
-): Promise<{ error: string | null }> {
+): Promise<{ error: string | null; gameFinished?: true }> {
   const { data: sessionRaw } = await supabase
     .from('checkers10_sessions')
     .select('*')
@@ -1116,10 +1117,9 @@ export async function removeDraughts10Player(
     if (sessionError) return { error: internalErrorMessage('draughts10', sessionError) }
 
     await markGameFinished(supabase, gameId)
-    const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-    return { error: error?.message ?? null }
+    return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: false })
   }
 
-  const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-  return { error: error?.message ?? null }
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
+  return removal
 }

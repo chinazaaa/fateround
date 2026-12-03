@@ -19,6 +19,7 @@ export {
 }
 import { unlockNow } from '@/lib/trophies/instant-unlock'
 import { internalErrorMessage } from '@/lib/api-errors'
+import { deleteSeatIfGameOpen } from '@/lib/seat-removal'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import type { YahtzeeCategory, YahtzeeCategoryPoints, YahtzeePlayerScore, YahtzeeSession } from '@/types'
@@ -736,7 +737,7 @@ export async function removeYahtzeePlayer(
   gameId: string,
   playerId: string,
   playerName?: string
-): Promise<{ error: string | null }> {
+): Promise<{ error: string | null; gameFinished?: true }> {
   const { data: sessionRaw } = await supabase.from('yahtzee_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as YahtzeeSession | null
   const order = session ? [...(session.turn_order ?? [])] : []
@@ -800,12 +801,12 @@ export async function removeYahtzeePlayer(
 
     await supabase.from('yahtzee_player_scores').delete().eq('game_id', gameId).eq('player_id', playerId)
     if (finishing) await markGameFinished(supabase, gameId)
-    const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-    return { error: error ? internalErrorMessage('yahtzee', error) : null }
+    return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: false })
   }
 
   // Lobby, spectator, already-finished, or not in the turn order — just drop their scores + row.
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
+  if (removal.error || removal.gameFinished) return removal
   await supabase.from('yahtzee_player_scores').delete().eq('game_id', gameId).eq('player_id', playerId)
-  const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-  return { error: error ? internalErrorMessage('yahtzee', error) : null }
+  return removal
 }

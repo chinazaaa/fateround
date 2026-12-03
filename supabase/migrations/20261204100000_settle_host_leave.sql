@@ -39,7 +39,7 @@
 -- games whose Play Again does not honour it would let the cron sweep run a finish's bookkeeping against a replayed game.
 --
 -- What this migration changes, for deployers:
---   * new functions: settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open,
+--   * new functions: settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open, delete_seat_if_game_open,
 --     and the trigger functions players_hand_over_pending_host_before_delete / players_require_unfinished_game;
 --   * a new column word_rush_sessions.leavers (empty until the Word Rush leave lands; the election functions already exclude it);
 --   * new TRIGGERS on players: players_hand_over_pending_host_before_delete (BEFORE DELETE) and
@@ -127,10 +127,12 @@ begin
           and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and players.id = any (s.leavers))
           -- Locked, like the election below: a concurrent spectator / bot update of the nominee waits until this
           -- transaction commits, so a nominee judged eligible here is still eligible when the settlement lands.
-          -- Lock order: games row, then the nominee. remove_player_if_game_open follows it (games row first). A removal
-          -- helper that deletes a player directly (the per-game engines, not changed here) locks the player first and then
-          -- needs this games row for ON DELETE SET NULL; if the nominee leaves that way during this settlement,
-          -- PostgreSQL aborts one of the two (the settle call is retried by the app; a leave reports an error and is repeatable).
+          -- Lock order: games row, then the nominee. remove_player_if_game_open and delete_seat_if_game_open (the seat delete of the
+          -- nine per-game engines listed on it) follow it. A bare DELETE of a seat locks the player first and then
+          -- needs this games row (the BEFORE DELETE trigger, ON DELETE SET NULL): such a delete of the nominee, racing this
+          -- settlement, is the one inversion left, and PostgreSQL aborts one of the two (the settle call is retried by the app;
+          -- a leave reports an error and is repeatable). The engines outside this change that still delete bare (Rummy, Whot, UNO, ...)
+          -- are the remaining exposure, and a deadlock there is a transient, retryable error, never a wrong outcome.
           for no key update
         ))
      or (v_game.host_player_id is not null
@@ -318,8 +320,9 @@ grant execute on function public.lock_host_successor(text, uuid) to service_role
 --   * the NOMINEE leaves while the host is still seated: the nomination is simply cleared (nominating the host would open a
 --     transfer to the player who already is host). If the host is gone (or their own removal is the one that just committed),
 --     the nomination moves to the next eligible player;
---   * the HOST leaves with no nominee in place: the oldest eligible player is nominated (nobody eligible: nothing changes, and the
---     settlement or the idle reaper ends the room). With a nominee in place the nomination simply stays.
+--   * the HOST leaves with no nominee in place, or with one that is no longer ELIGIBLE (a spectator, a bot, a recorded leaver): the
+--     oldest eligible player is nominated (nobody eligible: nothing changes, and the settlement or the idle reaper ends the room;
+--     a dead nomination is cleared). With an eligible nominee in place the nomination simply stays.
 -- Without the lock, a nominee removal could judge the host seated, the host's removal commit, and the nomination be cancelled
 -- anyway: a live game with no host and no nominee. The cheap unlocked screen only decides whether this seat matters at all; every
 -- decision below is taken after the lock, against the current row.
@@ -360,12 +363,25 @@ begin
       set pending_host_player_id = v_successor,
           pending_host_nominated_at = case when v_successor is null then pending_host_nominated_at else clock_timestamp() end
       where id = v_game.id and pending_host_player_id = old.id;
-  elsif v_game.host_player_id = old.id and v_game.pending_host_player_id is null then
+  elsif v_game.host_player_id = old.id
+        and (v_game.pending_host_player_id is null
+             -- A nominee counts only while it is still ELIGIBLE (seated here, not a bot, not a spectator, not a recorded Word Rush
+             -- leaver): a nominee who has since spectated (that route does not touch the nomination) must not block the succession,
+             -- or the room would keep a nomination nobody can claim and have no host.
+             or not exists (
+               select 1 from public.players n
+               where n.id = v_game.pending_host_player_id and n.game_id = v_game.id and n.is_bot = false and n.spectator = false
+                 and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_game.id and n.id = any (s.leavers)))) then
     v_successor := public.lock_host_successor(v_game.id, old.id);
     if v_successor is not null then
       update public.games
         set pending_host_player_id = v_successor, pending_host_nominated_at = clock_timestamp()
-        where id = v_game.id and pending_host_player_id is null;
+        where id = v_game.id and pending_host_player_id is not distinct from v_game.pending_host_player_id;
+    elsif v_game.pending_host_player_id is not null then
+      -- Nobody eligible is left: the dead nomination goes (the settlement or the idle reaper ends the room).
+      update public.games
+        set pending_host_player_id = null, pending_host_nominated_at = null
+        where id = v_game.id and pending_host_player_id = v_game.pending_host_player_id;
     end if;
   end if;
   return old;
@@ -586,3 +602,46 @@ $$;
 
 revoke execute on function public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean) from public, anon, authenticated;
 grant execute on function public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean) to service_role;
+
+
+-- The seat delete of every per-game engine (Chess, Checkers, Draughts, Ayo, Yahtzee, Snake & Ladder, Ludo, Mahjong, Tic-Tac-Toe):
+-- ONE statement sequence under the games row lock (FOR NO KEY UPDATE, lock order: games row, then the seat), so the engine's own
+-- earlier read of the session or status cannot decide the delete. With p_require_open the seat of a FINISHED game is KEPT
+-- ('game_finished'): a finish that committed between the engine's read and this delete (a normal finish, not the leaver's own
+-- forfeit) owns the result, and deleting the seat would erase the leaver's row and the score rows that cascade off it. A forfeit
+-- passes p_require_open = false: it has just finished the game itself and its leaver's seat goes with it (the delete trigger then
+-- hands the host seat or the nomination over exactly as for a bare delete, under the same lock). Because the lock is taken
+-- before the seat is touched, a delete of the host or of the nominee here cannot invert the lock order of settle_host_leave /
+-- remove_player_if_game_open (games row first) the way a bare DELETE does.
+create or replace function public.delete_seat_if_game_open(
+  p_game_id text,
+  p_player_id uuid,
+  p_require_open boolean
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_status text;
+  v_deleted integer;
+begin
+  if p_game_id is null or p_player_id is null or p_require_open is null then
+    raise exception 'delete_seat_if_game_open: game id, player id and the require-open flag are required';
+  end if;
+  select status into v_status from public.games where id = upper(p_game_id) for no key update;
+  if not found then
+    return jsonb_build_object('status', 'game_missing');
+  end if;
+  if p_require_open and v_status = 'finished' then
+    return jsonb_build_object('status', 'game_finished');
+  end if;
+  delete from public.players where id = p_player_id and game_id = upper(p_game_id);
+  get diagnostics v_deleted = row_count;
+  return jsonb_build_object('status', 'deleted', 'deleted', v_deleted);
+end;
+$$;
+
+revoke execute on function public.delete_seat_if_game_open(text, uuid, boolean) from public, anon, authenticated;
+grant execute on function public.delete_seat_if_game_open(text, uuid, boolean) to service_role;

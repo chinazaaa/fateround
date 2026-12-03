@@ -60,6 +60,13 @@
 # Case W (a promotion in flight vs the host leaving alone): the promotion holds the games row first; the end check waits for it,
 # SEES the promoted player and does not end the game.
 #
+# Case X (lock order: games row first, everywhere): a HOST LEAVE and the delete of the NOMINEE'S seat are both queued on the games
+# row (held by a third session) with the nominee the oldest eligible successor, the host leave first. The nominee's seat goes through
+# delete_seat_if_game_open (the per-game engines' delete), which takes the games row BEFORE the seat, so it queues behind the host
+# leave without holding the seat; the host leave then locks its successor (that same nominee) and neither waits for the other. A bare
+# DELETE of the nominee would hold the seat first and wait for the games row: PostgreSQL would abort one of the two as a deadlock.
+# Both complete, the host's seat and the nominee's are gone, and the room is left with the third player as the nominee.
+#
 # Sessions are coordinated through pg_stat_activity and an advisory-lock gate, not timing. Fixtures are committed (two
 # sessions cannot share a transaction) and removed on exit. Every identifier is run-specific (worker names, fixture game
 # and player ids, the gate key) and cleanup touches only those, so concurrent runs on one database do not interfere.
@@ -77,10 +84,10 @@ worker() { # name, then psql arguments
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
 APP="shl-$RUN"
 GATE=$(( ((0x${RUN} * 131 + $$) % 2000000000) + 1 ))
-GT="SHT$RUN"; GU="SHU$RUN"; GV="SHV$RUN"; GW="SHW$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"
+GT="SHT$RUN"; GU="SHU$RUN"; GV="SHV$RUN"; GW="SHW$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"; GX="SHX$RUN"
 new_uuid() { psqlq -c "select gen_random_uuid()"; }
 HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; QSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"
-TH="$(new_uuid)"; TN="$(new_uuid)"; TZ="$(new_uuid)"; UH="$(new_uuid)"; UN="$(new_uuid)"; UZ="$(new_uuid)"; VS="$(new_uuid)"; WH="$(new_uuid)"; WS="$(new_uuid)"
+TH="$(new_uuid)"; TN="$(new_uuid)"; TZ="$(new_uuid)"; UH="$(new_uuid)"; UN="$(new_uuid)"; UZ="$(new_uuid)"; VS="$(new_uuid)"; WH="$(new_uuid)"; WS="$(new_uuid)"; XH="$(new_uuid)"; XN="$(new_uuid)"; XZ="$(new_uuid)"
 WORKERS=()
 # Every worker's output lives in ONE run-specific directory that cleanup removes (no temp files are left behind).
 OUT_DIR="$(mktemp -d)"
@@ -88,7 +95,7 @@ OUT_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GW')" >/dev/null 2>&1 || true
+  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GW', '$GX')" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -455,5 +462,35 @@ reap "$PROMW_PID" "promotion (case W)"
 reap "$ENDW_PID" "end check (case W)"
 [ "$(tr -d '[:space:]' <"$OUT_W")" = "continue" ] || fail "case W: expected continue (the promoted player is eligible), got '$(cat "$OUT_W")'"
 [ "$(psqlq -c "select status from public.games where id = '$GW'")" = "active" ] || fail "case W: the game was ended over a promoted player"
+
+# ---- Case X: a host leave and the delete of the nominee's seat, both queued on the games row -------------------------------
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('$GX', 'lock test X', 'tok-$RUN-x', 'chess', 'active');
+insert into public.players (id, game_id, name, joined_at) values ('$XH', '$GX', 'Host', now() - interval '3 minutes'), ('$XN', '$GX', 'Nominee', now() - interval '2 minutes'), ('$XZ', '$GX', 'Third', now() - interval '1 minute');
+update public.games set host_player_id = '$XH', pending_host_player_id = '$XN', pending_host_nominated_at = now() where id = '$GX';
+SQL
+start_gate
+worker "holdx" -v ON_ERROR_STOP=1 -X -q -c "
+  begin;
+  select 1 from public.games where id = '$GX' for no key update;
+  select pg_advisory_xact_lock($GATE);
+  commit;" >/dev/null 2>&1 &
+HOLDX_PID=$!
+wait_for "the holder has the games row (case X)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-holdx' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_XH="$OUT_DIR/out_xh"; OUT_XN="$OUT_DIR/out_xn"
+worker "xleave" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GX', '$XH', p_host_leave => true, p_sessions_played => (select sessions_played from public.games where id = '$GX'))->>'status'" >"$OUT_XH" 2>&1 &
+XLEAVE_PID=$!
+wait_blocked "the host leave waits for the games row (case X)" xleave holdx
+worker "xdel" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.delete_seat_if_game_open('$GX', '$XN', true)->>'status'" >"$OUT_XN" 2>&1 &
+XDEL_PID=$!
+wait_blocked "the nominee's seat delete queues behind the host leave on the games row, holding no seat lock (case X)" xdel xleave
+open_gate
+reap "$HOLDX_PID" "holder (case X)"
+reap "$XLEAVE_PID" "host leave (case X): $(cat "$OUT_XH")"
+reap "$XDEL_PID" "nominee seat delete (case X): $(cat "$OUT_XN")"
+[ "$(tr -d '[:space:]' <"$OUT_XH")" = "deleted" ] || fail "case X: expected the host leave to delete the seat, got '$(cat "$OUT_XH")'"
+[ "$(tr -d '[:space:]' <"$OUT_XN")" = "deleted" ] || fail "case X: expected the nominee's seat delete to complete, got '$(cat "$OUT_XN")'"
+[ "$(psqlq -c "select count(*) from public.players where id in ('$XH', '$XN')")" = "0" ] || fail "case X: a seat is still there"
+[ "$(psqlq -c "select coalesce(pending_host_player_id::text, 'none') from public.games where id = '$GX'")" = "$XZ" ] || fail "case X: the room was left without the third player as nominee"
 
 echo "ok"

@@ -587,4 +587,69 @@ select pg_temp.assert_eq('25 another-reason finish: its own finished_at instant'
   (select (r->>'finished_at')::timestamptz from (select public.end_game_if_host_alone('STH', pg_temp.late('STH'), null, (pg_temp.g('STH')).sessions_played, true) r) q),
   '2030-03-03T00:00:00Z'::timestamptz);
 
+-- 28. A pending nominee who is no longer ELIGIBLE does not block the succession when the host seat is deleted by a path other
+-- than the self-leave route (a kick, a per-game engine, a cascade): the oldest eligible player is nominated instead.
+-- (Early hosts, Late is the nominee, the third player is the eligible one; the Bot is never one.)
+create function pg_temp.mk_third(gid text) returns uuid language plpgsql as $$
+declare v uuid := gen_random_uuid();
+begin
+  insert into public.players (id, game_id, name, joined_at, is_bot, spectator) values (v, gid, 'Third', now() - interval '5 minutes', false, false);
+  return v;
+end $$;
+select pg_temp.remk('STJ', 'active');
+select pg_temp.mk_third('STJ') as third \gset
+update public.games set host_player_id = pg_temp.early('STJ'), pending_host_player_id = pg_temp.late('STJ'), pending_host_nominated_at = now() where id = 'STJ';
+-- control: an ELIGIBLE nominee keeps the nomination when the host seat goes
+delete from public.players where id = pg_temp.early('STJ');
+select pg_temp.assert_eq('28 control: an eligible nominee stays', (pg_temp.g('STJ')).pending_host_player_id, pg_temp.late('STJ'));
+-- the nominee spectates (the spectate route does not touch the nomination), the host seat is then deleted
+select pg_temp.remk('STJ', 'active');
+select pg_temp.mk_third('STJ') as third \gset
+update public.games set host_player_id = pg_temp.early('STJ'), pending_host_player_id = pg_temp.late('STJ'), pending_host_nominated_at = now() where id = 'STJ';
+update public.players set spectator = true where id = pg_temp.late('STJ');
+delete from public.players where id = pg_temp.early('STJ');
+select pg_temp.assert_eq('28 a spectating nominee is replaced by the eligible player', (pg_temp.g('STJ')).pending_host_player_id, :'third'::uuid);
+-- ...nobody eligible left: the dead nomination is cleared (it must never keep pointing at a spectator)
+select pg_temp.remk('STJ', 'active');
+update public.games set host_player_id = pg_temp.early('STJ'), pending_host_player_id = pg_temp.late('STJ'), pending_host_nominated_at = now() where id = 'STJ';
+update public.players set spectator = true where id = pg_temp.late('STJ');
+delete from public.players where id = pg_temp.early('STJ');
+select pg_temp.assert_eq('28 no eligible player: the nomination of the spectator is cleared', (pg_temp.g('STJ')).pending_host_player_id is null and (pg_temp.g('STJ')).pending_host_nominated_at is null, true);
+-- a nominee recorded as a Word Rush leaver (seat still there) is no nominee either
+select pg_temp.remk('STJ', 'active');
+select pg_temp.mk_third('STJ') as third \gset
+update public.games set host_player_id = pg_temp.early('STJ'), pending_host_player_id = pg_temp.late('STJ'), pending_host_nominated_at = now() where id = 'STJ';
+insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams, total_rounds, turn_seconds, phase, roster, leavers)
+  values (gen_random_uuid(), 'STJ', 'individual', 'automatic', 1, 3, 60, 'playing', array[:'third'::uuid], array[pg_temp.late('STJ')]);
+delete from public.players where id = pg_temp.early('STJ');
+select pg_temp.assert_eq('28 a recorded leaver nominee is replaced', (pg_temp.g('STJ')).pending_host_player_id, :'third'::uuid);
+
+-- 29. delete_seat_if_game_open: the per-game engines' seat delete, decided under the games row lock.
+select pg_temp.remk('STK', 'active');
+select pg_temp.assert_eq('29 missing game', public.delete_seat_if_game_open('NOPE1', pg_temp.late('STK'), true)->>'status', 'game_missing');
+select pg_temp.assert_eq('29 open game: deleted', public.delete_seat_if_game_open('STK', pg_temp.late('STK'), true)->>'status', 'deleted');
+select pg_temp.assert_eq('29 ...and the seat is gone', (select count(*) from public.players where id = pg_temp.late('STK')), 0::bigint);
+update public.games set status = 'finished', finished_at = now(), result_reason = 'normal' where id = 'STK';
+select pg_temp.assert_eq('29 finished game + require-open: refused', public.delete_seat_if_game_open('STK', pg_temp.early('STK'), true)->>'status', 'game_finished');
+select pg_temp.assert_eq('29 ...the seat of the finished game stays', (select count(*) from public.players where id = pg_temp.early('STK')), 1::bigint);
+select pg_temp.assert_eq('29 a forfeit (require-open false) deletes the leaver''s own seat', public.delete_seat_if_game_open('STK', pg_temp.early('STK'), false)->>'status', 'deleted');
+select pg_temp.assert_eq('29 ...and it is gone', (select count(*) from public.players where id = pg_temp.early('STK')), 0::bigint);
+-- a host seat deleted through it still hands over (the BEFORE DELETE trigger runs under the lock it took)
+select pg_temp.remk('STK', 'active');
+update public.games set host_player_id = pg_temp.early('STK') where id = 'STK';
+select pg_temp.assert_eq('29 host seat deleted through it', public.delete_seat_if_game_open('STK', pg_temp.early('STK'), true)->>'status', 'deleted');
+select pg_temp.assert_eq('29 ...the oldest eligible player is nominated', (pg_temp.g('STK')).pending_host_player_id, pg_temp.late('STK'));
+do $$ begin
+  begin
+    perform public.delete_seat_if_game_open('STK', null, true);
+    raise exception 'FAIL 29 a NULL player id was accepted';
+  exception when others then
+    if sqlerrm not like 'delete_seat_if_game_open:%' then raise; end if;
+  end;
+end $$;
+select pg_temp.assert_eq('29 service_role only',
+  (select has_function_privilege('service_role', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')
+      and not has_function_privilege('authenticated', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')
+      and not has_function_privilege('anon', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')), true);
+
 rollback;

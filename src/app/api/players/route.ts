@@ -2469,60 +2469,78 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
   }
 
   if (isLudoGame(gameType)) {
-    const { error } = await removeLudoPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished } = await removeLudoPlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
+    // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
+    if (gameFinished) return retainedLeaveResponse(id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isMahjongGame(gameType)) {
-    const { error } = await removeMahjongPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished } = await removeMahjongPlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
+    // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
+    if (gameFinished) return retainedLeaveResponse(id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isSnakeAndLadderGame(gameType)) {
     // Snake & Ladder tables are RLS-locked to anon writes — remove via service role.
     // (Caller authority — host, or the player removing themselves — is enforced above.)
-    const { error } = await removeSnakeAndLadderPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished } = await removeSnakeAndLadderPlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
+    // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
+    if (gameFinished) return retainedLeaveResponse(id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isYahtzeeGame(gameType)) {
-    const { error } = await removeYahtzeePlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished } = await removeYahtzeePlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
+    // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
+    if (gameFinished) return retainedLeaveResponse(id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isChessGame(gameType)) {
-    const { error } = await removeChessPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished } = await removeChessPlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
+    // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
+    if (gameFinished) return retainedLeaveResponse(id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isCheckersGame(gameType)) {
-    const { error } = await removeCheckersPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished } = await removeCheckersPlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
+    // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
+    if (gameFinished) return retainedLeaveResponse(id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isDraughts10Game(gameType)) {
-    const { error } = await removeDraughts10Player(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished } = await removeDraughts10Player(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
+    // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
+    if (gameFinished) return retainedLeaveResponse(id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isAyoGame(gameType)) {
-    const { error } = await removeAyoPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished } = await removeAyoPlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
+    // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
+    if (gameFinished) return retainedLeaveResponse(id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isTicTacToeGame(gameType)) {
     // Tic-Tac-Toe tables are RLS-locked to anon writes — remove via service role.
     // (Caller authority — host, or the player removing themselves — is enforced above.)
-    const { error } = await removeTicTacToePlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished } = await removeTicTacToePlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
+    // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
+    if (gameFinished) return retainedLeaveResponse(id, playerId)
     return NextResponse.json({ success: true })
   }
 
