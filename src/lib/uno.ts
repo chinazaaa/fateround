@@ -887,7 +887,7 @@ async function loadGameState(
   const playerNames = new Map<string, string>()
   for (const p of playersRes.data ?? []) playerNames.set(p.id, p.name)
 
-  const readError = sessionRes.error ?? handsRes.error ?? gameRes.error
+  const readError = sessionRes.error ?? handsRes.error ?? gameRes.error ?? playersRes.error
   return {
     error: readError ? internalErrorMessage('uno', readError) : undefined,
     session: sessionRes.data as UnoSession | null,

@@ -2033,3 +2033,16 @@ describe('more one-call move guarantees', () => {
     expect(await processUnoCall(db.supabase, 'G', 'A')).toEqual({ error: INTERNAL_ERROR_MESSAGE })
   })
 })
+
+describe('loadGameState: a failed players read stops the move instead of publishing placeholder names', () => {
+  it('a play whose players read fails answers an internal error and writes nothing', async () => {
+    const t = going()
+    const before = structuredClone(t)
+    const db = makeDb(t, { failSelect: (table) => table === 'players' })
+    const rec = recordWrites(db)
+    expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+    expect(rec.mutations).toEqual([])
+    expect(rec.rpcs).toEqual([])
+    expect(t).toEqual(before)
+  })
+})
