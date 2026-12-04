@@ -446,6 +446,13 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  // A room its host ended takes no new seat, whichever game it is and however the join read the room (before or after the finish):
+  // the BEFORE INSERT trigger refuses the same join with the same answer. Reconnects (above) are unaffected, and games that finished for
+  // any other reason keep taking late joiners.
+  if (gameRow.status === 'finished' && (gameRow as { result_reason?: string | null }).result_reason === 'host_ended') {
+    return NextResponse.json({ error: 'This session has ended' }, { status: 409 })
+  }
+
   const rowGameType = parseGameType(gameRow.game_type)
   const lobbyLimits = await fetchGamePlayerLimits(supabase)
 
@@ -2143,6 +2150,17 @@ async function endGameIfHostAlone(
 async function completeHostEndedByRemoval(h: HostHandoff, finishedAt: string): Promise<string | null> {
   const admin = getSupabaseAdmin()
   await runHostLeftBookkeeping(admin, h, finishedAt)
+  return cleanupObservedHostEnded(h, finishedAt)
+}
+
+/**
+ * The seat removal found the game ALREADY finished by a host-ended finish of this leave's own generation (another request committed
+ * it, and may have stopped before the session-bound cleanup). The seat is kept; the cleanup is idempotent and bound to that finish's
+ * `finished_at`, so it is retried here before the leave is reported. The bookkeeping is NOT re-run: it belongs to the request that
+ * committed the finish. Returns the cleanup error, if any.
+ */
+async function cleanupObservedHostEnded(h: HostHandoff, finishedAt: string): Promise<string | null> {
+  const admin = getSupabaseAdmin()
   const cleanup = await completeHostLeftCleanup(admin, h.gameId, finishedAt)
   if (cleanup.error) console.error(`players: cleanup after host-left finish failed for ${h.gameId}`, cleanup.error)
   // The seat was KEPT, so a failed cleanup can be retried by the host leaving again (the finished-game branch reruns
@@ -2400,12 +2418,13 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
       .maybeSingle()
     const removedTeam = (roleRow?.team as 'red' | 'blue' | undefined) ?? null
 
-    const { error, gameFinished, hostEnded, sessionChanged, handoffSettled } = await removeCodewordsPlayer(
-      getSupabaseAdmin(),
-      id,
-      playerId,
-      ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: false } : undefined
-    )
+    const { error, gameFinished, hostEnded, observedHostEnded, sessionChanged, handoffSettled } =
+      await removeCodewordsPlayer(
+        getSupabaseAdmin(),
+        id,
+        playerId,
+        ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: false } : undefined
+      )
     // The game moved to another generation (or the host changed) after this leave captured it: nothing was removed.
     if (sessionChanged) {
       ctx.handoff = null
@@ -2415,13 +2434,36 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
     // The handoff committed in the transaction that deleted the seat: settling it again would only add a way to fail.
     if (handoffSettled) ctx.handoff = null
     const hostEndedError =
-      hostEnded && ctx.handoff ? await completeHostEndedByRemoval(ctx.handoff, hostEnded.finishedAt) : null
+      hostEnded && ctx.handoff
+        ? await completeHostEndedByRemoval(ctx.handoff, hostEnded.finishedAt)
+        : observedHostEnded && ctx.handoff
+          ? await cleanupObservedHostEnded(ctx.handoff, observedHostEnded.finishedAt)
+          : null
     // The game finished after this request read it: the seat belongs to a result and was NOT deleted (a definite answer).
     if (!error && gameFinished) {
       if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
       return retainedLeaveResponse(id, playerId)
     }
-    if (error) return NextResponse.json({ error }, { status: 500 })
+    if (error) {
+      // An ORDINARY leave (no host handoff: the DELETE wrapper below reads the seat back itself for a host leave): a guarded delete that
+      // COMMITTED but whose reply was lost reports an error, and the leaver's resume token no longer resolves, so a retry cannot work.
+      // Read the seat back like the generic removal does. Gone: a confirmed departure with the team repair pending (the board read
+      // repairs it); still there: the removal error stands and the leave can be repeated; unreadable: neither can be claimed.
+      if (!ctx.handoff) {
+        const seatNow = await seatPresence(id, playerId)
+        if (seatNow === 'absent') return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
+        if (seatNow === 'unknown') {
+          return NextResponse.json(
+            {
+              error:
+                'Leaving the game may or may not have completed (your seat could not be checked). Repeating the leave may not work.',
+            },
+            { status: 500 }
+          )
+        }
+      }
+      return NextResponse.json({ error }, { status: 500 })
+    }
 
     // Keep the round playable (or end it) when the departure breaks a team's roster.
     const { error: reconcileError, outcome } = await reconcileCodewordsTeamAfterRemoval(
@@ -2597,7 +2639,9 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
   const hostEndedError =
     removal.hostEnded && ctx.handoff
       ? await completeHostEndedByRemoval(ctx.handoff, removal.hostEnded.finishedAt)
-      : null
+      : removal.observedHostEnded && ctx.handoff
+        ? await cleanupObservedHostEnded(ctx.handoff, removal.observedHostEnded.finishedAt)
+        : null
   let seat: 'deleted' | 'retained' | 'unknown' = 'deleted'
   if (removal.error) {
     // After a delete that reported an error, only a read-back tells "rejected" from "committed, response lost".

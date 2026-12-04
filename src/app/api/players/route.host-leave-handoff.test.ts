@@ -474,15 +474,25 @@ async function rpc(name: string, args: Record<string, unknown>) {
     }
     const g = tables.games.find((x) => x.id === a.p_game_id.toUpperCase())
     if (!g) return { data: { status: 'game_missing' }, error: null }
-    // A host leave of ANOTHER generation changes nothing (the SQL rejects it before touching anything).
-    if ((a as { p_host_leave?: boolean }).p_host_leave && g.sessions_played !== (a.p_sessions_played ?? null)) {
-      return { data: { status: 'session_changed' }, error: null }
-    }
     // A finished game keeps every seat (its result), whatever the reason.
     if (g.status === 'finished') {
       return deleteCommitsButErrors
         ? { data: null, error: { message: 'response lost' } }
-        : { data: { status: 'game_finished' }, error: null }
+        : {
+            // (the finish's identity, read under the lock, travels with the refusal)
+            data: {
+              status: 'game_finished',
+              finished_at: g.finished_at ?? FINISHED_AT,
+              result_reason: g.result_reason ?? null,
+              generation_matches:
+                g.sessions_played === ((a as { p_sessions_played?: number | null }).p_sessions_played ?? null),
+            },
+            error: null,
+          }
+    }
+    // A host leave of ANOTHER generation changes nothing (the SQL rejects it before touching anything).
+    if ((a as { p_host_leave?: boolean }).p_host_leave && g.sessions_played !== (a.p_sessions_played ?? null)) {
+      return { data: { status: 'session_changed' }, error: null }
     }
     // The locked row decides who the host IS: an ordinary (non-host-leave) removal of the CURRENT host seat is refused (the SQL
     // answers session_changed and deletes nothing), however the seat became the host's after the caller read the game.
@@ -516,8 +526,18 @@ async function rpc(name: string, args: Record<string, unknown>) {
       })
       return { data: { status: 'host_ended', finished_at: FINISHED_AT }, error: null }
     }
-    // An UNLINKED seat whose name matches several participants: refused before anything is deleted (the seat stays too).
+    // An UNLINKED seat whose name no longer matches the name the caller passed (a rename landed in between): the SQL answers
+    // `seat_renamed` BEFORE it counts or selects any participant, and deletes nothing (neither the seat nor a participant).
     const seatToRemove = tables.players.find((p) => p.id === a.p_player_id && p.game_id === g.id)
+    if (
+      a.p_participant_name !== undefined &&
+      seatToRemove &&
+      !seatToRemove.participant_id &&
+      seatToRemove.name !== a.p_participant_name
+    ) {
+      return { data: { status: 'seat_renamed' }, error: null }
+    }
+    // An UNLINKED seat whose name matches several participants: refused before anything is deleted (the seat stays too).
     if (
       a.p_participant_name !== undefined &&
       seatToRemove &&
@@ -1741,6 +1761,121 @@ describe('DELETE /api/players: removal disposition is carried separately from th
   })
 })
 
+describe('DELETE /api/players: an ORDINARY Codewords leave whose removal reports an error', () => {
+  const ordinaryLeave = () =>
+    DELETE(
+      new NextRequest('https://x.test/api/players', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ gameCode: 'abcd', playerId: THIRD_PID, resumeToken: 'YYYY8888' }),
+      })
+    )
+  const withThird = () => {
+    setup('codewords')
+    tables.players.push(player(THIRD_PID, 'Third', 3, { resume_token: 'YYYY8888' }))
+  }
+
+  it('a delete that committed with its reply lost is a confirmed departure with the team repair pending (the token cannot retry)', async () => {
+    withThird()
+    deleteCommitsButErrors = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await ordinaryLeave()
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
+    } finally {
+      log.mockRestore()
+    }
+    expect(tables.players.map((p) => p.id)).not.toContain(THIRD_PID)
+  })
+
+  it('a rejected removal whose seat is still there keeps the removal error (a retry works)', async () => {
+    withThird()
+    removalRejected = 'present'
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await ordinaryLeave()
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { error: string }).error).not.toMatch(/may or may not/)
+    } finally {
+      log.mockRestore()
+    }
+    expect(tables.players.map((p) => p.id)).toContain(THIRD_PID)
+  })
+
+  it('an unreadable seat is reported as uncertain, never as a clean error or a departure', async () => {
+    withThird()
+    removalRejected = 'unreadable'
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await ordinaryLeave()
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { error: string }).error).toMatch(/may or may not have completed/)
+    } finally {
+      log.mockRestore()
+    }
+  })
+})
+
+describe('DELETE /api/players: a host leave that finds its own generation already ended by the host', () => {
+  // Another leave committed the host-ended finish after this one passed its end check; the removal answers `game_finished` with the
+  // finish's identity, and the seat is kept. The session-bound cleanup that request may not have completed is retried here (not the
+  // bookkeeping, which belongs to the request that committed the finish).
+  const alreadyEnded = () =>
+    Object.assign(tables.games[0], { status: 'finished', result_reason: 'host_ended', finished_at: FINISHED_AT })
+
+  it('generic: the cleanup is retried and the leave is reported retained', async () => {
+    setup('trivia')
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
+    beforeSeatDelete = alreadyEnded
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+    expect(tables.rounds?.[0].status).not.toBe('active')
+    expect(bookkeeping.calls).toEqual([])
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+
+  it('generic: a cleanup that fails again is an error (the seat is kept, so the leave can be repeated)', async () => {
+    setup('trivia')
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
+    beforeSeatDelete = alreadyEnded
+    failFinishRounds = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { retained?: boolean }).retained).toBeUndefined()
+    } finally {
+      log.mockRestore()
+    }
+    expect(bookkeeping.calls).toEqual([])
+  })
+
+  it('Codewords: a cleanup that fails again is an error too', async () => {
+    setup('codewords')
+    beforeSeatDelete = alreadyEnded
+    wipeFailBudget = 99
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect((await leave()).status).toBe(500)
+    } finally {
+      log.mockRestore()
+    }
+    expect(bookkeeping.calls).toEqual([])
+  })
+
+  it("a finish of ANOTHER generation is not this leave's to clean up", async () => {
+    setup('trivia')
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
+    beforeSeatDelete = () => Object.assign(alreadyEnded(), { sessions_played: 9 })
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.rounds?.[0].status).toBe('active')
+    expect(bookkeeping.calls).toEqual([])
+  })
+})
+
 describe('DELETE /api/players: a finish that lands after the status was read never loses a seat', () => {
   it.each(['codewords', 'trivia'])(
     '%s: a non-host leave whose game finishes right before the delete keeps the seat and answers a retained leave',
@@ -2010,6 +2145,26 @@ describe('DELETE /api/players: joiners mode removes the participant and the seat
     const res = await leave()
     expect(res.status).toBe(200)
     expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(participantDeletes).toEqual([])
+    expect(tables.participants.map((r) => r.id)).toEqual(['p-host'])
+  })
+
+  it('a seat renamed while it is being removed: nothing is deleted (both rows survive) and the leave reports the refusal', async () => {
+    setup('trivia', { participant_mode: 'joiners' })
+    tables.participants = [{ id: 'p-host', game_id: 'ABCD', name: 'Host' }]
+    // The rename lands between the route's read (which passes the name 'Host') and the locked removal.
+    beforeSeatDelete = () => {
+      tables.players = tables.players.map((p) => (p.id === HOST_PID ? { ...p, name: 'Renamed' } : p))
+    }
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { error: string }).error).toMatch(/renamed/i)
+    } finally {
+      log.mockRestore()
+    }
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     expect(participantDeletes).toEqual([])
     expect(tables.participants.map((r) => r.id)).toEqual(['p-host'])

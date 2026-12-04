@@ -30,6 +30,9 @@
 # locks the nominee FOR NO KEY UPDATE, so a spectator update waits until the settlement commits (this one fails without
 # the lock: the update would commit in between and leave an ineligible nominee).
 #
+# Case H (a nominee starting to spectate vs the claim of the host token): the claim locks the claimant's seat after the games row, so the
+# spectate update waits for it, and a demotion that committed first makes the claim refuse (`not_eligible`) without writing the token.
+#
 # Case K (a join vs a host leave that may finish the game): remove_player_if_game_open(p_host_leave) takes the games row FOR UPDATE, which
 # conflicts with the KEY SHARE a join holds, so the leave waits for the join and then sees the joiner (it is a leave, not a finish).
 #
@@ -88,11 +91,11 @@ worker() { # name, then psql arguments
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
 APP="shl-$RUN"
 GATE=$(( ((0x${RUN} * 131 + $$) % 2000000000) + 1 ))
-GT="SHT$RUN"; GU="SHU$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"; GX="SHX$RUN"; GM="SHM$RUN"; GN="SHN$RUN"
+GT="SHT$RUN"; GU="SHU$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"; GX="SHX$RUN"; GM="SHM$RUN"; GN="SHN$RUN"; GH="SHH$RUN"
 new_uuid() { psqlq -c "select gen_random_uuid()"; }
 HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; QSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"
 TH="$(new_uuid)"; TN="$(new_uuid)"; TZ="$(new_uuid)"; UH="$(new_uuid)"; UN="$(new_uuid)"; UZ="$(new_uuid)"; XH="$(new_uuid)"; XN="$(new_uuid)"; XZ="$(new_uuid)"
-MH="$(new_uuid)"; MN="$(new_uuid)"; MZ="$(new_uuid)"; NH="$(new_uuid)"; NN="$(new_uuid)"; NZ="$(new_uuid)"
+MH="$(new_uuid)"; MN="$(new_uuid)"; MZ="$(new_uuid)"; NH="$(new_uuid)"; NN="$(new_uuid)"; NZ="$(new_uuid)"; CLAIMANT="$(new_uuid)"
 WORKERS=()
 # Every worker's output lives in ONE run-specific directory that cleanup removes (no temp files are left behind).
 OUT_DIR="$(mktemp -d)"
@@ -100,7 +103,7 @@ OUT_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GX', '$GM', '$GN')" >/dev/null 2>&1 || true
+  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GX', '$GM', '$GN', '$GH')" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -500,5 +503,37 @@ SQL
 }
 nominee_demotion_race Y "$GM" "$MH" "$MN" "$MZ" demotion_first
 nominee_demotion_race Z "$GN" "$NH" "$NN" "$NZ" delete_first
+
+# ---- Case H: a nominee starting to spectate vs the claim of the host token (claim_host_transfer) ----------------
+# The claim re-validates the claimant on the locked row and holds the claimant's seat (FOR NO KEY UPDATE) until it commits, so a
+# spectate update (it takes no games lock) waits for the claim instead of landing between the eligibility read and the swap and leaving
+# a spectator holding the host token. The claim wins here (it started first): the nominee becomes host, and the demotion applies after.
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('$GH', 'lock test H', 'tok-$RUN-h', 'uno', 'active');
+insert into public.players (id, game_id, name, joined_at) values ('$CLAIMANT', '$GH', 'Claimant', now());
+update public.games set pending_host_player_id = '$CLAIMANT', pending_host_nominated_at = now() where id = '$GH';
+SQL
+start_gate
+OUT_H="$OUT_DIR/out_h"
+worker "claim" -v ON_ERROR_STOP=1 -X -q -t -A -c "
+  begin;
+  select public.claim_host_transfer('$GH', '$CLAIMANT', 'tok-new-$RUN', 60)->>'status';
+  select pg_advisory_xact_lock($GATE);
+  commit;" >"$OUT_H" 2>&1 &
+CLAIM_PID=$!
+wait_for "the claim holds its locks (case H)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-claim' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+worker "spectate" -v ON_ERROR_STOP=1 -X -q -c "update public.players set spectator = true where id = '$CLAIMANT'" >/dev/null 2>&1 &
+SPECTATE_PID=$!
+wait_blocked "the spectate update of the claimant waits for the claim" spectate claim
+[ "$(psqlq -c "select spectator from public.players where id = '$CLAIMANT'")" = "f" ] || fail "case H: the claimant's flag changed while the claim was in flight"
+open_gate
+reap "$CLAIM_PID" "claim (case H): $(cat "$OUT_H")"
+reap "$SPECTATE_PID" "claimant spectate update"
+[ "$(tr -d '[:space:]' <"$OUT_H")" = "claimed" ] || fail "case H: expected exactly 'claimed', got '$(cat "$OUT_H")'"
+[ "$(psqlq -c "select host_token from public.games where id = '$GH'")" = "tok-new-$RUN" ] || fail "case H: the host token was not swapped"
+# ...and the other order: the demotion committed first, so a claim by the same (now spectating) seat is refused and writes nothing.
+psqlq -c "update public.games set host_token = 'tok-$RUN-h', host_player_id = null, pending_host_player_id = '$CLAIMANT', pending_host_nominated_at = now() where id = '$GH'" >/dev/null
+[ "$(psqlq -c "select public.claim_host_transfer('$GH', '$CLAIMANT', 'tok-late-$RUN', 60)->>'status'")" = "not_eligible" ] || fail "case H: a spectating claimant was not refused"
+[ "$(psqlq -c "select host_token from public.games where id = '$GH'")" = "tok-$RUN-h" ] || fail "case H: a refused claim wrote the host token"
 
 echo "ok"

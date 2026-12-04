@@ -71,7 +71,7 @@
 
 -- What this migration changes, for deployers:
 --   * new functions: settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open, delete_seat_if_game_open,
---     and the trigger functions players_hand_over_pending_host_before_delete / players_require_unfinished_game;
+--     leave_seat_with_session, claim_host_transfer, and the trigger functions players_hand_over_pending_host_before_delete / players_require_unfinished_game;
 --   * a new column word_rush_sessions.leavers (empty until the Word Rush leave lands; the election functions already exclude it);
 --   * new TRIGGERS on players: players_hand_over_pending_host_before_delete (BEFORE DELETE) and
 --     players_require_unfinished_game (BEFORE INSERT). They run for every deleter / inserter of seats.
@@ -523,7 +523,11 @@ begin
     return jsonb_build_object('status', 'game_missing');
   end if;
   if v_game.status = 'finished' then
-    return jsonb_build_object('status', 'game_finished');
+    -- The finish's identity, read under the lock, travels with the refusal: a host leave that lost the race to a host-ended finish of
+    -- its OWN generation (another request finished the room and may have stopped before its cleanup) retries that cleanup with it
+    -- instead of reporting a retained leave over an unwiped room. Nothing here re-runs bookkeeping.
+    return jsonb_build_object('status', 'game_finished', 'finished_at', v_game.finished_at, 'result_reason', v_game.result_reason,
+      'generation_matches', v_game.sessions_played is not distinct from p_sessions_played);
   end if;
   -- A host leave captured in ANOTHER generation (a Play Again installed a new one since) is stale: it changes nothing of the new
   -- generation (no seat deleted, no finish, no handoff to settle), and the caller retries against the current one.
@@ -619,19 +623,87 @@ revoke execute on function public.remove_player_if_game_open(text, uuid, text, b
 grant execute on function public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean) to service_role;
 
 
+-- A nominated player CLAIMS host (the claim-host route), decided under the games row lock with the CLAIMANT's seat locked too (lock
+-- order: games row, then the one seat). The route's own eligibility read is only a fast rejection: a nominee who starts spectating (an
+-- update that takes no games lock and does not touch the nomination) after that read and before the swap commits is caught here,
+-- because the claimant is re-validated on the locked row (seated in this game, not a bot, not a spectator, not a recorded Word Rush
+-- leaver) and a spectate / bot update of it waits for this transaction. Two claims serialise on the games row, so the second one sees
+-- the first one's swap. Both the named claim (the claimant IS the pending nominee) and the open claim (any eligible player, once the
+-- nomination has been stale for p_open_after_seconds) go through here, so neither can hand the host token to an ineligible seat.
+--   claimed      the swap committed (host_token, host_player_id, host_user_id from the claimant's seat; the nomination cleared)
+--   not_eligible the claimant is no longer an eligible seat of this game
+--   no_transfer  there is no nomination this player may claim
+--   game_missing the game row is gone
+create or replace function public.claim_host_transfer(
+  p_game_id text,
+  p_player_id uuid,
+  p_new_host_token text,
+  p_open_after_seconds integer
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id text;
+  v_game public.games%rowtype;
+  v_user uuid;
+  v_named boolean;
+begin
+  if p_game_id is null or p_player_id is null or p_new_host_token is null or p_open_after_seconds is null then
+    raise exception 'claim_host_transfer: game id, player id, new host token and open-claim delay are required';
+  end if;
+  v_id := upper(p_game_id);
+  select * into v_game from public.games where id = v_id for no key update;
+  if not found then
+    return jsonb_build_object('status', 'game_missing');
+  end if;
+  select user_id into v_user
+    from public.players pl
+    where pl.id = p_player_id and pl.game_id = v_id and pl.is_bot = false and pl.spectator = false
+      and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and pl.id = any (s.leavers))
+    for no key update;
+  if not found then
+    return jsonb_build_object('status', 'not_eligible');
+  end if;
+  v_named := v_game.pending_host_player_id is not distinct from p_player_id;
+  if not v_named and not (
+       v_game.pending_host_player_id is not null
+       and v_game.pending_host_nominated_at < clock_timestamp() - make_interval(secs => p_open_after_seconds)) then
+    return jsonb_build_object('status', 'no_transfer');
+  end if;
+  update public.games
+    set host_token = p_new_host_token,
+        pending_host_player_id = null,
+        pending_host_nominated_at = null,
+        host_player_id = p_player_id,
+        host_user_id = v_user
+    where id = v_id;
+  return jsonb_build_object('status', 'claimed', 'named', v_named);
+end;
+$$;
+
+revoke execute on function public.claim_host_transfer(text, uuid, text, integer) from public, anon, authenticated;
+grant execute on function public.claim_host_transfer(text, uuid, text, integer) to service_role;
+
+
 -- The seat delete of every per-game engine (Chess, Checkers, Draughts, Ayo, Yahtzee, Snake & Ladder, Ludo, Mahjong, Tic-Tac-Toe):
 -- ONE statement sequence under the games row lock (FOR NO KEY UPDATE, lock order: games row, then the seat), so the engine's own
 -- earlier read of the session or status cannot decide the delete. With p_require_open the seat of a FINISHED game is KEPT
 -- ('game_finished'): a finish that committed between the engine's read and this delete (a normal finish, not the leaver's own
 -- forfeit) owns the result, and deleting the seat would erase the leaver's row and the score rows that cascade off it. A forfeit
--- passes p_require_open = false: it has just finished the game itself and its leaver's seat goes with it (the delete trigger then
--- hands the host seat or the nomination over exactly as for a bare delete, under the same lock). Because the lock is taken
+-- passes p_require_open = false, but only together with the finish it COMMITTED (p_expected_finished_at, the finished_at that
+-- leave_seat_with_session returned): the seat of a finished game goes only when that is the finish on the locked row, so a finish
+-- that is not the leaver's own (an admin finish, a later one) always keeps the seat. (The delete trigger then hands the host seat or
+-- the nomination over exactly as for a bare delete, under the same lock.) Because the lock is taken
 -- before the seat is touched, a delete of the host or of the nominee here cannot invert the lock order of settle_host_leave /
 -- remove_player_if_game_open (games row first) the way a bare DELETE does.
 create or replace function public.delete_seat_if_game_open(
   p_game_id text,
   p_player_id uuid,
-  p_require_open boolean
+  p_require_open boolean,
+  p_expected_finished_at timestamptz default null
 )
 returns jsonb
 language plpgsql
@@ -640,16 +712,18 @@ set search_path = public, pg_temp
 as $$
 declare
   v_status text;
+  v_finished_at timestamptz;
   v_deleted integer;
 begin
   if p_game_id is null or p_player_id is null or p_require_open is null then
     raise exception 'delete_seat_if_game_open: game id, player id and the require-open flag are required';
   end if;
-  select status into v_status from public.games where id = upper(p_game_id) for no key update;
+  select status, finished_at into v_status, v_finished_at from public.games where id = upper(p_game_id) for no key update;
   if not found then
     return jsonb_build_object('status', 'game_missing');
   end if;
-  if p_require_open and v_status = 'finished' then
+  if v_status = 'finished'
+     and (p_require_open or p_expected_finished_at is null or v_finished_at is distinct from p_expected_finished_at) then
     return jsonb_build_object('status', 'game_finished');
   end if;
   delete from public.players where id = p_player_id and game_id = upper(p_game_id);
@@ -658,5 +732,88 @@ begin
 end;
 $$;
 
-revoke execute on function public.delete_seat_if_game_open(text, uuid, boolean) from public, anon, authenticated;
-grant execute on function public.delete_seat_if_game_open(text, uuid, boolean) to service_role;
+revoke execute on function public.delete_seat_if_game_open(text, uuid, boolean, timestamptz) from public, anon, authenticated;
+grant execute on function public.delete_seat_if_game_open(text, uuid, boolean, timestamptz) to service_role;
+
+-- A leave that REWRITES the engine's session (the leaver drops out of the turn order, the turn moves on, or the table is closed
+-- because fewer than two players remain), decided in ONE transaction under the games row lock (lock order: games row, then the
+-- session row, then the seat). The engine reads its session, computes the new one and writes it in separate requests, so without this
+-- a finish that commits in between (a normal finish, an admin finish) was overwritten by the leave's session write (a new phase, turn
+-- order and turn deadline under a finished game), and a forfeit then deleted the seat out of a result it had not produced.
+--   * the game is finished, or the session is gone / already finished / not the version the engine read (p_expected_updated_at,
+--     NULL = not checked): NOTHING is written ('game_finished' keeps the seat; 'session_changed' makes the engine re-read and decide
+--     again against the current session);
+--   * p_finish = false (the table plays on): the new session and the seat deletion commit together ('deleted');
+--   * p_finish = true (a forfeit: fewer than two players remain): the new session and the game's finish commit together and the SEAT
+--     IS KEPT ('finished', with the finish's finished_at). The engine then runs the post-finish bookkeeping, which reads the roster
+--     with the leaver still seated, and deletes the seat afterwards through delete_seat_if_game_open bound to THIS finished_at, so
+--     the forfeit that owns the finish is the only one that can remove the seat from it.
+-- p_patch is a JSON object of session columns (applied with jsonb_populate_record, so values take the column types); only the four
+-- session tables below are accepted and the keys game_id / id are refused.
+create or replace function public.leave_seat_with_session(
+  p_game_id text,
+  p_player_id uuid,
+  p_session_table text,
+  p_expected_updated_at timestamptz,
+  p_patch jsonb,
+  p_finish boolean
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id text;
+  v_status text;
+  v_updated_at timestamptz;
+  v_phase text;
+  v_set text;
+  v_now timestamptz;
+begin
+  if p_game_id is null or p_player_id is null or p_session_table is null or p_patch is null or p_finish is null then
+    raise exception 'leave_seat_with_session: game id, player id, session table, patch and finish flag are required';
+  end if;
+  if p_session_table not in ('yahtzee_sessions', 'ludo_sessions', 'snake_ladder_sessions', 'mahjong_sessions') then
+    raise exception 'leave_seat_with_session: unsupported session table %', p_session_table;
+  end if;
+  if jsonb_typeof(p_patch) is distinct from 'object' or p_patch ?| array['game_id', 'id'] or p_patch = '{}'::jsonb then
+    raise exception 'leave_seat_with_session: the patch must be a non-empty object without game_id / id';
+  end if;
+  v_id := upper(p_game_id);
+
+  select status into v_status from public.games where id = v_id for no key update;
+  if not found then
+    return jsonb_build_object('status', 'game_missing');
+  end if;
+  if v_status = 'finished' then
+    return jsonb_build_object('status', 'game_finished');
+  end if;
+
+  execute format('select updated_at, phase from public.%I where game_id = $1 for update', p_session_table)
+    into v_updated_at, v_phase using v_id;
+  -- (phase is NOT NULL: a NULL here means there is no session row)
+  if v_phase is null or v_phase = 'finished'
+     or (p_expected_updated_at is not null and v_updated_at is distinct from p_expected_updated_at) then
+    return jsonb_build_object('status', 'session_changed');
+  end if;
+
+  select string_agg(format('%I = r.%I', k, k), ', ') into v_set from jsonb_object_keys(p_patch) k;
+  execute format(
+    'update public.%I t set %s from jsonb_populate_record(null::public.%I, $1) r where t.game_id = $2',
+    p_session_table, v_set, p_session_table)
+    using p_patch, v_id;
+
+  if p_finish then
+    -- clock_timestamp(): the finish happens NOW, not when this transaction started (it may have waited for a lock).
+    v_now := clock_timestamp();
+    update public.games set status = 'finished', finished_at = v_now where id = v_id;
+    return jsonb_build_object('status', 'finished', 'finished_at', v_now);
+  end if;
+  delete from public.players where id = p_player_id and game_id = v_id;
+  return jsonb_build_object('status', 'deleted');
+end;
+$$;
+
+revoke execute on function public.leave_seat_with_session(text, uuid, text, timestamptz, jsonb, boolean) from public, anon, authenticated;
+grant execute on function public.leave_seat_with_session(text, uuid, text, timestamptz, jsonb, boolean) to service_role;

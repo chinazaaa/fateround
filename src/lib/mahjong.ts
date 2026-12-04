@@ -1,6 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { markGameFinished } from '@/lib/game-finish'
-import { deleteSeatIfGameOpen } from '@/lib/seat-removal'
+import { deleteSeatIfGameOpen, leaveSeatWithSession, LEAVE_SESSION_ATTEMPTS } from '@/lib/seat-removal'
 import { mahjongRulesetConfig, parseMahjongRuleOptions, parseMahjongRuleset } from '@/lib/mahjong-rulesets'
 import type {
   MahjongClaimType,
@@ -1281,39 +1280,47 @@ export async function removeMahjongPlayer(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  playerName?: string
+  playerName?: string,
+  attempt = 0
 ): Promise<{ error: string | null; gameFinished?: true }> {
   const { data: sessionRaw } = await supabase.from('mahjong_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as MahjongSession | null
-  const now = new Date().toISOString()
-  // Whether this call closed the table itself (a forfeit): then the seat goes with the leaver whatever the game's status is.
-  let closedByThisLeave = false
 
   if (session && session.phase !== 'finished' && session.turn_order.includes(playerId)) {
-    const turnOrder = session.turn_order.filter((id) => id !== playerId)
     const removedName = playerName ?? 'A player'
-    const sessionWrite = await persistMahjongSession(
-      supabase,
-      gameId,
-      {
-        turn_order: turnOrder,
+    // Closing the table is a forfeit: the session write, the game's finish and (afterwards, with the post-finish bookkeeping run in
+    // between) the seat deletion are decided in the database under the games row lock (`leave_seat_with_session`), so a finish that
+    // landed since the session was read is never overwritten and the seat is never deleted out of a result this leave did not produce.
+    const committed = await leaveSeatWithSession(supabase, gameId, playerId, {
+      table: 'mahjong_sessions',
+      expectedUpdatedAt: session.updated_at,
+      patch: {
+        turn_order: session.turn_order.filter((id) => id !== playerId),
         current_turn_index: 0,
         phase: 'finished',
         hand_result: 'abortive_draw',
         status_message: `${removedName} left. Mahjong table closed.`,
         turn_deadline_at: null,
+        updated_at: new Date().toISOString(),
       },
-      session.updated_at
-    )
-    if (sessionWrite.error) return { error: sessionWrite.error }
-
-    const finish = await markGameFinished(supabase, gameId, now)
-    if (finish.error) return { error: finish.error.message }
-    closedByThisLeave = true
+      finishing: true,
+    })
+    if (committed.sessionChanged) {
+      if (attempt + 1 >= LEAVE_SESSION_ATTEMPTS) return { error: MAHJONG_CONFLICT_ERROR }
+      return removeMahjongPlayer(supabase, gameId, playerId, playerName, attempt + 1)
+    }
+    if (committed.error || committed.gameFinished) return committed
+    // The seat went with the forfeit; its state rows are removed here (they are not cascaded off the session).
+    const { error: stateError } = await supabase
+      .from('mahjong_player_state')
+      .delete()
+      .eq('game_id', gameId)
+      .eq('player_id', playerId)
+    return { error: stateError?.message ?? null }
   }
 
   // The seat first (the state rows cascade off it): a finished game whose result landed after the session read keeps it.
-  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: !closedByThisLeave })
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
   if (removal.error || removal.gameFinished) return removal
   const { error: stateError } = await supabase
     .from('mahjong_player_state')

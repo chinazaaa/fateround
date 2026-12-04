@@ -457,6 +457,11 @@ select pg_temp.assert_eq('M ...records the marker bound to its finished_at', ((p
 select pg_temp.assert_eq('M ...with no attempt made yet', (pg_temp.g('STU')).finish_bookkeeping->>'attempts', '0');
 update public.games set finish_bookkeeping = jsonb_set(finish_bookkeeping, '{attempts}', '2') where id = 'STU';
 select pg_temp.assert_eq('M a repeat of the leave is a finished game: refused, marker untouched', public.remove_player_if_game_open('STU', pg_temp.late('STU'), p_host_leave => true, p_sessions_played => (pg_temp.g('STU')).sessions_played, p_track_bookkeeping => true)->>'status', 'game_finished');
+select pg_temp.assert_eq('M ...and the refusal carries the finish identity (finished_at, reason, generation)',
+  (select (r->>'finished_at')::timestamptz = (pg_temp.g('STU')).finished_at and r->>'result_reason' = 'host_ended' and r->>'generation_matches' = 'true'
+     from (select public.remove_player_if_game_open('STU', pg_temp.late('STU'), p_host_leave => true, p_sessions_played => (pg_temp.g('STU')).sessions_played, p_track_bookkeeping => true) as r) x), true);
+select pg_temp.assert_eq('M ...a leave of another generation sees generation_matches = false',
+  public.remove_player_if_game_open('STU', pg_temp.late('STU'), p_host_leave => true, p_sessions_played => (pg_temp.g('STU')).sessions_played + 1, p_track_bookkeeping => true)->>'generation_matches', 'false');
 select pg_temp.assert_eq('M ...the progress already recorded is kept', (pg_temp.g('STU')).finish_bookkeeping->>'attempts', '2');
 select pg_temp.assert_eq('M the end check repeat reports finished_now = false and keeps the marker (a lost first answer is resumed from it)',
   public.end_game_if_host_alone('STU', pg_temp.late('STU'), (pg_temp.g('STU')).session_started_at, (pg_temp.g('STU')).sessions_played, true)->>'finished_now', 'false');
@@ -620,7 +625,12 @@ select pg_temp.assert_eq('29 ...and the seat is gone', (select count(*) from pub
 update public.games set status = 'finished', finished_at = now(), result_reason = 'normal' where id = 'STK';
 select pg_temp.assert_eq('29 finished game + require-open: refused', public.delete_seat_if_game_open('STK', pg_temp.early('STK'), true)->>'status', 'game_finished');
 select pg_temp.assert_eq('29 ...the seat of the finished game stays', (select count(*) from public.players where id = pg_temp.early('STK')), 1::bigint);
-select pg_temp.assert_eq('29 a forfeit (require-open false) deletes the leaver''s own seat', public.delete_seat_if_game_open('STK', pg_temp.early('STK'), false)->>'status', 'deleted');
+-- A forfeit (require-open false) deletes the seat only out of the finish IT committed (p_expected_finished_at): with no identity, or
+-- with another finish's, the seat of a finished game stays.
+select pg_temp.assert_eq('29 require-open false without the finish identity: refused', public.delete_seat_if_game_open('STK', pg_temp.early('STK'), false)->>'status', 'game_finished');
+select pg_temp.assert_eq('29 ...another finish''s identity: refused', public.delete_seat_if_game_open('STK', pg_temp.early('STK'), false, (pg_temp.g('STK')).finished_at - interval '1 second')->>'status', 'game_finished');
+select pg_temp.assert_eq('29 ...the seat is still there', (select count(*) from public.players where id = pg_temp.early('STK')), 1::bigint);
+select pg_temp.assert_eq('29 a forfeit bound to its own finish deletes the leaver''s own seat', public.delete_seat_if_game_open('STK', pg_temp.early('STK'), false, (pg_temp.g('STK')).finished_at)->>'status', 'deleted');
 select pg_temp.assert_eq('29 ...and it is gone', (select count(*) from public.players where id = pg_temp.early('STK')), 0::bigint);
 -- a host seat deleted through it still hands over (the BEFORE DELETE trigger runs under the lock it took)
 select pg_temp.remk('STK', 'active');
@@ -636,9 +646,9 @@ do $$ begin
   end;
 end $$;
 select pg_temp.assert_eq('29 service_role only',
-  (select has_function_privilege('service_role', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')
-      and not has_function_privilege('authenticated', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')
-      and not has_function_privilege('anon', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')), true);
+  (select has_function_privilege('service_role', 'public.delete_seat_if_game_open(text, uuid, boolean, timestamptz)', 'execute')
+      and not has_function_privilege('authenticated', 'public.delete_seat_if_game_open(text, uuid, boolean, timestamptz)', 'execute')
+      and not has_function_privilege('anon', 'public.delete_seat_if_game_open(text, uuid, boolean, timestamptz)', 'execute')), true);
 
 -- 30. The pending nominee is a HINT, re-validated where it is USED. A demotion that lands after the host seat's deletion kept the
 -- nominee (case Z of the lock test) leaves a spectator as nominee, transiently; nothing acts on it: the settlement that follows the
@@ -664,5 +674,78 @@ select pg_temp.mk_third('STG') as third30b \gset
 update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STG'), pending_host_nominated_at = now() where id = 'STG';
 update public.players set spectator = true where id = pg_temp.early('STG');
 select pg_temp.assert_eq('30 the election never picks the stale nominee', public.lock_host_successor('STG', pg_temp.late('STG')), :'third30b'::uuid);
+-- ...and DELETING the stale nominee's seat (a hostless room) leaves the seat gone and the nomination on the next eligible player
+delete from public.players where id = pg_temp.early('STG');
+select pg_temp.assert_eq('30 the stale nominee''s seat is gone', (select count(*) from public.players where id = pg_temp.early('STG')), 0::bigint);
+select pg_temp.assert_eq('30 ...and the nomination names the oldest eligible player (not the deleted spectator)', (pg_temp.g('STG')).pending_host_player_id, :'third30b'::uuid);
+
+-- 31. leave_seat_with_session: the session rewrite, the finish and the seat, decided under the games row lock.
+select pg_temp.remk('STL', 'active');
+insert into public.yahtzee_sessions (game_id, turn_order, current_turn_index, phase)
+  values ('STL', array[pg_temp.late('STL'), pg_temp.early('STL')], 0, 'rolling');
+select pg_temp.assert_eq('31 missing game', public.leave_seat_with_session('NOPE1', pg_temp.late('STL'), 'yahtzee_sessions', null, '{"status_message":"x"}', false)->>'status', 'game_missing');
+select pg_temp.assert_eq('31 a stale session version writes nothing', public.leave_seat_with_session('STL', pg_temp.late('STL'), 'yahtzee_sessions', now() - interval '1 day', '{"status_message":"x"}', false)->>'status', 'session_changed');
+select pg_temp.assert_eq('31 ...neither the session', (select status_message from public.yahtzee_sessions where game_id = 'STL'), null::text);
+select pg_temp.assert_eq('31 ...nor the seat', (select count(*) from public.players where id = pg_temp.late('STL')), 1::bigint);
+do $$ begin
+  begin perform public.leave_seat_with_session('STL', pg_temp.late('STL'), 'players', null, '{"name":"x"}', false); raise exception 'FAIL 31 an unsupported table was accepted';
+  exception when others then if sqlerrm not like 'leave_seat_with_session:%' then raise; end if; end;
+  begin perform public.leave_seat_with_session('STL', pg_temp.late('STL'), 'yahtzee_sessions', null, '{"game_id":"X"}', false); raise exception 'FAIL 31 a game_id patch was accepted';
+  exception when others then if sqlerrm not like 'leave_seat_with_session:%' then raise; end if; end;
+end $$;
+-- the table plays on: session and seat commit together (the version the engine read is the current one)
+select pg_temp.assert_eq('31 a leave that plays on: deleted',
+  public.leave_seat_with_session('STL', pg_temp.late('STL'), 'yahtzee_sessions', (select updated_at from public.yahtzee_sessions where game_id = 'STL'),
+    jsonb_build_object('turn_order', jsonb_build_array(pg_temp.early('STL')), 'current_turn_index', 0, 'dice', jsonb_build_array(1,1,1,1,1), 'turn_deadline_at', null, 'status_message', 'left'), false)->>'status', 'deleted');
+select pg_temp.assert_eq('31 ...the session was rewritten (array columns take their types)', (select turn_order from public.yahtzee_sessions where game_id = 'STL'), array[pg_temp.early('STL')]);
+select pg_temp.assert_eq('31 ...and the seat is gone', (select count(*) from public.players where id = pg_temp.late('STL')), 0::bigint);
+-- a forfeit: the session and the finish commit together, the seat is KEPT, and only a delete bound to that finish removes it
+create temp table st31 as select public.leave_seat_with_session('STL', pg_temp.early('STL'), 'yahtzee_sessions', null,
+  '{"phase":"finished","status_message":"won"}', true) as r;
+select pg_temp.assert_eq('31 a forfeit finishes the game', (select r->>'status' from st31), 'finished');
+select pg_temp.assert_eq('31 ...with the finish identity on the row', (pg_temp.g('STL')).finished_at, (select (r->>'finished_at')::timestamptz from st31));
+select pg_temp.assert_eq('31 ...the session carries the result', (select phase from public.yahtzee_sessions where game_id = 'STL'), 'finished');
+select pg_temp.assert_eq('31 ...the seat is kept for the bookkeeping that reads the roster', (select count(*) from public.players where id = pg_temp.early('STL')), 1::bigint);
+-- a game another request finished (or a session already finished) is never rewritten and its seats are never touched
+select pg_temp.assert_eq('31 a finished game: refused', public.leave_seat_with_session('STL', pg_temp.early('STL'), 'yahtzee_sessions', null, '{"status_message":"again"}', false)->>'status', 'game_finished');
+select pg_temp.assert_eq('31 ...nothing written', (select status_message from public.yahtzee_sessions where game_id = 'STL'), 'won');
+select pg_temp.remk('STL', 'active');
+insert into public.yahtzee_sessions (game_id, turn_order, current_turn_index, phase, status_message)
+  values ('STL', array[pg_temp.late('STL'), pg_temp.early('STL')], 0, 'finished', 'normal finish');
+select pg_temp.assert_eq('31 a session a normal finish already closed: session_changed, nothing written',
+  public.leave_seat_with_session('STL', pg_temp.late('STL'), 'yahtzee_sessions', null, '{"status_message":"leave"}', false)->>'status', 'session_changed');
+select pg_temp.assert_eq('31 ...the result is intact', (select status_message from public.yahtzee_sessions where game_id = 'STL'), 'normal finish');
+select pg_temp.assert_eq('31 service_role only',
+  (select has_function_privilege('service_role', 'public.leave_seat_with_session(text, uuid, text, timestamptz, jsonb, boolean)', 'execute')
+      and not has_function_privilege('authenticated', 'public.leave_seat_with_session(text, uuid, text, timestamptz, jsonb, boolean)', 'execute')
+      and not has_function_privilege('anon', 'public.leave_seat_with_session(text, uuid, text, timestamptz, jsonb, boolean)', 'execute')), true);
+
+-- 32. claim_host_transfer: the claimant is re-validated on the locked row; the named and the open claim both go through it.
+select pg_temp.remk('STM', 'active');
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STM'), pending_host_nominated_at = now() where id = 'STM';
+select pg_temp.assert_eq('32 not the nominee and the nomination is fresh: no transfer', public.claim_host_transfer('STM', pg_temp.late('STM'), 'tok-new', 60)->>'status', 'no_transfer');
+select pg_temp.assert_eq('32 a bot never claims', public.claim_host_transfer('STM', ('00000000-0000-0000-0000-0000000003' || lpad(ascii(substr('STM', 3))::text, 2, '0'))::uuid, 'tok-new', 60)->>'status', 'not_eligible');
+update public.players set spectator = true where id = pg_temp.early('STM');
+select pg_temp.assert_eq('32 a nominee who started spectating cannot claim (re-validated on the locked row)', public.claim_host_transfer('STM', pg_temp.early('STM'), 'tok-new', 60)->>'status', 'not_eligible');
+select pg_temp.assert_eq('32 ...and no host token was written', (pg_temp.g('STM')).host_token, 'tok-STM');
+update public.players set spectator = false where id = pg_temp.early('STM');
+select pg_temp.assert_eq('32 the named claim', public.claim_host_transfer('STM', pg_temp.early('STM'), 'tok-new', 60)->>'status', 'claimed');
+select pg_temp.assert_eq('32 ...swaps the token', (pg_temp.g('STM')).host_token, 'tok-new');
+select pg_temp.assert_eq('32 ...the claimant is the host', (pg_temp.g('STM')).host_player_id, pg_temp.early('STM'));
+select pg_temp.assert_eq('32 ...and the nomination is cleared', (pg_temp.g('STM')).pending_host_player_id, null::uuid);
+select pg_temp.assert_eq('32 a repeat claim finds nothing to claim', public.claim_host_transfer('STM', pg_temp.early('STM'), 'tok-again', 60)->>'status', 'no_transfer');
+-- the open claim: any eligible player, once the nomination is stale
+select pg_temp.remk('STM', 'active');
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STM'), pending_host_nominated_at = now() - interval '2 minutes' where id = 'STM';
+update public.players set spectator = true where id = pg_temp.late('STM');
+select pg_temp.assert_eq('32 an open claim by a spectator is refused', public.claim_host_transfer('STM', pg_temp.late('STM'), 'tok-open', 60)->>'status', 'not_eligible');
+update public.players set spectator = false where id = pg_temp.late('STM');
+select pg_temp.assert_eq('32 an open claim of a stale nomination', public.claim_host_transfer('STM', pg_temp.late('STM'), 'tok-open', 60)->>'status', 'claimed');
+select pg_temp.assert_eq('32 ...the claimant is the host', (pg_temp.g('STM')).host_player_id, pg_temp.late('STM'));
+select pg_temp.assert_eq('32 missing game', public.claim_host_transfer('NOPE1', pg_temp.late('STM'), 'tok', 60)->>'status', 'game_missing');
+select pg_temp.assert_eq('32 service_role only',
+  (select has_function_privilege('service_role', 'public.claim_host_transfer(text, uuid, text, integer)', 'execute')
+      and not has_function_privilege('authenticated', 'public.claim_host_transfer(text, uuid, text, integer)', 'execute')
+      and not has_function_privilege('anon', 'public.claim_host_transfer(text, uuid, text, integer)', 'execute')), true);
 
 rollback;

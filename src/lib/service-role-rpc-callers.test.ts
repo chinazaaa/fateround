@@ -16,6 +16,8 @@ const ALLOWED: Record<string, Record<string, number>> = {
   end_game_if_host_alone: { 'src/app/api/players/route.ts': 1 },
   remove_player_if_game_open: { 'src/lib/codewords.ts': 1 },
   delete_seat_if_game_open: { 'src/lib/seat-removal.ts': 1 },
+  leave_seat_with_session: { 'src/lib/seat-removal.ts': 1 },
+  claim_host_transfer: { 'src/app/api/games/[code]/claim-host/route.ts': 1 },
 }
 
 /**
@@ -26,18 +28,25 @@ const ALLOWED: Record<string, Record<string, number>> = {
  * selects (a `.ts` file must not be read as TSX: `<T>x` is a type assertion there). The name must be a string literal (a template
  * without substitutions counts).
  */
+/** The expression inside any parentheses: `(client.rpc)('f')` calls the same method as `client.rpc('f')`. */
+const unwrap = (node: ts.Expression): ts.Expression => {
+  let n = node
+  while (ts.isParenthesizedExpression(n)) n = n.expression
+  return n
+}
+
 function rpcCallCounts(source: string, fileName = 'x.ts'): Record<string, number> {
   const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true)
   const counts: Record<string, number> = {}
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
-      const callee = node.expression
+      const callee = unwrap(node.expression)
       const isRpc =
         (ts.isPropertyAccessExpression(callee) && callee.name.text === 'rpc') ||
         (ts.isElementAccessExpression(callee) &&
-          ts.isStringLiteralLike(callee.argumentExpression) &&
-          callee.argumentExpression.text === 'rpc')
-      const first = node.arguments[0]
+          ts.isStringLiteralLike(unwrap(callee.argumentExpression)) &&
+          (unwrap(callee.argumentExpression) as ts.StringLiteralLike).text === 'rpc')
+      const first = node.arguments[0] && unwrap(node.arguments[0])
       if (isRpc && first && ts.isStringLiteralLike(first)) counts[first.text] = (counts[first.text] ?? 0) + 1
     }
     ts.forEachChild(node, visit)
@@ -73,6 +82,12 @@ describe('the RPC call matcher', () => {
     `c.rpc(/* why */ 'f', {})`,
     `c?.rpc('f')`,
     `c['rpc']('f')`,
+    `(c.rpc)('f', {})`,
+    `((c.rpc))('f')`,
+    `c.rpc(('f'), {})`,
+    `(c.rpc)(('f'))`,
+    `(c?.rpc)('f')`,
+    `c[('rpc')]('f')`,
   ])('counts %j as a call of f', (src) => {
     expect(countRpcCalls(src, 'f')).toBe(1)
   })

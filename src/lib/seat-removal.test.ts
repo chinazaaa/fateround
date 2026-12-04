@@ -42,3 +42,16 @@ describe('deleteSeatIfGameOpen', () => {
     spy.mockRestore()
   })
 })
+
+describe('deleteSeatIfGameOpen: a forfeit is bound to the finish it committed', () => {
+  it('passes the expected finish identity only when given', async () => {
+    const { supabase, rpc } = client({ data: { status: 'deleted' } })
+    await deleteSeatIfGameOpen(supabase, 'G', 'P', { requireOpen: false, finishedAt: '2026-12-04T10:00:00+00:00' })
+    expect(rpc).toHaveBeenCalledWith('delete_seat_if_game_open', {
+      p_game_id: 'G',
+      p_player_id: 'P',
+      p_require_open: false,
+      p_expected_finished_at: '2026-12-04T10:00:00+00:00',
+    })
+  })
+})

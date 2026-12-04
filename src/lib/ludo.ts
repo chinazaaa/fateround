@@ -1,7 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { finishedPieceCount } from './ludo-pieces'
 import { internalErrorMessage } from '@/lib/api-errors'
-import { deleteSeatIfGameOpen } from '@/lib/seat-removal'
+import { deleteSeatIfGameOpen, leaveSeatWithSession, LEAVE_SESSION_ATTEMPTS } from '@/lib/seat-removal'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import type { LudoColor, LudoDiceRoll, LudoPiece, LudoPlayerState, LudoSession, LudoVariant, Player } from '@/types'
@@ -1142,14 +1142,16 @@ export function setLudoHostMode(gameCode: string, mode: LudoHostMode): void {
  * the turn order (fixing current_turn_index), delete their piece state, end the game
  * if fewer than two players remain (lone survivor wins), then delete their player row.
  *
- * The session write is a plain (non-CAS) update on purpose: a removal must always
- * land — a lost optimistic-concurrency race would otherwise leave the ghost behind.
+ * The session write, the finish of a forfeit and the seat deletion are decided in the database under the games row lock
+ * (`leave_seat_with_session`): a finish that landed since the session was read is never overwritten. A session that changed since
+ * it was read makes the removal re-read and decide again (bounded), so the removal still always lands rather than leaving a ghost.
  */
 export async function removeLudoPlayer(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  playerName?: string
+  playerName?: string,
+  attempt = 0
 ): Promise<{ error: string | null; gameFinished?: true }> {
   const { data: sessionRaw } = await supabase.from('ludo_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as LudoSession | null
@@ -1167,17 +1169,7 @@ export async function removeLudoPlayer(
     const { data: playerRows } = await supabase.from('players').select('id, name').eq('game_id', gameId)
     const names = new Map<string, string>()
     for (const p of playerRows ?? []) names.set(p.id, p.name)
-    // The game's status is read as late as possible, right before the session write: a game that another request (an admin finish)
-    // finished since this leave read the session owns its result, and a leave must not rewrite the session (a new phase, turn order
-    // and turn deadline) under it. The seat is then left alone too (the same answer the guarded delete would give). The write itself
-    // cannot be made conditional on the game's status from here (the session row does not carry it), so a finish that commits in the
-    // few statements between this read and the write is not excluded; the seat delete below stays guarded either way.
-    const { data: gameRow } = await supabase
-      .from('games')
-      .select('timer_seconds, status')
-      .eq('id', gameId)
-      .maybeSingle()
-    if ((gameRow as { status?: string } | null)?.status === 'finished') return { error: null, gameFinished: true }
+    const { data: gameRow } = await supabase.from('games').select('timer_seconds').eq('id', gameId).maybeSingle()
     const timerSeconds = gameRow?.timer_seconds ?? 0
 
     const update: Record<string, unknown> = {
@@ -1207,14 +1199,19 @@ export async function removeLudoPlayer(
       update.turn_deadline_at = ludoTurnDeadline(timerSeconds)
     }
 
-    const { error: sessionError } = await supabase.from('ludo_sessions').update(update).eq('game_id', gameId)
-    if (sessionError) return { error: internalErrorMessage('ludo', sessionError) }
-
-    if (finishing) await markGameFinished(supabase, gameId)
-    // Only a leave that finished the game itself may delete the seat of a finished game; any other keeps the finished-game guard
-    // (a finish by another request in between owns the result). The ludo_player_state row is not deleted here: it goes with the seat
-    // (ON DELETE CASCADE), so a refused delete keeps it.
-    return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: !finishing })
+    const committed = await leaveSeatWithSession(supabase, gameId, playerId, {
+      table: 'ludo_sessions',
+      expectedUpdatedAt: session.updated_at,
+      patch: update,
+      finishing,
+    })
+    if (committed.sessionChanged) {
+      if (attempt + 1 >= LEAVE_SESSION_ATTEMPTS) {
+        return { error: internalErrorMessage('ludo', new Error('the session kept changing during the leave')) }
+      }
+      return removeLudoPlayer(supabase, gameId, playerId, playerName, attempt + 1)
+    }
+    return committed
   }
 
   // Lobby, spectator, already-finished, or not in the turn order — just drop their state + row.
