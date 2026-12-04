@@ -6,6 +6,7 @@ import {
   processUnoExpireTurn,
   processUnoPlay,
   processUnoPlayMulti,
+  processUnoJumpIn,
   processUnoDraw,
   processUnoChoose,
   processUnoChallenge,
@@ -1603,9 +1604,19 @@ describe('review round fixes: a move commits its hands with its session claim (n
   })
 
   it("an expiry right after a move ranks the move's hands at once (no refusal while the version is young)", async () => {
-    const t = recent()
-    // A has just drawn: the move carried the drawn card, so the expiry ranks A's two cards (6 points: C's 4 is the lowest)
-    t.uno_player_hands[0].cards = [num('A1', 'red', 5), num('A2', 'red', 1)]
+    const t = going()
+    // A holds ONE point before the draw (it would win the expiry: C has 4) and 6 after it, so only the post-draw hand makes C
+    // the winner: an expiry that ranked A's earlier hand would name A.
+    t.uno_player_hands[0].cards = [num('A1', 'red', 1)]
+    t.uno_sessions[0].draw_pile = [num('d1', 'blue', 5)]
+    t.uno_sessions[0].discard_pile = []
+    t.uno_sessions[0].top_card = num('top', 'green', 3)
+    t.uno_sessions[0].required_color = 'green'
+    const drawDb = makeDb(t)
+    expect(await processUnoDraw(drawDb.supabase, 'G', 'A')).toEqual({})
+    expect(t.uno_player_hands[0].cards).toHaveLength(2)
+    // the round's time runs out right after the draw
+    t.games[0].game_duration_seconds = 60
     const db = makeDb(t)
     const rec = recordWrites(db)
     expect(await finishExpiredUnoGame(db.supabase, row)).toEqual({ won: true })
@@ -2044,5 +2055,179 @@ describe('loadGameState: a failed players read stops the move instead of publish
     expect(rec.mutations).toEqual([])
     expect(rec.rpcs).toEqual([])
     expect(t).toEqual(before)
+  })
+})
+
+describe('review round fixes (6189954766): a knockout that does not end the round leaves a living seat on turn', () => {
+  // Three seats, last standing, timers off: if a move left the turn on a seat it just knocked out, nobody could act.
+  type Card = { id: string }
+  const seats = ['A', 'B', 'C']
+  const base = (extra: Record<string, unknown> = {}) => {
+    const t = going({ uno_mode: 'no_mercy', uno_no_mercy_win: 'last_standing', ...extra })
+    Object.assign(t.uno_sessions[0], {
+      turn_order: seats,
+      current_turn_index: 0,
+      direction: 1,
+      top_card: num('top', 'red', 3),
+      required_color: null,
+      draw_pile: [num('p1', 'green', 1)],
+      discard_pile: [],
+      eliminated_player_ids: [],
+      last_play_player_id: 'B',
+    })
+    t.players = t.players.filter((p) => seats.includes(p.id as string))
+    t.uno_player_hands = t.uno_player_hands.filter((h) => seats.includes(h.player_id as string))
+    t.uno_player_hands[0].cards = [num('A1', 'red', 5)]
+    t.uno_player_hands[1].cards = [num('B1', 'blue', 9)]
+    t.uno_player_hands[2].cards = [num('C1', 'blue', 4)]
+    return t
+  }
+  const many = (prefix: string, n: number, color: 'red' | 'blue' = 'blue') =>
+    Array.from({ length: n }, (_, i) => num(`${prefix}${i}`, color, 1))
+  const allIds = (t: Tables) =>
+    [
+      t.uno_sessions[0].top_card as Card,
+      ...((t.uno_sessions[0].draw_pile as Card[]) ?? []),
+      ...((t.uno_sessions[0].discard_pile as Card[]) ?? []),
+      ...t.uno_player_hands.flatMap((h) => (h.cards as Card[]) ?? []),
+    ]
+      .map((c) => c.id)
+      .sort()
+  /** The round goes on, someone living and holding cards is on turn, and no knocked-out seat has any card or any pending role. */
+  const expectLiveTurn = (t: Tables, knocked: string[]) => {
+    const s = t.uno_sessions[0]
+    expect(s.phase).not.toBe('finished')
+    expect(s.eliminated_player_ids).toEqual(knocked)
+    const onTurn = (s.turn_order as string[])[s.current_turn_index as number]
+    expect(knocked).not.toContain(onTurn)
+    expect((t.uno_player_hands.find((h) => h.player_id === onTurn)?.cards as Card[]).length).toBeGreaterThan(0)
+    for (const k of knocked) expect(t.uno_player_hands.find((h) => h.player_id === k)?.cards).toEqual([])
+    if (s.phase === 'color_roulette') expect(knocked).not.toContain(s.color_roulette_player_id)
+    expect(knocked).not.toContain(s.uno_pending_player)
+    expect(t.games[0].status).toBe('active')
+    return onTurn
+  }
+
+  it('a 0 whose rotation knocks out the next seat hands the turn to the one after it', async () => {
+    const t = base({ uno_zero_seven: true })
+    t.uno_player_hands[0].cards = [num('zero', 'red', 0), ...many('a', 25)]
+    const before = allIds(t)
+    expect(await processUnoPlay(makeDb(t).supabase, 'G', 'A', 'zero')).toEqual({})
+    expect(expectLiveTurn(t, ['B'])).toBe('C')
+    expect(allIds(t)).toEqual(before)
+  })
+
+  it('Jump-In is off in No Mercy, so it can never knock a seat out', async () => {
+    const t = base({ uno_zero_seven: true, uno_jump_in: true })
+    t.uno_sessions[0].top_card = num('top', 'red', 0)
+    t.uno_player_hands[2].cards = [num('zero', 'red', 0), ...many('c', 25)]
+    expect(await processUnoJumpIn(makeDb(t).supabase, 'G', 'C', 'zero')).toEqual({
+      error: 'Jump-In is off for this game',
+    })
+    expect(t.uno_sessions[0].eliminated_player_ids).toEqual([])
+  })
+
+  it('a 7 swap that hands the next seat 25 cards knocks it out and skips it', async () => {
+    const t = base({ uno_zero_seven: true })
+    Object.assign(t.uno_sessions[0], { phase: 'swap_target', last_play_player_id: 'A' })
+    t.uno_player_hands[0].cards = many('a', 25)
+    t.uno_player_hands[1].cards = [num('B1', 'blue', 9)]
+    const before = allIds(t)
+    expect(await processUnoSwap(makeDb(t).supabase, 'G', 'A', 'B')).toEqual({})
+    expect(expectLiveTurn(t, ['B'])).toBe('C')
+    expect(t.uno_sessions[0].phase).toBe('playing')
+    expect(allIds(t)).toEqual(before)
+  })
+
+  it('a voluntary draw whose playable last card knocks the drawer out passes the turn (the kept draw is dropped)', async () => {
+    const t = base()
+    t.uno_player_hands[0].cards = many('a', 24)
+    t.uno_sessions[0].draw_pile = [num('p1', 'red', 1)]
+    const before = allIds(t)
+    expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+    expect(expectLiveTurn(t, ['A'])).toBe('B')
+    expect(t.uno_sessions[0].drawn_card_id).toBeNull()
+    expect(allIds(t)).toEqual(before)
+  })
+
+  it('a forced draw that knocks the drawer out lands on a living seat', async () => {
+    const t = base()
+    Object.assign(t.uno_sessions[0], { draw_penalty: 2, draw_penalty_kind: 'draw2' })
+    t.uno_player_hands[0].cards = many('a', 24)
+    t.uno_sessions[0].draw_pile = [num('p1', 'blue', 1), num('p2', 'blue', 2)]
+    const before = allIds(t)
+    expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+    expect(expectLiveTurn(t, ['A'])).toBe('B')
+    expect(allIds(t)).toEqual(before)
+  })
+
+  describe('Colour Roulette', () => {
+    const roulette = (reveal: Card) => {
+      const t = base()
+      Object.assign(t.uno_sessions[0], {
+        phase: 'color_roulette',
+        color_roulette_player_id: 'A',
+        color_roulette_reveals: 2,
+        required_color: 'blue',
+        pending_wild: 'wild_color_roulette',
+        draw_pile: [num('p1', 'green', 1), reveal],
+      })
+      t.uno_player_hands[0].cards = many('a', 24)
+      return t
+    }
+    it('a non-matching reveal that knocks the target out closes the Roulette and moves on', async () => {
+      const t = roulette(num('miss', 'red', 5))
+      const before = allIds(t)
+      expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+      expect(expectLiveTurn(t, ['A'])).toBe('B')
+      expect(t.uno_sessions[0]).toMatchObject({
+        phase: 'playing',
+        pending_wild: null,
+        color_roulette_player_id: null,
+        color_roulette_reveals: null,
+        required_color: 'blue',
+      })
+      expect(allIds(t)).toEqual(before)
+    })
+    it('a matching reveal that knocks the target out still lands on a living seat', async () => {
+      const t = roulette(num('hit', 'blue', 5))
+      const before = allIds(t)
+      expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+      expect(expectLiveTurn(t, ['A'])).toBe('B')
+      expect(allIds(t)).toEqual(before)
+    })
+    it('a non-matching reveal the target survives keeps the Roulette open on the same seat', async () => {
+      const t = roulette(num('miss', 'red', 5))
+      t.uno_player_hands[0].cards = many('a', 10)
+      expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+      expect(t.uno_sessions[0]).toMatchObject({
+        phase: 'color_roulette',
+        color_roulette_player_id: 'A',
+        current_turn_index: 0,
+      })
+    })
+  })
+
+  it('a turn expiry whose delegated draw knocks the drawer out lands on a living seat (a timed room)', async () => {
+    const t = base({ timer_seconds: 30 })
+    t.uno_sessions[0].turn_deadline_at = '2020-01-01T00:00:00.000Z'
+    t.uno_player_hands[0].cards = many('a', 24)
+    t.uno_sessions[0].draw_pile = [num('p1', 'red', 1)]
+    const before = allIds(t)
+    expect(await processUnoExpireTurn(makeDb(t).supabase, 'G')).toEqual({})
+    expect(expectLiveTurn(t, ['A'])).toBe('B')
+    expect(allIds(t)).toEqual(before)
+  })
+
+  it('a knockout that leaves a pending UNO call on the knocked-out seat clears the call', async () => {
+    const t = base({ uno_zero_seven: true })
+    t.uno_sessions[0].phase = 'swap_target'
+    t.uno_sessions[0].last_play_player_id = 'A'
+    t.uno_player_hands[0].cards = many('a', 25)
+    t.uno_player_hands[1].cards = [num('B1', 'blue', 9)]
+    expect(await processUnoSwap(makeDb(t).supabase, 'G', 'A', 'B')).toEqual({})
+    // A now holds B1 alone: A owes the call, B (knocked out) does not
+    expect(t.uno_sessions[0].uno_pending_player).toBe('A')
+    expectLiveTurn(t, ['B'])
   })
 })

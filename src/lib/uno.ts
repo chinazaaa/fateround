@@ -1515,8 +1515,10 @@ function mercyKnockoutOutcome(
   const seated = new Set<string>(state.turn_order ?? [])
   const finished = new Set<string>(state.finish_order ?? [])
   const standing = [...seated].filter((id) => !nextEliminated.includes(id) && !finished.has(id))
+  // nobody left standing ends every round (no seat could act), whatever the win condition
   const endsRound =
-    winCondition === 'last_standing' && standing.length <= 1 && (finished.size === 0 || standing.length === 0)
+    standing.length === 0 ||
+    (winCondition === 'last_standing' && standing.length <= 1 && (finished.size === 0 || standing.length === 0))
   return { nextEliminated, standing, endsRound }
 }
 
@@ -1694,7 +1696,61 @@ function withKnockouts(
       writes.push({ player_id: credited, stats })
     }
   }
+  if (spectatorIds.length > 0) {
+    patch = settleTurnAfterKnockouts(session, withHandWrites(hands, writes), eliminated, patch, playerNames)
+  }
   return { patch, hands: writes, spectatorIds }
+}
+
+/**
+ * The turn of a move whose knockouts did NOT end the round must land on a living seat. The move chose its next seat from
+ * the hands as they were BEFORE the knockouts, so that seat (a 0 rotation or a 7 swap handing it 25+ cards, a voluntary draw
+ * that kept the turn on the drawer) may have just been knocked out: with no one able to act and timers off, the round
+ * would hang. This runs on the move's final hands and elimination list, inside the same `apply_uno_move` transaction:
+ *   - a Colour Roulette whose target was knocked out is closed (a spectator cannot reveal), the hunted colour stays in force;
+ *   - a turn on a knocked-out seat (or a seat with no cards) moves to the next living seat in the direction of play, and a
+ *     draw kept for the knocked-out drawer is dropped;
+ *   - a pending UNO call owed by a knocked-out seat is dropped.
+ * A seat the move kept alive keeps its turn untouched. (A knockout that ends the round never comes through here.)
+ */
+function settleTurnAfterKnockouts(
+  session: UnoSession,
+  finalHands: UnoPlayerHand[],
+  eliminated: string[],
+  movePatch: Partial<UnoSession>,
+  playerNames: Map<string, string>
+): Partial<UnoSession> {
+  const patch: Partial<UnoSession> = { ...movePatch }
+  const after = { ...session, ...patch, eliminated_player_ids: eliminated } as UnoSession
+  const order = after.turn_order ?? []
+  const dead = (id: string | null | undefined) => !id || eliminated.includes(id) || unoHandCount(finalHands, id) === 0
+  if (patch.uno_pending_player && eliminated.includes(patch.uno_pending_player)) {
+    patch.uno_pending_player = null
+    patch.uno_called = false
+  }
+  const rouletteTargetOut =
+    after.phase === 'color_roulette' &&
+    !!after.color_roulette_player_id &&
+    eliminated.includes(after.color_roulette_player_id)
+  if (!rouletteTargetOut && !dead(order[after.current_turn_index])) return patch
+  const nextIndex = unoNextTurnIndex(after, finalHands, after.current_turn_index, 1, after.direction < 0 ? -1 : 1)
+  const nextId = order[nextIndex]
+  // nobody living to hand the turn to: the caller's finish rules decide (a knockout that empties the table ends the round)
+  if (dead(nextId)) return patch
+  if (rouletteTargetOut) {
+    patch.pending_wild = null
+    patch.color_roulette_player_id = null
+    patch.color_roulette_reveals = null
+    patch.phase = 'playing'
+  }
+  patch.current_turn_index = nextIndex
+  patch.drawn_card_id = null
+  patch.status_message =
+    `${patch.status_message ?? after.status_message ?? ''} · ${playerName(playerNames, nextId)}'s turn`.replace(
+      /^ · /,
+      ''
+    )
+  return patch
 }
 
 /** Snapshot of every player's hand AFTER the current play + any missed-UNO penalty. */
@@ -1743,7 +1799,7 @@ export async function processUnoPlay(
   cardId: string,
   callUno = false,
   opts?: { jumpIn?: boolean; observedVersion?: string }
-): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean; already?: boolean }> {
   const {
     error: loadError,
     session,
@@ -1757,7 +1813,9 @@ export async function processUnoPlay(
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
   if (turnNoLongerDue(session, opts?.observedVersion)) return STALE_TURN_RESULT
-  if (session.phase === 'finished') return { error: 'Game is finished' }
+  // a delegated timer action that finds the round already finished is idle (typed), not a refusal
+  if (session.phase === 'finished')
+    return opts?.observedVersion !== undefined ? { skipped: true, already: true } : { error: 'Game is finished' }
 
   const expired = await finalizeIfGameExpired(
     supabase,
@@ -2325,7 +2383,7 @@ export async function processUnoDraw(
   gameId: string,
   playerId: string,
   observedVersion?: string
-): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean; already?: boolean }> {
   const {
     error: loadError,
     session,
@@ -2339,7 +2397,9 @@ export async function processUnoDraw(
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
   if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
-  if (session.phase === 'finished') return { error: 'Game is finished' }
+  // a delegated timer action that finds the round already finished is idle (typed), not a refusal
+  if (session.phase === 'finished')
+    return observedVersion !== undefined ? { skipped: true, already: true } : { error: 'Game is finished' }
 
   const expired = await finalizeIfGameExpired(
     supabase,
@@ -2682,7 +2742,7 @@ export async function processUnoPass(
   gameId: string,
   playerId: string,
   observedVersion?: string
-): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean; already?: boolean }> {
   const {
     error: loadError,
     session,
@@ -2696,7 +2756,9 @@ export async function processUnoPass(
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
   if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
-  if (session.phase === 'finished') return { error: 'Game is finished' }
+  // a delegated timer action that finds the round already finished is idle (typed), not a refusal
+  if (session.phase === 'finished')
+    return observedVersion !== undefined ? { skipped: true, already: true } : { error: 'Game is finished' }
 
   const expired = await finalizeIfGameExpired(
     supabase,

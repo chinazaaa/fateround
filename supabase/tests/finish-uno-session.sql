@@ -712,6 +712,31 @@ begin
   perform pg_temp.assert_eq('6wm timer 0: no deadline', (pg_temp.sess('GXW1')).turn_deadline_at is null, true);
 end $$;
 
+-- 6wn. A timed move is ONE uno_sessions row version: the new turn index and the new deadline are written by the same update
+--      (realtime delivers each committed change, so a second deadline-only update would show a subscriber the new turn with the
+--      previous turn's deadline). The test objects are created inside this rolled-back transaction.
+create table public.t_uno_session_updates (turn_index int, deadline timestamptz);
+create function public.t_log_uno_session_update() returns trigger language plpgsql as $$
+begin
+  insert into public.t_uno_session_updates values (new.current_turn_index, new.turn_deadline_at);
+  return new;
+end $$;
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXW2', 78, false);
+  v_dead timestamptz;
+begin
+  update public.games set timer_seconds = 30 where id = 'GXW2';
+  update public.uno_sessions set turn_deadline_at = now() - interval '1 hour' where game_id = 'GXW2';
+  v_dead := (pg_temp.sess('GXW2')).turn_deadline_at;
+  execute 'create trigger t_log_uno_session_update after update on public.uno_sessions for each row when (new.game_id = ''GXW2'') execute function public.t_log_uno_session_update()';
+  perform pg_temp.assert_eq('6wn move applies', public.apply_uno_move('GXW2', v_v,
+    jsonb_build_object('current_turn_index', 1, 'status_message', 'x'), '[]'::jsonb, null, true)->>'status', 'applied');
+  perform pg_temp.assert_eq('6wn one session row version', (select count(*)::int from public.t_uno_session_updates), 1);
+  perform pg_temp.assert_eq('6wn that version has the new turn and a fresh deadline',
+    (select turn_index = 1 and deadline > v_dead from public.t_uno_session_updates), true);
+end $$;
+
 -- 6xm. A jsonb column keeps its shape in a move; piles hold card objects; generated columns are not writable; the rotation is
 --      one-based and a move never replaces it.
 do $$

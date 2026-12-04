@@ -502,17 +502,6 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'spectators');
   end if;
 
-  select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;
-  if v_cols is not null then
-    execute format(
-      'update public.uno_sessions s set (%1$s) = (select %1$s from jsonb_populate_record(null::public.uno_sessions, $1)) where s.game_id = $2',
-      v_cols
-    ) using p_session_patch, v_id;
-  else
-    -- an empty patch still advances the version (the move happened)
-    update public.uno_sessions set updated_at = updated_at where game_id = v_id;
-  end if;
-
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     if v_elem ? 'cards' then
       update public.uno_player_hands
@@ -541,14 +530,27 @@ begin
     update public.players set spectator = true where game_id = v_id and id = any (p_spectator_ids);
   end if;
 
-  -- The NEXT turn's deadline starts HERE, under the locks, at the moment the move publishes: a deadline the caller computed before
-  -- waiting for the games lock could already be (partly) spent when the move becomes visible.
+  -- The hand rows and spectator flags are written FIRST and the session row LAST, with the NEXT turn's deadline in the SAME
+  -- update as the turn index: the deadline starts at the moment the move publishes (a lock wait on a hand row never spends the
+  -- next turn's time), and a subscriber never receives a new turn paired with the previous turn's deadline (every committed
+  -- row version of uno_sessions is consistent; realtime delivers each change after commit).
   if coalesce(p_restart_turn_timer, false) then
-    update public.uno_sessions
-      set turn_deadline_at = case when coalesce(v_timer, 0) > 0 then clock_timestamp() + make_interval(secs => v_timer) end
-      where game_id = v_id;
+    p_session_patch := p_session_patch || jsonb_build_object(
+      'turn_deadline_at',
+      case when coalesce(v_timer, 0) > 0 then to_jsonb(clock_timestamp() + make_interval(secs => v_timer)) else 'null'::jsonb end
+    );
   end if;
-  -- (stamped LAST, after every row write that can block on a lock, so a lock wait never spends the next turn's time)
+  select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;
+  if v_cols is not null then
+    execute format(
+      'update public.uno_sessions s set (%1$s) = (select %1$s from jsonb_populate_record(null::public.uno_sessions, $1)) where s.game_id = $2',
+      v_cols
+    ) using p_session_patch, v_id;
+  else
+    -- an empty patch still advances the version (the move happened)
+    update public.uno_sessions set updated_at = updated_at where game_id = v_id;
+  end if;
+
 
   return jsonb_build_object('status', 'applied');
 end;
