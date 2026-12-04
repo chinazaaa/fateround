@@ -1,5 +1,5 @@
 import { internalErrorMessage } from '@/lib/api-errors'
-import { deleteSeatIfGameOpen } from '@/lib/seat-removal'
+import { deleteSeatIfGameOpen, finishGameAndDeleteSeat } from '@/lib/seat-removal'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { markGameFinished } from '@/lib/game-finish'
 import type { CheckersColor, CheckersSession } from '@/types'
@@ -826,8 +826,7 @@ export async function removeCheckersPlayer(
       .eq('game_id', gameId)
     if (sessionError) return { error: internalErrorMessage('checkers', sessionError) }
 
-    await markGameFinished(supabase, gameId)
-    return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: false })
+    return finishGameAndDeleteSeat(supabase, gameId, playerId)
   }
 
   const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })

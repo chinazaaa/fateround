@@ -171,12 +171,16 @@ describe.each(engines)('$name: a leave that rewrites the session is ONE guarded 
 
   it('a forfeit commits the finish with the seat KEPT, runs the bookkeeping, then deletes the seat bound to that finish', async () => {
     const order = playsOn ? ['A', 'B'] : ['A', 'B', 'C']
-    const { supabase, rpc } = client(e.table, e.session(order), async (fn) =>
-      fn === 'leave_seat_with_session'
-        ? { data: { status: 'finished', finished_at: FINISHED_AT }, error: null }
-        : { data: { status: 'deleted' }, error: null }
-    )
+    // What the bookkeeping had logged at the moment the seat delete ran: it must already be done (the leaver is still seated for it).
+    let bookkeepingAtSeatDelete: unknown[][] | null = null
+    const { supabase, rpc } = client(e.table, e.session(order), async (fn) => {
+      if (fn === 'leave_seat_with_session')
+        return { data: { status: 'finished', finished_at: FINISHED_AT }, error: null }
+      bookkeepingAtSeatDelete = [...bookkeeping.calls]
+      return { data: { status: 'deleted' }, error: null }
+    })
     expect(await e.remove(supabase, 'G', 'B', 'B')).toEqual({ error: null })
+    expect(bookkeepingAtSeatDelete).toEqual([['G', FINISHED_AT, false]])
     expect(rpc.mock.calls.map(([fn]) => fn)).toEqual(['leave_seat_with_session', 'delete_seat_if_game_open'])
     expect(rpc.mock.calls[0][1]).toMatchObject({ p_finish: true, p_session_table: e.table })
     expect(rpc.mock.calls[0][1]).toMatchObject({ p_patch: expect.objectContaining({ phase: 'finished' }) })
@@ -211,6 +215,43 @@ describe.each(engines)('$name: a leave that rewrites the session is ONE guarded 
       p_game_id: 'G',
       p_player_id: 'B',
       p_require_open: true,
+      p_session_table: e.table,
     })
+  })
+
+  it('a Start that committed since the session was read (the seat delete finds the leaver in the turn order) is decided again', async () => {
+    let deletes = 0
+    const { supabase, rpc } = client(e.table, e.session(['A', 'C']), async (fn) => {
+      if (fn === 'delete_seat_if_game_open') {
+        deletes++
+        return { data: { status: 'session_changed' }, error: null }
+      }
+      return { data: { status: 'deleted' }, error: null }
+    })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const out = await e.remove(supabase, 'G', 'B', 'B')
+      expect(out.error).toBeTruthy()
+    } finally {
+      log.mockRestore()
+    }
+    expect(deletes).toBeGreaterThan(1)
+    expect(rpc.mock.calls.every(([fn]) => fn === 'delete_seat_if_game_open')).toBe(true)
+  })
+
+  it('a host leaving a table that plays on, with nobody else eligible, is answered as a host-ended finish with the seat kept', async () => {
+    const order = playsOn ? ['A', 'B'] : ['A', 'B', 'C']
+    const { supabase, rpc } = client(e.table, e.session(order), async () => ({
+      data: { status: 'host_ended', finished_at: FINISHED_AT },
+      error: null,
+    }))
+    expect(await e.remove(supabase, 'G', 'B', 'B')).toEqual({
+      error: null,
+      gameFinished: true,
+      hostEnded: { finishedAt: FINISHED_AT },
+    })
+    // nothing else is done for it here: no bookkeeping, no seat delete (the route owes the host-left bookkeeping and cleanup)
+    expect(rpc).toHaveBeenCalledTimes(1)
+    expect(bookkeeping.calls).toEqual([])
   })
 })

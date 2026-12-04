@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
-import { runPostFinishBookkeeping } from '@/lib/game-finish'
+import { markGameFinished, runPostFinishBookkeeping } from '@/lib/game-finish'
 
 /**
  * Delete a player's seat through `delete_seat_if_game_open`: the games row is locked FIRST (the lock order of
@@ -14,24 +14,53 @@ import { runPostFinishBookkeeping } from '@/lib/game-finish'
  *   * false (a forfeit that has just finished the game itself): the seat goes with the leaver, but only out of the finish that
  *     forfeit COMMITTED (`finishedAt`, from `leaveSeatWithSession`): the seat of a game finished any other way stays.
  */
+export type SessionTable = 'yahtzee_sessions' | 'ludo_sessions' | 'snake_ladder_sessions' | 'mahjong_sessions'
+
+/** What a per-game engine's leave answers. `hostEnded`: the leaver is the host and nobody else is eligible, so the room was ended with the seat kept. */
+export type SeatLeaveResult = { error: string | null; gameFinished?: true; hostEnded?: { finishedAt: string } }
+
 export async function deleteSeatIfGameOpen(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  { requireOpen, finishedAt }: { requireOpen: boolean; finishedAt?: string }
-): Promise<{ error: string | null; gameFinished?: true }> {
+  // A seat delete that is not "only while open" must name the finish it belongs to: the type makes the unbound form unwritable.
+  //   * `sessionTable` (a seat-only delete of a player the engine found outside its session's turn order): a Start that committed since
+  //     that read put the player in the turn order, so the seat is kept and `sessionChanged` is reported (re-read and decide again).
+  options: { requireOpen: true; sessionTable?: SessionTable } | { requireOpen: false; finishedAt: string }
+): Promise<{ error: string | null; gameFinished?: true; sessionChanged?: true }> {
   const { data, error } = await supabase.rpc('delete_seat_if_game_open', {
     p_game_id: gameId,
     p_player_id: playerId,
-    p_require_open: requireOpen,
-    ...(finishedAt ? { p_expected_finished_at: finishedAt } : {}),
+    p_require_open: options.requireOpen,
+    ...(options.requireOpen
+      ? options.sessionTable
+        ? { p_session_table: options.sessionTable }
+        : {}
+      : { p_expected_finished_at: options.finishedAt }),
   })
   if (error) return { error: internalErrorMessage('seat-removal', error) }
   const status = (data as { status?: string } | null)?.status
   if (status === 'game_finished') return { error: null, gameFinished: true }
+  if (status === 'session_changed') return { error: null, sessionChanged: true }
   // A game that is gone has no seat left to delete (the cascade took it).
   if (status === 'deleted' || status === 'game_missing') return { error: null }
   return { error: internalErrorMessage('seat-removal', new Error(`unexpected answer: ${String(status)}`)) }
+}
+
+/**
+ * The tail of a heads-up engine's forfeit (the leaver's session is already written as finished): finish the game with a finished_at
+ * this leave chose, then delete the leaver's seat bound to exactly that finish. A game that was finished by someone else after
+ * (another finished_at), reopened by Play Again (not finished any more) or whose finish did not land keeps the seat
+ * (`gameFinished`), so a forfeit can never remove a seat from a result or a session that is not its own.
+ */
+export async function finishGameAndDeleteSeat(
+  supabase: SupabaseClient,
+  gameId: string,
+  playerId: string
+): Promise<{ error: string | null; gameFinished?: true }> {
+  const finishedAt = new Date().toISOString()
+  await markGameFinished(supabase, gameId, finishedAt)
+  return deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: false, finishedAt })
 }
 
 /**
@@ -56,12 +85,12 @@ export async function leaveSeatWithSession(
     patch,
     finishing,
   }: {
-    table: 'yahtzee_sessions' | 'ludo_sessions' | 'snake_ladder_sessions' | 'mahjong_sessions'
+    table: SessionTable
     expectedUpdatedAt: string | null
     patch: Record<string, unknown>
     finishing: boolean
   }
-): Promise<{ error: string | null; gameFinished?: true; sessionChanged?: true }> {
+): Promise<SeatLeaveResult & { sessionChanged?: true }> {
   const { data, error } = await supabase.rpc('leave_seat_with_session', {
     p_game_id: gameId,
     p_player_id: playerId,
@@ -77,6 +106,10 @@ export async function leaveSeatWithSession(
       return { error: null, gameFinished: true }
     case 'session_changed':
       return { error: null, sessionChanged: true }
+    // The leaver is the host and nobody else is eligible: the database ended the room instead of deleting the seat.
+    case 'host_ended':
+      if (!answer.finished_at) break
+      return { error: null, gameFinished: true, hostEnded: { finishedAt: answer.finished_at } }
     case 'game_missing':
     case 'deleted':
       return { error: null }

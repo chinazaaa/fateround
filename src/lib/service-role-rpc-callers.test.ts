@@ -28,10 +28,17 @@ const ALLOWED: Record<string, Record<string, number>> = {
  * selects (a `.ts` file must not be read as TSX: `<T>x` is a type assertion there). The name must be a string literal (a template
  * without substitutions counts).
  */
-/** The expression inside any parentheses: `(client.rpc)('f')` calls the same method as `client.rpc('f')`. */
+/** The expression inside any parentheses, non-null assertion or type assertion: `(client.rpc)('f')`, `client.rpc!('f')` and `(client.rpc as T)('f')` call the same method as `client.rpc('f')`. */
 const unwrap = (node: ts.Expression): ts.Expression => {
   let n = node
-  while (ts.isParenthesizedExpression(n)) n = n.expression
+  while (
+    ts.isParenthesizedExpression(n) ||
+    ts.isNonNullExpression(n) ||
+    ts.isAsExpression(n) ||
+    ts.isTypeAssertionExpression(n) ||
+    ts.isSatisfiesExpression(n)
+  )
+    n = n.expression
   return n
 }
 
@@ -107,6 +114,11 @@ describe('the RPC call matcher', () => {
   it('reads a .ts file as TypeScript, not TSX (a type assertion does not swallow the next call)', () => {
     const src = `const typed = <Client>client\ntyped.rpc('f')`
     expect(countRpcCalls(src, 'f', 'x.ts')).toBe(1)
+  })
+  it('counts a call through a non-null assertion or a type assertion', () => {
+    expect(countRpcCalls(`client.rpc!('f', args)`, 'f')).toBe(1)
+    expect(countRpcCalls(`(client.rpc as Fn)('f', args)`, 'f')).toBe(1)
+    expect(countRpcCalls(`client['rpc']!('f', args)`, 'f')).toBe(1)
   })
   it('counts every call', () => {
     expect(countRpcCalls(`a.rpc('f'); b.rpc('f'); c.rpc('g')`, 'f')).toBe(2)

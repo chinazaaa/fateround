@@ -28,7 +28,9 @@ describe('deleteSeatIfGameOpen', () => {
 
   it('a missing game has no seat left to delete', async () => {
     const { supabase } = client({ data: { status: 'game_missing' } })
-    expect(await deleteSeatIfGameOpen(supabase, 'G', 'P', { requireOpen: false })).toEqual({ error: null })
+    expect(await deleteSeatIfGameOpen(supabase, 'G', 'P', { requireOpen: false, finishedAt: 'T' })).toEqual({
+      error: null,
+    })
   })
 
   it('an error or an unknown answer is a failure (never a silent success)', async () => {
@@ -40,6 +42,24 @@ describe('deleteSeatIfGameOpen', () => {
       (await deleteSeatIfGameOpen(client({ data: { status: '???' } }).supabase, 'G', 'P', { requireOpen: true })).error
     ).toBeTruthy()
     spy.mockRestore()
+  })
+})
+
+describe('deleteSeatIfGameOpen: a seat-only delete checks the session', () => {
+  it('names the session table, and reports a leaver found in its turn order as a changed session', async () => {
+    const { supabase, rpc } = client({ data: { status: 'session_changed' } })
+    expect(
+      await deleteSeatIfGameOpen(supabase, 'G', 'P', { requireOpen: true, sessionTable: 'ludo_sessions' })
+    ).toEqual({
+      error: null,
+      sessionChanged: true,
+    })
+    expect(rpc).toHaveBeenCalledWith('delete_seat_if_game_open', {
+      p_game_id: 'G',
+      p_player_id: 'P',
+      p_require_open: true,
+      p_session_table: 'ludo_sessions',
+    })
   })
 })
 

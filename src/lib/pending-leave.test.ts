@@ -59,12 +59,23 @@ function makeDb(tables: Record<string, Row[]>) {
   }
   const client = {
     from: builder,
-    rpc: async (name: string, args?: { p_game_id: string; p_player_id: string; p_require_open: boolean }) => {
+    rpc: async (
+      name: string,
+      args?: { p_game_id: string; p_player_id: string; p_require_open: boolean; p_expected_finished_at?: string }
+    ) => {
       // delete_seat_if_game_open: the seat goes unless the game is finished and the caller asked for an open game.
       if (name === 'delete_seat_if_game_open' && args) {
         const game = (tables.games ?? []).find((g) => g.id === args.p_game_id)
         if (!game) return { data: { status: 'game_missing' }, error: null }
-        if (args.p_require_open && game.status === 'finished') return { data: { status: 'game_finished' }, error: null }
+        if (args.p_expected_finished_at !== undefined && game.status !== 'finished')
+          return { data: { status: 'game_finished' }, error: null }
+        if (
+          game.status === 'finished' &&
+          (args.p_require_open ||
+            args.p_expected_finished_at === undefined ||
+            new Date(String(game.finished_at)).getTime() !== new Date(args.p_expected_finished_at).getTime())
+        )
+          return { data: { status: 'game_finished' }, error: null }
         const res = (await (builder('players') as { delete: () => { eq: (k: string, v: unknown) => unknown } })
           .delete()
           .eq('id', args.p_player_id)) as { error: unknown }

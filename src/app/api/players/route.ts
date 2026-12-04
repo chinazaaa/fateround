@@ -1937,7 +1937,7 @@ export async function DELETE(req: NextRequest) {
         ...original,
         error:
           seatNow === 'absent'
-            ? 'You left the game, but removing it ended with an error afterwards and the host handoff could not be completed. Repeating the leave may not work.'
+            ? 'You left the game, but removing it ended with an error afterwards, and the host handoff outcome is unknown. Repeating the leave may not work.'
             : 'Leaving the game may or may not have completed (the outcome of removing your seat is unknown) and the host handoff could not be completed. Repeating the leave may not work.',
         removalError: original.error,
         handoff: 'unresolved',
@@ -2183,6 +2183,24 @@ async function retainedLeaveResponse(gameId: string, playerId: string) {
     getSupabaseAdmin().from('mobile_push_tokens').delete().eq('game_id', gameId).eq('player_id', playerId),
   ]).catch(() => {})
   return NextResponse.json({ success: true, retained: true })
+}
+
+/**
+ * A per-game engine's leave found the game finished and kept the seat. When that finish is the host-ended one the database wrote for
+ * THIS leave (the host left a table that plays on, but nobody else was eligible), it owes what any host-left finish owes.
+ */
+async function answerFinishedSessionLeave(
+  ctx: { handoff: HostHandoff | null },
+  hostEnded: { finishedAt: string } | undefined,
+  gameId: string,
+  playerId: string
+) {
+  if (hostEnded && ctx.handoff) {
+    if (await completeHostEndedByRemoval(ctx.handoff, hostEnded.finishedAt)) {
+      return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
+    }
+  }
+  return retainedLeaveResponse(gameId, playerId)
 }
 
 async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null }) {
@@ -2528,36 +2546,41 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
   }
 
   if (isLudoGame(gameType)) {
-    const { error, gameFinished } = await removeLudoPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished, hostEnded } = await removeLudoPlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
     // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
-    if (gameFinished) return retainedLeaveResponse(id, playerId)
+    if (gameFinished) return answerFinishedSessionLeave(ctx, hostEnded, id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isMahjongGame(gameType)) {
-    const { error, gameFinished } = await removeMahjongPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished, hostEnded } = await removeMahjongPlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
     // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
-    if (gameFinished) return retainedLeaveResponse(id, playerId)
+    if (gameFinished) return answerFinishedSessionLeave(ctx, hostEnded, id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isSnakeAndLadderGame(gameType)) {
     // Snake & Ladder tables are RLS-locked to anon writes — remove via service role.
     // (Caller authority — host, or the player removing themselves — is enforced above.)
-    const { error, gameFinished } = await removeSnakeAndLadderPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished, hostEnded } = await removeSnakeAndLadderPlayer(
+      getSupabaseAdmin(),
+      id,
+      playerId,
+      player.name
+    )
     if (error) return NextResponse.json({ error }, { status: 500 })
     // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
-    if (gameFinished) return retainedLeaveResponse(id, playerId)
+    if (gameFinished) return answerFinishedSessionLeave(ctx, hostEnded, id, playerId)
     return NextResponse.json({ success: true })
   }
 
   if (isYahtzeeGame(gameType)) {
-    const { error, gameFinished } = await removeYahtzeePlayer(getSupabaseAdmin(), id, playerId, player.name)
+    const { error, gameFinished, hostEnded } = await removeYahtzeePlayer(getSupabaseAdmin(), id, playerId, player.name)
     if (error) return NextResponse.json({ error }, { status: 500 })
     // The game finished after this request read it (a normal finish, not this leave's forfeit): the seat belongs to the result.
-    if (gameFinished) return retainedLeaveResponse(id, playerId)
+    if (gameFinished) return answerFinishedSessionLeave(ctx, hostEnded, id, playerId)
     return NextResponse.json({ success: true })
   }
 
@@ -2645,7 +2668,9 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
   let seat: 'deleted' | 'retained' | 'unknown' = 'deleted'
   if (removal.error) {
     // After a delete that reported an error, only a read-back tells "rejected" from "committed, response lost".
-    const presence = await seatPresence(id, playerId)
+    // (an unreadable answer is read again a few times: a Word Rush roster change is undone only for a seat KNOWN to remain)
+    let presence = await seatPresence(id, playerId)
+    for (let retry = 0; retry < 2 && presence === 'unknown'; retry++) presence = await seatPresence(id, playerId)
     seat = presence === 'present' ? 'retained' : presence === 'absent' ? 'deleted' : 'unknown'
   } else if (removal.gameFinished) {
     seat = 'retained'
@@ -2663,6 +2688,8 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
     if (seat === 'unknown') {
       return NextResponse.json({ error: 'Could not confirm that you left the game' }, { status: 500 })
     }
+    // The seat was renamed while it was being removed: a definite refusal before any write; a new request reads the new name.
+    if (removal.seatRenamed) return NextResponse.json({ error: removal.error }, { status: 409 })
     if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
     if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
     return retainedLeaveResponse(id, playerId)

@@ -1,7 +1,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { finishedPieceCount } from './ludo-pieces'
 import { internalErrorMessage } from '@/lib/api-errors'
-import { deleteSeatIfGameOpen, leaveSeatWithSession, LEAVE_SESSION_ATTEMPTS } from '@/lib/seat-removal'
+import {
+  deleteSeatIfGameOpen,
+  leaveSeatWithSession,
+  LEAVE_SESSION_ATTEMPTS,
+  type SeatLeaveResult,
+} from '@/lib/seat-removal'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import type { LudoColor, LudoDiceRoll, LudoPiece, LudoPlayerState, LudoSession, LudoVariant, Player } from '@/types'
@@ -1152,7 +1157,7 @@ export async function removeLudoPlayer(
   playerId: string,
   playerName?: string,
   attempt = 0
-): Promise<{ error: string | null; gameFinished?: true }> {
+): Promise<SeatLeaveResult> {
   const { data: sessionRaw } = await supabase.from('ludo_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as LudoSession | null
   const order = session ? [...(session.turn_order ?? [])] : []
@@ -1215,7 +1220,16 @@ export async function removeLudoPlayer(
   }
 
   // Lobby, spectator, already-finished, or not in the turn order — just drop their state + row.
-  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, {
+    requireOpen: true,
+    sessionTable: 'ludo_sessions',
+  })
+  // A Start committed since the session was read and put the leaver in its turn order: decide again against the current session.
+  if (removal.sessionChanged) {
+    if (attempt + 1 >= LEAVE_SESSION_ATTEMPTS)
+      return { error: internalErrorMessage('ludo', new Error('the session kept changing during the leave')) }
+    return removeLudoPlayer(supabase, gameId, playerId, playerName, attempt + 1)
+  }
   if (removal.error || removal.gameFinished) return removal
   await supabase.from('ludo_player_state').delete().eq('game_id', gameId).eq('player_id', playerId)
   return removal

@@ -19,7 +19,12 @@ export {
 }
 import { unlockNow } from '@/lib/trophies/instant-unlock'
 import { internalErrorMessage } from '@/lib/api-errors'
-import { deleteSeatIfGameOpen, leaveSeatWithSession, LEAVE_SESSION_ATTEMPTS } from '@/lib/seat-removal'
+import {
+  deleteSeatIfGameOpen,
+  leaveSeatWithSession,
+  LEAVE_SESSION_ATTEMPTS,
+  type SeatLeaveResult,
+} from '@/lib/seat-removal'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import type { YahtzeeCategory, YahtzeeCategoryPoints, YahtzeePlayerScore, YahtzeeSession } from '@/types'
@@ -739,7 +744,7 @@ export async function removeYahtzeePlayer(
   playerId: string,
   playerName?: string,
   attempt = 0
-): Promise<{ error: string | null; gameFinished?: true }> {
+): Promise<SeatLeaveResult> {
   const { data: sessionRaw } = await supabase.from('yahtzee_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as YahtzeeSession | null
   const order = session ? [...(session.turn_order ?? [])] : []
@@ -814,7 +819,16 @@ export async function removeYahtzeePlayer(
   }
 
   // Lobby, spectator, already-finished, or not in the turn order — just drop their scores + row.
-  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, {
+    requireOpen: true,
+    sessionTable: 'yahtzee_sessions',
+  })
+  // A Start committed since the session was read and put the leaver in its turn order: decide again against the current session.
+  if (removal.sessionChanged) {
+    if (attempt + 1 >= LEAVE_SESSION_ATTEMPTS)
+      return { error: internalErrorMessage('yahtzee', new Error('the session kept changing during the leave')) }
+    return removeYahtzeePlayer(supabase, gameId, playerId, playerName, attempt + 1)
+  }
   if (removal.error || removal.gameFinished) return removal
   await supabase.from('yahtzee_player_scores').delete().eq('game_id', gameId).eq('player_id', playerId)
   return removal

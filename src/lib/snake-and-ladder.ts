@@ -1,6 +1,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
-import { deleteSeatIfGameOpen, leaveSeatWithSession, LEAVE_SESSION_ATTEMPTS } from '@/lib/seat-removal'
+import {
+  deleteSeatIfGameOpen,
+  leaveSeatWithSession,
+  LEAVE_SESSION_ATTEMPTS,
+  type SeatLeaveResult,
+} from '@/lib/seat-removal'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import type { Player, SnakeLadderColor, SnakeLadderEvent, SnakeLadderPlayerState, SnakeLadderSession } from '@/types'
@@ -461,7 +466,7 @@ export async function removeSnakeAndLadderPlayer(
   playerId: string,
   playerName?: string,
   attempt = 0
-): Promise<{ error: string | null; gameFinished?: true }> {
+): Promise<SeatLeaveResult> {
   const { data: sessionRaw } = await supabase
     .from('snake_ladder_sessions')
     .select('*')
@@ -527,7 +532,18 @@ export async function removeSnakeAndLadderPlayer(
   }
 
   // Lobby, spectator, already-finished, or not in the turn order — just drop their state + row.
-  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, {
+    requireOpen: true,
+    sessionTable: 'snake_ladder_sessions',
+  })
+  // A Start committed since the session was read and put the leaver in its turn order: decide again against the current session.
+  if (removal.sessionChanged) {
+    if (attempt + 1 >= LEAVE_SESSION_ATTEMPTS)
+      return {
+        error: internalErrorMessage('snake-and-ladder', new Error('the session kept changing during the leave')),
+      }
+    return removeSnakeAndLadderPlayer(supabase, gameId, playerId, playerName, attempt + 1)
+  }
   if (removal.error || removal.gameFinished) return removal
   await supabase.from('snake_ladder_player_state').delete().eq('game_id', gameId).eq('player_id', playerId)
   return removal

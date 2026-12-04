@@ -728,6 +728,8 @@ export async function removePlayerIfGameOpen(
   observedHostEnded?: { finishedAt: string }
   /** Refused before any write: the seat's participant cannot be told from another one of the same name. */
   participantAmbiguous?: true
+  /** Refused before any write: the seat was renamed after the caller read its name (a definite, repeatable refusal, not a storage failure). */
+  seatRenamed?: true
   /** A host leave of another generation (a Play Again installed a new one): nothing was changed, retry against the current one. */
   sessionChanged?: true
   /** The host handoff COMMITTED with the seat deletion (the same transaction): the caller must not settle it again. */
@@ -763,7 +765,7 @@ export async function removePlayerIfGameOpen(
     }
   }
   // The seat was renamed after the caller read its name: nothing was deleted; the leave can simply be repeated.
-  if (status === 'seat_renamed') return { error: SEAT_RENAMED_MESSAGE, gameFinished: false }
+  if (status === 'seat_renamed') return { error: SEAT_RENAMED_MESSAGE, gameFinished: false, seatRenamed: true }
   if (status === 'session_changed') return { error: null, gameFinished: false, sessionChanged: true }
   return {
     error: null,

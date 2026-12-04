@@ -1,5 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { deleteSeatIfGameOpen, leaveSeatWithSession, LEAVE_SESSION_ATTEMPTS } from '@/lib/seat-removal'
+import {
+  deleteSeatIfGameOpen,
+  leaveSeatWithSession,
+  LEAVE_SESSION_ATTEMPTS,
+  type SeatLeaveResult,
+} from '@/lib/seat-removal'
 import { mahjongRulesetConfig, parseMahjongRuleOptions, parseMahjongRuleset } from '@/lib/mahjong-rulesets'
 import type {
   MahjongClaimType,
@@ -1282,7 +1287,7 @@ export async function removeMahjongPlayer(
   playerId: string,
   playerName?: string,
   attempt = 0
-): Promise<{ error: string | null; gameFinished?: true }> {
+): Promise<SeatLeaveResult> {
   const { data: sessionRaw } = await supabase.from('mahjong_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as MahjongSession | null
 
@@ -1320,7 +1325,15 @@ export async function removeMahjongPlayer(
   }
 
   // The seat first (the state rows cascade off it): a finished game whose result landed after the session read keeps it.
-  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
+  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, {
+    requireOpen: true,
+    sessionTable: 'mahjong_sessions',
+  })
+  // A Start committed since the session was read and put the leaver in its turn order: decide again against the current session.
+  if (removal.sessionChanged) {
+    if (attempt + 1 >= LEAVE_SESSION_ATTEMPTS) return { error: MAHJONG_CONFLICT_ERROR }
+    return removeMahjongPlayer(supabase, gameId, playerId, playerName, attempt + 1)
+  }
   if (removal.error || removal.gameFinished) return removal
   const { error: stateError } = await supabase
     .from('mahjong_player_state')

@@ -670,6 +670,8 @@ begin
   v_named := v_game.pending_host_player_id is not distinct from p_player_id;
   if not v_named and not (
        v_game.pending_host_player_id is not null
+       -- (a nomination with no timestamp, written before the column existed, is claimable by the nominee only)
+       and v_game.pending_host_nominated_at is not null
        and v_game.pending_host_nominated_at < clock_timestamp() - make_interval(secs => p_open_after_seconds)) then
     return jsonb_build_object('status', 'no_transfer');
   end if;
@@ -703,7 +705,11 @@ create or replace function public.delete_seat_if_game_open(
   p_game_id text,
   p_player_id uuid,
   p_require_open boolean,
-  p_expected_finished_at timestamptz default null
+  p_expected_finished_at timestamptz default null,
+  -- A seat-only delete (p_require_open) of a player who has no place in the engine's session. When that session table lists the
+  -- player in its turn order after all (a Start committed between the engine's read and this delete) the seat is KEPT
+  -- ('session_changed') and the engine re-reads and decides again: deleting it would leave a ghost in the turn order.
+  p_session_table text default null
 )
 returns jsonb
 language plpgsql
@@ -714,17 +720,35 @@ declare
   v_status text;
   v_finished_at timestamptz;
   v_deleted integer;
+  v_in_order boolean;
 begin
   if p_game_id is null or p_player_id is null or p_require_open is null then
     raise exception 'delete_seat_if_game_open: game id, player id and the require-open flag are required';
+  end if;
+  if p_session_table is not null and p_session_table not in ('yahtzee_sessions', 'ludo_sessions', 'snake_ladder_sessions', 'mahjong_sessions') then
+    raise exception 'delete_seat_if_game_open: unsupported session table %', p_session_table;
   end if;
   select status, finished_at into v_status, v_finished_at from public.games where id = upper(p_game_id) for no key update;
   if not found then
     return jsonb_build_object('status', 'game_missing');
   end if;
+  -- A seat bound to a finish belongs to that finish only: a game that is not finished (a Play Again reopened it) is another session.
+  if p_expected_finished_at is not null and v_status is distinct from 'finished' then
+    return jsonb_build_object('status', 'game_finished');
+  end if;
   if v_status = 'finished'
      and (p_require_open or p_expected_finished_at is null or v_finished_at is distinct from p_expected_finished_at) then
     return jsonb_build_object('status', 'game_finished');
+  end if;
+  if p_session_table is not null then
+    -- (to_jsonb of a uuid[] and of a jsonb array are both arrays of strings; the games row lock is held, so a Start cannot slip in)
+    execute format(
+      'select exists (select 1 from public.%I where game_id = $1 and phase <> ''finished'' and to_jsonb(turn_order) ? $2)',
+      p_session_table)
+      into v_in_order using upper(p_game_id), p_player_id::text;
+    if v_in_order then
+      return jsonb_build_object('status', 'session_changed');
+    end if;
   end if;
   delete from public.players where id = p_player_id and game_id = upper(p_game_id);
   get diagnostics v_deleted = row_count;
@@ -732,8 +756,8 @@ begin
 end;
 $$;
 
-revoke execute on function public.delete_seat_if_game_open(text, uuid, boolean, timestamptz) from public, anon, authenticated;
-grant execute on function public.delete_seat_if_game_open(text, uuid, boolean, timestamptz) to service_role;
+revoke execute on function public.delete_seat_if_game_open(text, uuid, boolean, timestamptz, text) from public, anon, authenticated;
+grant execute on function public.delete_seat_if_game_open(text, uuid, boolean, timestamptz, text) to service_role;
 
 -- A leave that REWRITES the engine's session (the leaver drops out of the turn order, the turn moves on, or the table is closed
 -- because fewer than two players remain), decided in ONE transaction under the games row lock (lock order: games row, then the
@@ -743,7 +767,9 @@ grant execute on function public.delete_seat_if_game_open(text, uuid, boolean, t
 --   * the game is finished, or the session is gone / already finished / not the version the engine read (p_expected_updated_at,
 --     NULL = not checked): NOTHING is written ('game_finished' keeps the seat; 'session_changed' makes the engine re-read and decide
 --     again against the current session);
---   * p_finish = false (the table plays on): the new session and the seat deletion commit together ('deleted');
+--   * p_finish = false (the table plays on): the new session and the seat deletion commit together ('deleted'), unless the leaver is the
+--     host and nobody else is eligible any more: the room then ends as a host-alone finish with the seat KEPT ('host_ended', the
+--     session untouched), decided by the same locked check;
 --   * p_finish = true (a forfeit: fewer than two players remain): the new session and the game's finish commit together and the SEAT
 --     IS KEPT ('finished', with the finish's finished_at). The engine then runs the post-finish bookkeeping, which reads the roster
 --     with the leaver still seated, and deletes the seat afterwards through delete_seat_if_game_open bound to THIS finished_at, so
@@ -782,7 +808,9 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  select status into v_status from public.games where id = v_id for no key update;
+  -- FOR UPDATE (not FOR NO KEY UPDATE): a host leave below may finish the game, and a join only takes KEY SHARE on the games row,
+  -- so it could otherwise commit between the successor check and the finish and leave an eligible player in a finished game.
+  select status into v_status from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'game_missing');
   end if;
@@ -796,6 +824,19 @@ begin
   if v_phase is null or v_phase = 'finished'
      or (p_expected_updated_at is not null and v_updated_at is distinct from p_expected_updated_at) then
     return jsonb_build_object('status', 'session_changed');
+  end if;
+
+  -- The host leaves a table that plays on, but nobody else is eligible any more (the others switched to spectator, which a turn order
+  -- does not see): the room ends as a host-alone finish and the host's seat is KEPT, in the same locked check that would delete it.
+  -- The session is left as it is. The host and the roster are read under the games row lock taken above.
+  if not p_finish and v_status in ('waiting', 'active')
+     and (select host_player_id from public.games where id = v_id) = p_player_id
+     and public.lock_host_successor(v_id, p_player_id) is null then
+    v_now := clock_timestamp();
+    update public.games
+      set status = 'finished', finished_at = v_now, result_reason = 'host_ended', pending_host_player_id = null
+      where id = v_id;
+    return jsonb_build_object('status', 'host_ended', 'finished_at', v_now);
   end if;
 
   select string_agg(format('%I = r.%I', k, k), ', ') into v_set from jsonb_object_keys(p_patch) k;
