@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
+import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 
 /**
@@ -15,11 +16,34 @@ const ALLOWED: Record<string, Record<string, number>> = {
   end_game_if_host_alone: { 'src/app/api/players/route.ts': 1 },
   remove_player_if_game_open: { 'src/lib/codewords.ts': 1 },
   delete_seat_if_game_open: { 'src/lib/seat-removal.ts': 1 },
+  reopen_host_ended_game_for_play_again: { 'src/app/api/games/[code]/play-again/route.ts': 1 },
 }
 
-/** A literal `.rpc('fn', …)` call: whitespace may sit before the parenthesis and between it and the name (`.rpc ('fn'`). */
-function rpcCallPattern(fn: string): RegExp {
-  return new RegExp(`\\.rpc\\s*\\(\\s*['"\`]${fn}['"\`]`, 'g')
+/**
+ * The number of `<expr>.rpc('fn', …)` call expressions in `source`, found with the TypeScript parser, so formatting does not
+ * matter (a comment or line break between the parts of the call is still one call; the text of a comment or a string that
+ * merely contains `.rpc('fn')` is not a call). The name must be a string literal (a template without substitutions counts).
+ */
+function countRpcCalls(source: string, fn: string, fileName = 'x.tsx'): number {
+  // The function name has to appear in the text for the file to hold such a call: skip the parse for every other file.
+  if (!source.includes(fn)) return 0
+  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  let count = 0
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression
+      const isRpc =
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === 'rpc') ||
+        (ts.isElementAccessExpression(callee) &&
+          ts.isStringLiteralLike(callee.argumentExpression) &&
+          callee.argumentExpression.text === 'rpc')
+      const first = node.arguments[0]
+      if (isRpc && first && ts.isStringLiteralLike(first) && first.text === fn) count++
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return count
 }
 
 // Not source: dependencies and build output (a mobile or package install can carry thousands of files).
@@ -36,14 +60,31 @@ function sourceFiles(dir: string, out: string[] = []): string[] {
 }
 
 describe('the RPC call matcher', () => {
-  it.each([`.rpc('f', {})`, `.rpc ('f', {})`, `.rpc(\n 'f',`, `.rpc\n(\n"f"`, '.rpc(`f`)'])(
-    'counts %j as a call of f',
-    (src) => {
-      expect(src.match(rpcCallPattern('f'))).toHaveLength(1)
-    }
-  )
-  it('does not count another function that merely starts with the name', () => {
-    expect(`.rpc('fg', {})`.match(rpcCallPattern('f'))).toBeNull()
+  it.each([
+    `c.rpc('f', {})`,
+    `c.rpc ('f', {})`,
+    `c.rpc(\n 'f',`,
+    `c.rpc\n(\n"f")`,
+    'c.rpc(`f`)',
+    `c.rpc /* why */ ('f', {})`,
+    `c.rpc(/* why */ 'f', {})`,
+    `c?.rpc('f')`,
+    `c['rpc']('f')`,
+  ])('counts %j as a call of f', (src) => {
+    expect(countRpcCalls(src, 'f')).toBe(1)
+  })
+  it.each([
+    `// c.rpc('f', {})`,
+    `/* c.rpc('f', {}) */ g()`,
+    `const s = "c.rpc('f')"`,
+    `c.rpc('fg', {})`,
+    `c.rpc(name)`,
+    `c.other('f')`,
+  ])('does not count %j', (src) => {
+    expect(countRpcCalls(src, 'f')).toBe(0)
+  })
+  it('counts every call', () => {
+    expect(countRpcCalls(`a.rpc('f'); b.rpc('f'); c.rpc('g')`, 'f')).toBe(2)
   })
 })
 
@@ -56,10 +97,9 @@ describe('service-role-only database functions', () => {
   })
 
   it.each(Object.entries(ALLOWED))('%s is called only from the audited call sites', (fn, allowed) => {
-    const pattern = rpcCallPattern(fn)
     const callers: Record<string, number> = {}
     for (const f of files) {
-      const count = (readFileSync(f, 'utf8').match(pattern) ?? []).length
+      const count = countRpcCalls(readFileSync(f, 'utf8'), fn, f)
       if (count > 0) callers[relative(process.cwd(), f).split(sep).join('/')] = count
     }
     expect(callers).toEqual(allowed)

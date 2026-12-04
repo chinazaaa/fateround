@@ -2310,7 +2310,7 @@ describe('DELETE /api/players: the last successor leaves between the end check a
   })
 
   it('the last successor RECORDS a leave (seat kept) between the end check and the removal: the guarded removal counts nobody eligible, finishes the game and keeps the host seat', async () => {
-    setup('trivia')
+    setup('word_rush')
     // Eligible when the end check ran; recorded as having left (the seat itself stays) by the time the removal runs.
     beforeSeatDelete = () => {
       tables.word_rush_sessions = [{ id: 'WR-S1', game_id: 'ABCD', leavers: [OTHER_PID] }]
@@ -2318,6 +2318,8 @@ describe('DELETE /api/players: the last successor leaves between the end check a
     const res = await leave()
     expect(res.status).toBe(200)
     expect(removeArgs[0].p_host_leave).toBe(true)
+    // Word Rush's finish is the one that owes durable bookkeeping.
+    expect(removeArgs[0].p_track_bookkeeping).toBe(true)
     expect(tables.games[0].status).toBe('finished')
     expect(tables.games[0].result_reason).toBe('host_ended')
     expect(tables.players.map((p) => p.id)).toEqual(expect.arrayContaining([HOST_PID, OTHER_PID]))

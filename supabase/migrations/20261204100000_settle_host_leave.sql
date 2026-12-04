@@ -492,6 +492,67 @@ create trigger players_require_unfinished_game_on_promote
   when (new.spectator = false and old.spectator is distinct from false)
   execute function public.players_require_unfinished_game_on_promote();
 
+-- Play Again in a room its host ENDED (status finished, result_reason host_ended) must seat the host again, which is a promotion
+-- the guard above refuses while the room is still finished. Doing the reopen and the seat reset as separate statements would
+-- leave a failure between them as "finished, everybody a spectator". So both happen in ONE transaction here: the games row is
+-- locked FOR UPDATE first and the LOCKED row decides (the caller's earlier read only supplies the generation it saw), the room is
+-- reopened (status waiting, markers cleared, a new generation), and only then the seats are reset (players locked by id, after
+-- the games row), so the promotion the guard sees is one in a room that is no longer finished. Outcomes (jsonb `status`):
+--   game_missing     no such game
+--   session_changed  another Play Again generation is installed (sessions_played differs): nothing changed
+--   not_host_ended   the locked row is not a host-ended finished room: nothing changed (the caller's ordinary path applies)
+--   reopened         the room is a waiting lobby of the next generation; every human seat spectates except p_keep_player_ids
+-- A seat outside the room, or an eliminated one, is never promoted.
+create or replace function public.reopen_host_ended_game_for_play_again(
+  p_game_id text,
+  p_expected_sessions_played integer,
+  p_keep_player_ids uuid[] default '{}'
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_game public.games%rowtype;
+begin
+  if p_game_id is null then
+    raise exception 'reopen_host_ended_game_for_play_again: game id is required';
+  end if;
+  select * into v_game from public.games where id = upper(p_game_id) for update;
+  if not found then
+    return jsonb_build_object('status', 'game_missing');
+  end if;
+  if v_game.sessions_played is distinct from p_expected_sessions_played then
+    return jsonb_build_object('status', 'session_changed', 'sessions_played', v_game.sessions_played);
+  end if;
+  if not (v_game.status = 'finished' and v_game.result_reason = 'host_ended') then
+    return jsonb_build_object('status', 'not_host_ended', 'game_status', v_game.status);
+  end if;
+
+  update public.games
+     set status = 'waiting',
+         result_reason = null,
+         finished_at = null,
+         session_started_at = null,
+         current_round_number = 0,
+         sessions_played = coalesce(v_game.sessions_played, 1) + 1
+   where id = v_game.id;
+
+  -- Games row first (above), then the seats by id.
+  perform 1 from public.players where game_id = v_game.id order by id for update;
+  update public.players set spectator = true where game_id = v_game.id and is_bot = false and spectator is distinct from true;
+  if coalesce(array_length(p_keep_player_ids, 1), 0) > 0 then
+    update public.players set spectator = false
+     where game_id = v_game.id and is_eliminated = false and id = any (p_keep_player_ids) and spectator is distinct from false;
+  end if;
+  return jsonb_build_object('status', 'reopened', 'sessions_played', coalesce(v_game.sessions_played, 1) + 1);
+end;
+$$;
+
+revoke execute on function public.reopen_host_ended_game_for_play_again(text, integer, uuid[]) from public, anon, authenticated;
+grant execute on function public.reopen_host_ended_game_for_play_again(text, integer, uuid[]) to service_role;
+
 -- Remove a player's seat only while the game is still open (the generic removal; the per-game engines that keep their own seat deletes are unchanged).
 -- The caller's own status read can be stale by the time it deletes (another request finishes the game in between), and
 -- deleting a seat of a FINISHED game erases that player's row from the result (the score tables cascade off it). The game

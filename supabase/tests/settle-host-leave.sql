@@ -652,4 +652,70 @@ select pg_temp.assert_eq('29 service_role only',
       and not has_function_privilege('authenticated', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')
       and not has_function_privilege('anon', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')), true);
 
+-- 30. Play Again in a room its host ended: the reopen and the seat reset are ONE step (reopen_host_ended_game_for_play_again), decided
+-- from the locked row. (Run as separate statements the reset's promotion of the host seat is refused by case 27's guard.)
+select pg_temp.remk('STG', 'active');
+update public.games set status = 'finished', result_reason = 'host_ended', finished_at = now(), sessions_played = 3, session_started_at = now(), current_round_number = 4 where id = 'STG';
+-- separate statements: the reset's second step trips the guard (this is the failure the function exists to prevent)
+update public.players set spectator = true where game_id = 'STG' and is_bot = false;
+do $$ begin
+  begin
+    update public.players set spectator = false where id = pg_temp.early('STG');
+    raise exception 'FAIL 30 the unfenced promotion was allowed';
+  exception when sqlstate 'P0001' then null;
+  end;
+end $$;
+update public.games set status = 'waiting' where id = 'STG';
+update public.players set spectator = false where game_id = 'STG' and is_bot = false;
+update public.games set status = 'finished' where id = 'STG';
+-- a stale generation changes nothing
+select pg_temp.assert_eq('30 stale generation', public.reopen_host_ended_game_for_play_again('STG', 2, array[pg_temp.early('STG')])->>'status', 'session_changed');
+select pg_temp.assert_eq('30 ...still finished', (pg_temp.g('STG')).status || '/' || (pg_temp.g('STG')).result_reason, 'finished/host_ended');
+select pg_temp.assert_eq('30 ...seats untouched', (select count(*) from public.players where game_id = 'STG' and spectator = false), 3::bigint);
+select pg_temp.assert_eq('30 unknown game', public.reopen_host_ended_game_for_play_again('NOPE', 3, '{}')->>'status', 'game_missing');
+-- a failure partway (here: a promotion that raises) rolls the reopen back with it: never "finished + everybody a spectator"
+create function pg_temp.boom() returns trigger language plpgsql as $$ begin raise exception 'boom'; end $$;
+create trigger boom before update of spectator on public.players for each row when (new.spectator = false) execute function pg_temp.boom();
+do $$ begin
+  begin
+    perform public.reopen_host_ended_game_for_play_again('STG', 3, array[pg_temp.early('STG')]);
+    raise exception 'FAIL 30 the failing promotion was swallowed';
+  exception when others then
+    if sqlerrm <> 'boom' then raise; end if;
+  end;
+end $$;
+drop trigger boom on public.players;
+select pg_temp.assert_eq('30 atomic: still finished after the failure', (pg_temp.g('STG')).status || '/' || (pg_temp.g('STG')).result_reason, 'finished/host_ended');
+select pg_temp.assert_eq('30 atomic: no seat was demoted', (select count(*) from public.players where game_id = 'STG' and spectator = true), 0::bigint);
+-- the real reopen
+select pg_temp.assert_eq('30 reopened', public.reopen_host_ended_game_for_play_again('STG', 3, array[pg_temp.early('STG')])->>'status', 'reopened');
+select pg_temp.assert_eq('30 ...waiting, markers cleared, next generation',
+  (pg_temp.g('STG')).status || '/' || coalesce((pg_temp.g('STG')).result_reason, '-') || '/' || coalesce((pg_temp.g('STG')).finished_at::text, '-') || '/' || coalesce((pg_temp.g('STG')).session_started_at::text, '-') || '/' || (pg_temp.g('STG')).current_round_number || '/' || (pg_temp.g('STG')).sessions_played,
+  'waiting/-/-/-/0/4');
+select pg_temp.assert_eq('30 ...the kept seat plays, the other human spectates, the bot is untouched',
+  (select string_agg(name || ':' || spectator, ',' order by name) from public.players where game_id = 'STG'), 'Bot:false,Early:false,Late:true');
+-- a replay of the same call (the generation moved on) and a room that is not host-ended change nothing
+select pg_temp.assert_eq('30 repeat is stale', public.reopen_host_ended_game_for_play_again('STG', 3, array[pg_temp.early('STG')])->>'status', 'session_changed');
+select pg_temp.assert_eq('30 not host-ended', public.reopen_host_ended_game_for_play_again('STG', 4, array[pg_temp.early('STG')])->>'status', 'not_host_ended');
+update public.games set status = 'finished', result_reason = 'admin_ended', finished_at = now() where id = 'STG';
+select pg_temp.assert_eq('30 finished another way', public.reopen_host_ended_game_for_play_again('STG', 4, '{}')->>'status', 'not_host_ended');
+select pg_temp.assert_eq('30 ...nothing changed', (pg_temp.g('STG')).status || '/' || (pg_temp.g('STG')).sessions_played, 'finished/4');
+-- an eliminated seat is never promoted; an out-of-band promotion into a re-ended room is still refused afterwards
+update public.games set status = 'finished', result_reason = 'host_ended' where id = 'STG';
+update public.players set is_eliminated = true where id = pg_temp.early('STG');
+select pg_temp.assert_eq('30 eliminated keep seat', public.reopen_host_ended_game_for_play_again('STG', 4, array[pg_temp.early('STG')])->>'status', 'reopened');
+select pg_temp.assert_eq('30 ...stays a spectator', (select spectator from public.players where id = pg_temp.early('STG')), true);
+update public.games set status = 'finished', result_reason = 'host_ended' where id = 'STG';
+do $$ begin
+  begin
+    update public.players set spectator = false where id = pg_temp.late('STG');
+    raise exception 'FAIL 30 an out-of-band promotion into a host-ended room was allowed';
+  exception when sqlstate 'P0001' then null;
+  end;
+end $$;
+select pg_temp.assert_eq('30 service_role only',
+  (select has_function_privilege('service_role', 'public.reopen_host_ended_game_for_play_again(text, integer, uuid[])', 'execute')
+      and not has_function_privilege('authenticated', 'public.reopen_host_ended_game_for_play_again(text, integer, uuid[])', 'execute')
+      and not has_function_privilege('anon', 'public.reopen_host_ended_game_for_play_again(text, integer, uuid[])', 'execute')), true);
+
 rollback;
