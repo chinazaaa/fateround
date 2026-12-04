@@ -305,6 +305,79 @@ begin
   end if;
 
   -- ---- apply, atomically ----
+  -- The final phase rides in the SAME statement as the patch: realtime publishes each row update as it is committed-in-order, so a
+  -- separate phase write would let a subscriber render the final board as a live round (running timer) until the second update.
+  p_session_patch := p_session_patch || jsonb_build_object('phase', 'finished', 'turn_deadline_at', null);
+  select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;
+  execute format(
+    'update public.uno_sessions s set (%1$s) = (select %1$s from jsonb_populate_record(null::public.uno_sessions, $1)) where s.game_id = $2',
+    v_cols
+  ) using p_session_patch, v_id;
+
+  for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
+    -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no
+    -- guaranteed evaluation order, and jsonb_object_keys / ::uuid raise instead of answering `invalid`)
+    if jsonb_typeof(v_elem) is distinct from 'object'
+       or (v_elem->>'player_id') is null
+       or jsonb_typeof(v_elem->'player_id') <> 'string'
+       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
+    end if;
+    if exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats'))
+       or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
+       or (v_elem ? 'cards' and public.uno_cards_malformed(v_elem->'cards'))
+       or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object')
+       or not exists (
+         select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = (v_elem->>'player_id')::uuid
+       ) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
+    end if;
+  end loop;
+  if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_hand_writes) e) <> jsonb_array_length(p_hand_writes) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_duplicate', 'games_flipped', false);
+  end if;
+
+  if p_series is not null then
+    -- IS DISTINCT FROM: a missing key makes jsonb_typeof() NULL, and a plain `<>` would let that through.
+    if jsonb_typeof(p_series) is distinct from 'object'
+       or jsonb_typeof(p_series->'winner_id') is distinct from 'string'
+       or coalesce(p_series->>'winner_id', '') = ''
+       or jsonb_typeof(p_series->'points') is distinct from 'number'
+       or (p_series->>'points') !~ '^[0-9]{1,9}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
+    end if;
+    -- The winner is parsed ONCE: membership is compared as a uuid and the canonical text is the score key, so two
+    -- spellings of one player (upper / lower case) can neither be rejected nor accumulate under two keys.
+    begin
+      v_winner_uuid := (p_series->>'winner_id')::uuid;
+    exception when others then
+      return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
+    end;
+    if not exists (select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = v_winner_uuid) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
+    end if;
+  end if;
+
+  -- A NULL element matches no player, so it is rejected by the same test.
+  if p_spectator_ids is not null and (
+       array_ndims(p_spectator_ids) > 1
+       or (select count(distinct sid) from unnest(p_spectator_ids) sid) <> cardinality(p_spectator_ids)
+       or exists (
+         select 1 from unnest(p_spectator_ids) sid
+         where not exists (select 1 from public.players p where p.id = sid and p.game_id = v_id)
+       )
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'spectators', 'games_flipped', false);
+  end if;
+  -- A gameplay finish never writes departure markers: a patch that named a seat in left_player_ids would publish that seat as departed
+  -- although it never left, and the cleanup that follows a departure reads a marker as a committed one. An omitted or unchanged list
+  -- is the normal case.
+  if p_session_patch ? 'left_player_ids'
+     and (jsonb_populate_record(v_session, p_session_patch)).left_player_ids is distinct from v_session.left_player_ids then
+    return jsonb_build_object('status', 'invalid', 'reason', 'departures_changed', 'games_flipped', false);
+  end if;
+
+  -- ---- apply, atomically ----
   select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;
   if v_cols is not null then
     execute format(

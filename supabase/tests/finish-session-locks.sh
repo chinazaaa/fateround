@@ -99,21 +99,26 @@ WORKERS=()
 psqlw() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=150000 -c lock_timeout=150000" exec "$TIMEOUT_BIN" -k 5 200 psql "$DB" -X -q -c "set application_name = '${PGAPPNAME:-psqlw}'" "$@"; }
 track() { WORKERS+=("$1"); }
 
+# Stale-fixture cleanup: ends this run's sessions (of THIS database only: pg_stat_activity lists the whole server) and deletes its
+# fixtures. It never touches the namespace reservation, so the startup call keeps the RUN reserved for the whole run.
+cleanup_fixtures() {
+  # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
+  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
+  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
+}
 cleanup() {
   # stop and reap every background client this run started (they may never have reached the server)
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$w" 2>/dev/null || true; done
   [ -n "$TMPD" ] && rm -rf "$TMPD"
-  # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
-  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
+  cleanup_fixtures
   # the namespace is released LAST: until the fixtures are gone no other run can draw this RUN
   [ -n "$NS_PID" ] && { kill "$NS_PID" 2>/dev/null || true; wait "$NS_PID" 2>/dev/null || true; }
   [ -n "$NS_OUT" ] && rm -f "$NS_OUT"
   return 0
 }
 trap cleanup EXIT
-cleanup
+cleanup_fixtures
 # worker outputs live in ONE temp directory that the exit handler removes (also after a failed assertion)
 TMPD="$(mktemp -d)"
 
@@ -151,12 +156,12 @@ start_gate() {
   track "$GATE_PID"
   # THIS run's gate backend must hold the exact single-bigint key ($GATE < 2^32: classid 0, objid $GATE, objsubid 1) in
   # this database: a two-integer advisory lock of another backend with the same objid cannot satisfy the check
-  wait_for "gate held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 0 and l.objid = $GATE and l.objsubid = 1 and l.database = (select oid from pg_database where datname = current_database()) and a.application_name = 'fin-$RUN-gate')"
+  wait_for "gate held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 0 and l.objid = $GATE and l.objsubid = 1 and l.database = (select oid from pg_database where datname = current_database()) and a.datname = current_database() and a.application_name = 'fin-$RUN-gate')"
 }
 open_gate() {
-  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'fin-$RUN-gate'" >/dev/null
+  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-gate'" >/dev/null
   # the next case's gate is only judged once this one has really gone (its lock is released with its backend)
-  wait_for "the gate closed" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-gate')"
+  wait_for "the gate closed" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-gate')"
   # reap the local gate client (its backend was terminated, so a nonzero exit is expected) and stop tracking its PID, so the exit
   # trap can never signal an unrelated process that reused it
   for _ in $(seq 1 100); do kill -0 "$GATE_PID" 2>/dev/null || break; sleep 0.1; done
@@ -213,14 +218,14 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_U" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "first finisher holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "first finisher holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_U="$TMPD/out_U"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "$CALL_U2" >"$OUT_U" 2>&1 &
 W_U=$!
 track $W_U
-wait_for "second finisher waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "second finisher waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "second finisher answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+wait_for "second finisher answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_U" "case U"
 reap "$W1" "case U first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST finisher must answer 'finished' (the second's 'already_finished' proves nothing if the first did not publish), got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -249,16 +254,16 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.games set sessions_played = 2, session_started_at = '2026-02-01T00:00:00Z' where id = 'FINLB$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
-wait_for "the rematch holds the games lock" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the rematch holds the games lock" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_B="$TMPD/out_B"
 # ONE finish call: status and reason are read from the SAME racing result (two calls could pass on `lost` without a reason plus a
 # second call that answers `round`)
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "with r as materialized (select public.finish_uno_session('FINLB$S', '$VER', '{\"status_message\":\"expired\"}'::jsonb, '[]'::jsonb, null, null, '{\"sessions_played\":1,\"session_started_at\":\"2026-01-01T00:00:00Z\"}'::jsonb) as j) select (j->>'status') || '/' || coalesce(j->>'reason', '') from r" >"$OUT_B" 2>&1 &
 W_B=$!
 track $W_B
-wait_for "the expiry waits on the rematch" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the expiry waits on the rematch" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the expiry answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+wait_for "the expiry answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_B" "case B"
 reap "$W1" "case B first backend"
 [ "$(cat "$OUT_B")" = "lost/round" ] || fail "case B: expected the stale expiry to answer 'lost' (reason round), got '$(cat "$OUT_B")'"
@@ -284,14 +289,14 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_F" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the finisher holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the finisher holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_C="$TMPD/out_C"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "$CALL_W" >"$OUT_C" 2>&1 &
 W_C=$!
 track $W_C
-wait_for "the late finisher waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the late finisher waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the late finisher answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+wait_for "the late finisher answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_C" "case C"
 reap "$W1" "case C first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case C: the FIRST finisher must answer 'finished', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -317,14 +322,14 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_D" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the finisher holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the finisher holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_D="$TMPD/out_D"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLD$S', '$VER', '{\"status_message\":\"moved\"}'::jsonb, '[{\"player_id\":\"$P7\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb)->>'status'" >"$OUT_D" 2>&1 &
 W_D=$!
 track $W_D
-wait_for "the move waits on the finish" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the move waits on the finish" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_D" "case D"
 reap "$W1" "case D first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case D: the finisher must answer 'finished', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -351,14 +356,14 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_E" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the move holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the move holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_E="$TMPD/out_E"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_uno_session('FINLE$S', '$VER', '{\"status_message\":\"ranked from the old hands\"}'::jsonb, '[{\"player_id\":\"$P9\",\"cards\":[]}]'::jsonb)->>'status'" >"$OUT_E" 2>&1 &
 W_E=$!
 track $W_E
-wait_for "the finish waits on the move" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the finish waits on the move" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the finish answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+wait_for "the finish answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_E" "case E"
 reap "$W1" "case E first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "applied" ] || fail "case E: the move must answer 'applied', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -383,14 +388,14 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_F1" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the first move holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the first move holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_F="$TMPD/out_F"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLF$S', '$VER', '{\"status_message\":\"second\"}'::jsonb, '[{\"player_id\":\"$P11\",\"cards\":[{\"id\":\"second\"}]},{\"player_id\":\"$P12\",\"cards\":[]}]'::jsonb)->>'status'" >"$OUT_F" 2>&1 &
 W_F=$!
 track $W_F
-wait_for "the second move waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the second move waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the second move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+wait_for "the second move answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_F" "case F"
 reap "$W1" "case F first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "applied" ] || fail "case F: the first move must answer 'applied', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -414,18 +419,18 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.games set status = 'finished', finished_at = now() where id = 'FINLG$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
-wait_for "the game ender holds the games lock" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the game ender holds the games lock" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_G="$TMPD/out_G"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLG$S', '$VER', '{\"status_message\":\"late\"}'::jsonb, '[{\"player_id\":\"$P13\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb)->>'status'" >"$OUT_G" 2>&1 &
 W_G=$!
 track $W_G
-wait_for "the move waits on the games lock" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the move waits on the games lock" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_G" "case G"
 reap "$W1" "case G first backend"
 [ "$(cat "$OUT_G")" = "lost" ] || fail "case G: expected the move on the ended game to be 'lost', got '$(cat "$OUT_G")'"
-[ "$(psqlq -c "select (select coalesce(status_message, '-') from public.uno_sessions where game_id = 'FINLG$S') || '/' || (select jsonb_array_length(cards) from public.uno_player_hands where game_id = 'FINLG$S' and player_id = '$P13') || '/' || (select updated_at = '$VER' from public.uno_sessions where game_id = 'FINLG$S')")" = "-/1/true" ] || fail "case G: the move wrote to a game that was ended"
+[ "$(psqlq -c "select (select coalesce(status_message, '-') from public.uno_sessions where game_id = 'FINLG$S') || '/' || (select cards->0->>'id' || '#' || jsonb_array_length(cards) from public.uno_player_hands where game_id = 'FINLG$S' and player_id = '$P13') || '/' || (select updated_at = '$VER' from public.uno_sessions where game_id = 'FINLG$S')")" = "-/a#1/true" ] || fail "case G: the move wrote to a game that was ended"
 
 # ---- Case H: a move racing a plain session write -------------------------------------------------------------
 CASE=H
@@ -441,17 +446,17 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.uno_sessions set status_message = 'other writer' where game_id = 'FINLH$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
-wait_for "the other writer holds the session row" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the other writer holds the session row" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_H="$TMPD/out_H"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLH$S', '$VER', '{\"status_message\":\"moved\"}'::jsonb, '[{\"player_id\":\"$P15\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb)->>'status'" >"$OUT_H" 2>&1 &
 W_H=$!
 track $W_H
-wait_for "the move waits on the session row" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the move waits on the session row" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_H" "case H"
 reap "$W1" "case H first backend"
 [ "$(cat "$OUT_H")" = "lost" ] || fail "case H: expected the move built from the replaced version to be 'lost', got '$(cat "$OUT_H")'"
-[ "$(psqlq -c "select (select status_message from public.uno_sessions where game_id = 'FINLH$S') || '/' || (select jsonb_array_length(cards) from public.uno_player_hands where game_id = 'FINLH$S' and player_id = '$P15')")" = "other writer/1" ] || fail "case H: the stale move overwrote the other writer's session or wrote a hand"
+[ "$(psqlq -c "select (select status_message from public.uno_sessions where game_id = 'FINLH$S') || '/' || (select cards->0->>'id' || '#' || jsonb_array_length(cards) from public.uno_player_hands where game_id = 'FINLH$S' and player_id = '$P15')")" = "other writer/a#1" ] || fail "case H: the stale move overwrote the other writer's session or wrote a hand"
 
 echo "finish-session-locks: ok"

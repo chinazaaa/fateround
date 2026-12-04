@@ -2315,7 +2315,14 @@ export async function processUnoPlayMulti(
     // The immediate target draws now and loses their turn; play continues past them + the skips.
     const drawerIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1 + skipsBefore, direction)
     const drawerId = session.turn_order[drawerIndex]
-    const drawerBase = missed && missed.playerId === drawerId ? missed.hand : handForPlayer(hands, drawerId)
+    // A Skip before the Draw Two can wrap the draw onto the mover (two seats): their base is the post-play hand, never the
+    // pre-play one (which still holds the cards now on the discard pile).
+    const drawerBase =
+      drawerId === playerId
+        ? newHand
+        : missed && missed.playerId === drawerId
+          ? missed.hand
+          : handForPlayer(hands, drawerId)
     const drawResult = drawCardsWithRefill(basePile, discardPile, penalty)
     autoDraw = { playerId: drawerId, hand: [...drawerBase, ...drawResult.drawn] }
     const nextIndex = unoNextTurnIndex(session, hands, drawerIndex, 1 + skipsAfter, direction)

@@ -98,6 +98,8 @@ export function UnoFinalResultsShareBlock({
         <FinishedWinnerHero
           winnerName={displayWinner}
           game={game}
+          // a no-winner round is a DRAW: no trophy, no first-place medal
+          {...(noWinner ? { emoji: '🤝', headline: "It's a draw!" } : {})}
           subtitle={
             session?.phase === 'finished' && session.status_message
               ? session.status_message
@@ -130,7 +132,7 @@ export function UnoFinalResultsShareBlock({
                       isWinner ? 'text-lg gradient-title' : 'text-base text-faint'
                     }`}
                   >
-                    {MEDALS[row.rank - 1] ?? row.rank}
+                    {noWinner ? row.rank : (MEDALS[row.rank - 1] ?? row.rank)}
                   </span>
                   <div className="min-w-0">
                     <p className={`font-bold truncate ${isWinner ? 'text-[17px]' : 'text-[15px]'}`}>
@@ -172,6 +174,7 @@ export function UnoFinalResultsShareBlock({
             players={players}
             whotStandings={standings}
             whotWinnerName={displayWinner ?? undefined}
+            whotDraw={noWinner}
             primary
           />
         }

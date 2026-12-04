@@ -87,7 +87,10 @@ describe('UnoFinalResultsShareBlock winners follow the effective Team-Up rule', 
       hands: [hand('A', []), hand('B', []), hand('C', []), hand('D', [])],
     })
     expect(hero).toHaveBeenLastCalledWith(expect.objectContaining({ winnerName: null }))
-    expect(share).toHaveBeenLastCalledWith(expect.objectContaining({ whotWinnerName: undefined }))
+    expect(share).toHaveBeenLastCalledWith(expect.objectContaining({ whotWinnerName: undefined, whotDraw: true }))
+    // a draw state, not a first-place trophy or medal
+    expect(hero).toHaveBeenLastCalledWith(expect.objectContaining({ emoji: '🤝', headline: "It's a draw!" }))
+    expect(document.body.textContent).not.toMatch(/👑|🥈|🥉/)
   })
 
   it('without an authoritative result the rank-1 fallback stays', () => {

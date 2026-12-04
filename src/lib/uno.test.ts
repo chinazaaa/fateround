@@ -23,6 +23,7 @@ import {
   resolveMultiPlayAdvance,
   processUnoChallenge,
   processUnoPlay,
+  processUnoPlayMulti,
   processUnoChoose,
 } from './uno'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -1115,4 +1116,99 @@ describe('High Stakes stacking (server flow)', () => {
     expect(handOf(tables, 'C').some((c) => c.id === 'b3')).toBe(true)
     expect(sess(tables).draw_penalty).toBe(14)
   })
+})
+
+// ── Multi-Play: card conservation ─────────────────────────────────────────────────
+// Every card is in exactly one place (a hand, the draw pile, the discard pile or the top of the discard). Skip / Reverse
+// / Draw Two sequences wrap the turn differently at 2 and 3 seats; none of them may duplicate or lose a card, and the
+// mover's played cards may never reappear in their hand.
+describe('Multi-Play card conservation (every skip / reverse / draw-two sequence)', () => {
+  const KINDS = ['skip', 'reverse', 'draw2'] as const
+  const sequences: (typeof KINDS)[number][][] = []
+  const build = (acc: (typeof KINDS)[number][]) => {
+    if (acc.length >= 2) sequences.push(acc)
+    if (acc.length < 4) for (const k of KINDS) build([...acc, k])
+  }
+  build([])
+
+  const allIds = (tables: Record<string, Row[]>) => {
+    const sRow = sess(tables)
+    return [
+      ...(tables.uno_player_hands as unknown as UnoPlayerHand[]).flatMap((h) => (h.cards ?? []).map((c) => c.id)),
+      ...(sRow.draw_pile as UnoCard[]).map((c) => c.id),
+      ...(sRow.discard_pile as UnoCard[]).map((c) => c.id),
+      ...(sRow.top_card ? [(sRow.top_card as UnoCard).id] : []),
+    ]
+  }
+
+  for (const seats of [2, 3]) {
+    it(`${seats} players: no sequence of ${sequences.length} duplicates or loses a card`, async () => {
+      const ids = ['A', 'B', 'C'].slice(0, seats)
+      for (const seq of sequences) {
+        const played = seq.map((kind, i) => card({ id: `m${i}`, color: 'red', kind }))
+        const drawPile = Array.from({ length: 30 }, (_, i) =>
+          card({ id: `d${i}`, color: 'green', kind: 'number', value: 1 })
+        )
+        const sessionRow: Row = {
+          ...session({
+            turn_order: ids,
+            current_turn_index: 0,
+            direction: 1,
+            phase: 'playing',
+            draw_pile: drawPile,
+            discard_pile: [],
+            top_card: card({ id: 'top', color: 'red', kind: 'number', value: 3 }),
+            updated_at: 't0',
+          }),
+        }
+        const tables: Record<string, Row[]> = {
+          uno_sessions: [sessionRow],
+          uno_player_hands: ids.map((id, i) =>
+            handRow(
+              id,
+              [
+                ...(i === 0 ? played : []),
+                card({ id: `f${id}`, color: 'blue', kind: 'number', value: 7 }),
+                card({ id: `g${id}`, color: 'blue', kind: 'number', value: 8 }),
+              ],
+              i
+            )
+          ) as unknown as Row[],
+          games: [
+            {
+              id: 'G',
+              timer_seconds: 0,
+              game_duration_seconds: 0,
+              session_started_at: null,
+              uno_wd4_challenge: false,
+              uno_uno_penalty: 2,
+              uno_wd4_challenge_penalty: 6,
+              uno_zero_seven: false,
+              uno_stacking: false,
+              uno_multi_play_mode: 'same_color',
+              uno_team_mode: false,
+              uno_jump_in: false,
+              status: 'active',
+            },
+          ],
+          players: ids.map((id) => ({ id, name: id })),
+        }
+        const before = [...allIds(tables)].sort()
+        const label = seq.join(' > ')
+        const res = await processUnoPlayMulti(
+          makeSupabase(tables),
+          'G',
+          'A',
+          played.map((c) => c.id)
+        )
+        expect(res.error, label).toBeUndefined()
+        const after = allIds(tables)
+        expect(new Set(after).size, `${label}: duplicated card`).toBe(after.length)
+        expect([...after].sort(), `${label}: cards created or lost`).toEqual(before)
+        // the played cards stay on the board; none of them is back in the mover's hand
+        const aHand = handOf(tables, 'A').map((c) => c.id)
+        for (const c of played) expect(aHand, `${label}: ${c.id} back in the mover's hand`).not.toContain(c.id)
+      }
+    })
+  }
 })

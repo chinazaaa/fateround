@@ -588,10 +588,20 @@ describe('every Uno finish site is one finish_uno_session call', () => {
 
     it('mid-penalty: a database error on the finish writes nothing either', async () => {
       const t = midPenalty()
-      const before = JSON.stringify({ hands: t.uno_player_hands, pile: t.uno_sessions[0].draw_pile })
+      // every table the finish could write: the session (pending penalty, phase, piles), the game status, the hands, the players
+      const snapshot = () =>
+        JSON.stringify({
+          uno_sessions: t.uno_sessions,
+          games: t.games,
+          uno_player_hands: t.uno_player_hands,
+          players: t.players,
+        })
+      const before = snapshot()
       const db = makeDb(t, { failRpc: (n) => n === 'finish_uno_session' })
       expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({ error: INTERNAL_ERROR_MESSAGE })
-      expect(JSON.stringify({ hands: t.uno_player_hands, pile: t.uno_sessions[0].draw_pile })).toBe(before)
+      expect(snapshot()).toBe(before)
+      expect(t.uno_sessions[0].draw_penalty).toBe(6)
+      expect(t.games[0].status).toBe('active')
     })
 
     it('a Colour Roulette with nothing left to reveal ends the round in one call (lost -> skipped)', async () => {
