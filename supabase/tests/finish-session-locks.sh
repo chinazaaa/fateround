@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two-session regression test for the row locking in public.finish_uno_session()
+# Two-session regression test for the row locking in public.finish_uno_session() and public.apply_uno_move()
 # (supabase/migrations/20261204000000_finish_uno_session.sql).
 #
 #   DB=postgresql://postgres:postgres@127.0.0.1:54322/postgres supabase/tests/finish-session-locks.sh
@@ -13,6 +13,16 @@
 # (reason `round`) from the LOCKED row: the next round's session is untouched and the game is not finished.
 # Case C (a finish racing a finish with a different version): the second finisher claims an OLDER session version than the
 # first one published: it waits, then answers `already_finished` (nothing re-ranked, nothing rewritten, no second award).
+# Case D (a move racing a finish): apply_uno_move() takes the same games / session locks as the finish: the move waits for it and,
+# once the round is published, answers `lost` and rewrites nothing.
+# Case E (a finish racing a move that holds the locks): the finish decided from the version the move replaced waits for the move and
+# then answers `lost` (the finish never ranks or publishes from a version a move has already replaced).
+# Case F (two moves with the same version): the second waits for the first and answers `lost`; its hand write never lands.
+# Case G (a move racing a game ended otherwise): a transaction ending the game (Admin End) holds the games row; a move waits on the
+# GAMES lock (not only the session's) and, once it commits, answers `lost` from the locked status: nothing is written.
+# Case H (a move racing a plain session write): a transaction that updates the session row (any writer that does not go through the
+# functions) holds the SESSION lock; a move built from the previous version waits on it and then answers `lost`: the version is read
+# from the LOCKED row, never from an earlier snapshot.
 #
 # Sessions are coordinated through pg_stat_activity and an advisory-lock gate, not timing. The second worker is observed
 # BLOCKED BY THE FIRST WORKER'S BACKEND (pg_blocking_pids), not merely waiting on some lock, before the gate opens. Fixtures are committed
@@ -58,7 +68,7 @@ cleanup() {
   [ -n "$TMPD" ] && rm -rf "$TMPD"
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
+  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
   return 0
 }
 trap cleanup EXIT
@@ -246,5 +256,159 @@ reap "$W1" "case C first backend"
 [ "$(psqlq -c "select uno_series_scores::text from public.games where id = 'FINLC$S'")" = "{\"$P5\": 30}" ] || fail "case C: series points are not exactly the first finisher's"
 [ "$(psqlq -c "select cards::text from public.uno_player_hands where game_id = 'FINLC$S' and player_id = '$P5'")" = "[]" ] || fail "case C: the late finish rewrote the published hand"
 [ "$(psqlq -c "select status_message from public.uno_sessions where game_id = 'FINLC$S'")" = "done" ] || fail "case C: the late finish rewrote the published session"
+
+# ---- Case D: a move racing a finish -------------------------------------------------------------------------
+CASE=D
+# F publishes the round and keeps its transaction open (the games and session locks held). M is a move built from the SAME version:
+# it must be observed BLOCKED BY F and, once F commits, answer `lost`: the published hand is not overwritten.
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLD$S', 'lock test D', 'tok-finld$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P7', 'FINLD$S', 'A'), ('$P8', 'FINLD$S', 'B');
+update public.games set status = 'active' where id = 'FINLD$S';
+insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLD$S', array['$P7'::uuid, '$P8'::uuid], 'playing');
+insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLD$S', '$P7', '[{"id":"a"}]', 0), ('FINLD$S', '$P8', '[{"id":"x"}]', 1);
+SQL
+VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLD$S'")
+CALL_D="select public.finish_uno_session('FINLD$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P7\",\"cards\":[]}]'::jsonb, null, null, null)->>'status'"
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_D" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
+W1=$!
+track $W1
+wait_for "the finisher holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_D="$TMPD/out_D"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLD$S', '$VER', '{\"status_message\":\"moved\"}'::jsonb, '[{\"player_id\":\"$P7\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb)->>'status'" >"$OUT_D" 2>&1 &
+W_D=$!
+track $W_D
+wait_for "the move waits on the finish" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_D" "case D"
+reap "$W1" "case D first backend"
+[ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case D: the finisher must answer 'finished', got '$(head -n1 "$TMPD/first_$CASE")'"
+[ "$(cat "$OUT_D")" = "lost" ] || fail "case D: expected the move to be 'lost', got '$(cat "$OUT_D")'"
+[ "$(psqlq -c "select cards::text from public.uno_player_hands where game_id = 'FINLD$S' and player_id = '$P7'")" = "[]" ] || fail "case D: the move overwrote the finished hand"
+[ "$(psqlq -c "select status_message from public.uno_sessions where game_id = 'FINLD$S'")" = "done" ] || fail "case D: the move rewrote the published session"
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLD$S') || '/' || (select phase from public.uno_sessions where game_id = 'FINLD$S')")" = "finished/finished" ] || fail "case D: the finish did not publish the round (game and session finished)"
+
+# ---- Case E: a finish racing a move that holds the locks -----------------------------------------------------
+CASE=E
+# M applies a move and keeps its transaction open. F is a finish decided from the version the move REPLACED (an expiry that read the
+# session before the move): it must be observed BLOCKED BY M and, once M commits, answer `lost` from the locked row: nothing is ranked,
+# the move's hand stays and the round is not published.
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLE$S', 'lock test E', 'tok-finle$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P9', 'FINLE$S', 'A'), ('$P10', 'FINLE$S', 'B');
+update public.games set status = 'active' where id = 'FINLE$S';
+insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLE$S', array['$P9'::uuid, '$P10'::uuid], 'playing');
+insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLE$S', '$P9', '[{"id":"a"}]', 0), ('FINLE$S', '$P10', '[{"id":"x"}]', 1);
+SQL
+VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLE$S'")
+CALL_E="select public.apply_uno_move('FINLE$S', '$VER', '{\"status_message\":\"moved\"}'::jsonb, '[{\"player_id\":\"$P9\",\"cards\":[{\"id\":\"a\"},{\"id\":\"drawn\"}]}]'::jsonb)->>'status'"
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_E" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
+W1=$!
+track $W1
+wait_for "the move holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_E="$TMPD/out_E"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_uno_session('FINLE$S', '$VER', '{\"status_message\":\"ranked from the old hands\"}'::jsonb, '[{\"player_id\":\"$P9\",\"cards\":[]}]'::jsonb)->>'status'" >"$OUT_E" 2>&1 &
+W_E=$!
+track $W_E
+wait_for "the finish waits on the move" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the finish answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_E" "case E"
+reap "$W1" "case E first backend"
+[ "$(head -n1 "$TMPD/first_$CASE")" = "applied" ] || fail "case E: the move must answer 'applied', got '$(head -n1 "$TMPD/first_$CASE")'"
+[ "$(cat "$OUT_E")" = "lost" ] || fail "case E: expected the finish decided from the replaced version to be 'lost', got '$(cat "$OUT_E")'"
+[ "$(psqlq -c "select jsonb_array_length(cards) from public.uno_player_hands where game_id = 'FINLE$S' and player_id = '$P9'")" = "2" ] || fail "case E: the finish rewrote the move's hand"
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLE$S') || '/' || (select phase from public.uno_sessions where game_id = 'FINLE$S') || '/' || (select status_message from public.uno_sessions where game_id = 'FINLE$S')")" = "active/playing/moved" ] || fail "case E: the stale finish published or rewrote the round"
+
+# ---- Case F: two moves with the same version -----------------------------------------------------------------
+CASE=F
+# M1 applies a move and keeps its transaction open. M2 was built from the same version: it must be observed BLOCKED BY M1 and, once M1
+# commits, answer `lost`: exactly one move lands and the second move's hand write never does.
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLF$S', 'lock test F', 'tok-finlf$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P11', 'FINLF$S', 'A'), ('$P12', 'FINLF$S', 'B');
+update public.games set status = 'active' where id = 'FINLF$S';
+insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLF$S', array['$P11'::uuid, '$P12'::uuid], 'playing');
+insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLF$S', '$P11', '[{"id":"a"}]', 0), ('FINLF$S', '$P12', '[{"id":"x"}]', 1);
+SQL
+VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLF$S'")
+CALL_F1="select public.apply_uno_move('FINLF$S', '$VER', '{\"status_message\":\"first\"}'::jsonb, '[{\"player_id\":\"$P11\",\"cards\":[{\"id\":\"first\"}]}]'::jsonb)->>'status'"
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_F1" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
+W1=$!
+track $W1
+wait_for "the first move holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_F="$TMPD/out_F"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLF$S', '$VER', '{\"status_message\":\"second\"}'::jsonb, '[{\"player_id\":\"$P11\",\"cards\":[{\"id\":\"second\"}]},{\"player_id\":\"$P12\",\"cards\":[]}]'::jsonb)->>'status'" >"$OUT_F" 2>&1 &
+W_F=$!
+track $W_F
+wait_for "the second move waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the second move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_F" "case F"
+reap "$W1" "case F first backend"
+[ "$(head -n1 "$TMPD/first_$CASE")" = "applied" ] || fail "case F: the first move must answer 'applied', got '$(head -n1 "$TMPD/first_$CASE")'"
+[ "$(cat "$OUT_F")" = "lost" ] || fail "case F: expected the second move to be 'lost', got '$(cat "$OUT_F")'"
+[ "$(psqlq -c "select (select status_message from public.uno_sessions where game_id = 'FINLF$S') || '/' || (select cards->0->>'id' from public.uno_player_hands where game_id = 'FINLF$S' and player_id = '$P11') || '/' || (select jsonb_array_length(cards) from public.uno_player_hands where game_id = 'FINLF$S' and player_id = '$P12')")" = "first/first/1" ] || fail "case F: exactly the first move must have landed (session, hand A) and the second move's hand B write must not"
+
+# ---- Case G: a move racing a game ended otherwise (Admin End) ------------------------------------------------
+CASE=G
+# A ends the game (status finished, the session row untouched and still `playing`) and keeps its transaction open: only the GAMES row is
+# locked. M is a move from the session's current version: it must be observed BLOCKED BY A (the move takes the games lock first) and, once
+# A commits, answer `lost` from the locked status. A move that read the games row without locking it would apply to the ended game.
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLG$S', 'lock test G', 'tok-finlg$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P13', 'FINLG$S', 'A'), ('$P14', 'FINLG$S', 'B');
+update public.games set status = 'active' where id = 'FINLG$S';
+insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLG$S', array['$P13'::uuid, '$P14'::uuid], 'playing');
+insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLG$S', '$P13', '[{"id":"a"}]', 0), ('FINLG$S', '$P14', '[{"id":"x"}]', 1);
+SQL
+VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLG$S'")
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.games set status = 'finished', finished_at = now() where id = 'FINLG$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the game ender holds the games lock" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_G="$TMPD/out_G"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLG$S', '$VER', '{\"status_message\":\"late\"}'::jsonb, '[{\"player_id\":\"$P13\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb)->>'status'" >"$OUT_G" 2>&1 &
+W_G=$!
+track $W_G
+wait_for "the move waits on the games lock" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_G" "case G"
+reap "$W1" "case G first backend"
+[ "$(cat "$OUT_G")" = "lost" ] || fail "case G: expected the move on the ended game to be 'lost', got '$(cat "$OUT_G")'"
+[ "$(psqlq -c "select (select coalesce(status_message, '-') from public.uno_sessions where game_id = 'FINLG$S') || '/' || (select jsonb_array_length(cards) from public.uno_player_hands where game_id = 'FINLG$S' and player_id = '$P13') || '/' || (select updated_at = '$VER' from public.uno_sessions where game_id = 'FINLG$S')")" = "-/1/true" ] || fail "case G: the move wrote to a game that was ended"
+
+# ---- Case H: a move racing a plain session write -------------------------------------------------------------
+CASE=H
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLH$S', 'lock test H', 'tok-finlh$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P15', 'FINLH$S', 'A'), ('$P16', 'FINLH$S', 'B');
+update public.games set status = 'active' where id = 'FINLH$S';
+insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLH$S', array['$P15'::uuid, '$P16'::uuid], 'playing');
+insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLH$S', '$P15', '[{"id":"a"}]', 0), ('FINLH$S', '$P16', '[{"id":"x"}]', 1);
+SQL
+VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLH$S'")
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.uno_sessions set status_message = 'other writer' where game_id = 'FINLH$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the other writer holds the session row" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_H="$TMPD/out_H"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLH$S', '$VER', '{\"status_message\":\"moved\"}'::jsonb, '[{\"player_id\":\"$P15\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb)->>'status'" >"$OUT_H" 2>&1 &
+W_H=$!
+track $W_H
+wait_for "the move waits on the session row" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_H" "case H"
+reap "$W1" "case H first backend"
+[ "$(cat "$OUT_H")" = "lost" ] || fail "case H: expected the move built from the replaced version to be 'lost', got '$(cat "$OUT_H")'"
+[ "$(psqlq -c "select (select status_message from public.uno_sessions where game_id = 'FINLH$S') || '/' || (select jsonb_array_length(cards) from public.uno_player_hands where game_id = 'FINLH$S' and player_id = '$P15')")" = "other writer/1" ] || fail "case H: the stale move overwrote the other writer's session or wrote a hand"
 
 echo "finish-session-locks: ok"

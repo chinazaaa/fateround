@@ -28,7 +28,8 @@
 -- Execute is revoked from public / anon / authenticated and granted to service_role only (the API routes call it with the service
 -- role). NULL arguments for the required parameters raise.
 --
--- Everything here is new functions; no existing function or table is changed.
+-- Everything here is new functions (finish_uno_session, apply_uno_move and their validation helpers); no existing function or table
+-- is changed.
 
 -- A JSON null aimed at a NOT NULL column is a malformed payload: it converts fine, and the UPDATE / INSERT would then
 -- RAISE (outside any handler) instead of answering `invalid`. The functions below reject it first, before writing.
@@ -356,3 +357,202 @@ $$;
 
 revoke execute on function public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], jsonb) from public, anon, authenticated;
 grant execute on function public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], jsonb) to service_role;
+
+-- A NON-finishing UNO move in ONE transaction.
+--
+-- A move used to write the session row and then, in separate statements, the hand rows, the stats and the out-player's spectator flag,
+-- so the new session version was visible while its hands were still the old ones: a finish or the next move that read that
+-- window ranked or dealt from hands that predate the move. apply_uno_move() is the single transaction under the games lock and
+-- then the session lock (the order every function takes): the version claim (compare-and-swap on `updated_at`, decided on the
+-- LOCKED row), the session patch, the hand / stats writes, the spectator flags and (optionally) the next turn's deadline.
+-- Results (jsonb): { status: applied | lost | invalid, reason? }. `lost`: the version changed, the round is finished, or the game is
+-- not `active` any more (the caller writes nothing and answers 409); `invalid`: a malformed payload, nothing written.
+-- A move never finishes the round (phase `finished` is refused: finish_uno_session owns that), never changes the rotation
+-- (turn_order) or the departure markers (left_player_ids), and must leave a seat on turn.
+-- p_restart_turn_timer stamps the next deadline under the locks at the moment the move publishes; p_best_effort_stats makes a
+-- stats-only write (the standalone UNO call) best-effort, every other write commits with the move or rolls it back.
+create or replace function public.apply_uno_move(
+  p_game_id text,
+  p_expected_updated_at timestamptz,
+  p_session_patch jsonb,
+  p_hand_writes jsonb,
+  p_spectator_ids uuid[] default null,
+  p_restart_turn_timer boolean default false,
+  -- true ONLY for the standalone UNO call: its stats-only credit is best-effort (a failed counter write must not undo the call).
+  -- Every other stats-only write (a Wild colour choice credits uno_color_changes) commits with its move or rolls it back.
+  p_best_effort_stats boolean default false)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_next public.uno_sessions%rowtype;
+  v_timer integer;
+  v_id text;
+  v_session public.uno_sessions%rowtype;
+  v_game_status text;
+  v_bad text;
+  v_cols text;
+  v_elem jsonb;
+begin
+  if p_game_id is null or p_expected_updated_at is null or p_session_patch is null or p_hand_writes is null then
+    raise exception 'apply_uno_move: game id, expected version, session patch and hand writes are required';
+  end if;
+  v_id := upper(p_game_id);
+
+  -- games first, then the session (the order every function takes). A move is applied only to an ACTIVE game: a game that was
+  -- ended otherwise (Admin End) with a still-`playing` session has published its result, and a `waiting` game has no live
+  -- round (a legacy orphan session).
+  select status, timer_seconds into v_game_status, v_timer from public.games where id = v_id for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_missing');
+  end if;
+  select * into v_session from public.uno_sessions where game_id = v_id for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid', 'reason', 'session_missing');
+  end if;
+  if v_session.phase = 'finished' or v_session.updated_at <> p_expected_updated_at then
+    return jsonb_build_object('status', 'lost');
+  end if;
+  if v_game_status = 'waiting' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_waiting');
+  end if;
+  if v_game_status is distinct from 'active' then
+    return jsonb_build_object('status', 'lost');
+  end if;
+
+  if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_hand_writes) is distinct from 'array' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape');
+  end if;
+  select string_agg(k, ',') into v_bad
+    from jsonb_object_keys(p_session_patch) as k
+    where k in ('id', 'game_id', 'created_at', 'updated_at')
+       or not exists (
+         select 1 from information_schema.columns c
+         where c.table_schema = 'public' and c.table_name = 'uno_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
+       );
+  if v_bad is not null then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad);
+  end if;
+  if public.session_payload_nulls_required_column('uno_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column');
+  end if;
+  if not public.session_json_shapes_ok('uno_sessions', p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape');
+  end if;
+  -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
+  begin
+    perform jsonb_populate_record(null::public.uno_sessions, p_session_patch);
+  exception when others then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
+  end;
+  -- an array column must be one-dimensional (array_remove and the turn logic assume it)
+  if p_session_patch ? 'turn_order'
+     and array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).turn_order) > 1 then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
+  end if;
+  -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on
+  v_next := jsonb_populate_record(v_session, p_session_patch);
+  if v_next.current_turn_index is null or v_next.current_turn_index < 0
+     or v_next.current_turn_index >= coalesce(array_length(v_next.turn_order, 1), 0)
+     or array_lower(v_next.turn_order, 1) is distinct from 1
+     or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
+  end if;
+  if p_session_patch->>'phase' = 'finished' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
+  end if;
+  -- A move never changes the round's rotation (only the turn index moves within it; a leave compacts it elsewhere): a substituted rotation could name a uuid with no seat in the game, leaving nobody on turn. Compared with the
+  -- session row locked above.
+  if v_next.turn_order is distinct from v_session.turn_order then
+    return jsonb_build_object('status', 'invalid', 'reason', 'rotation_changed');
+  end if;
+  -- A move never creates or removes a DEPARTURE marker either (left_player_ids): turn selection skips a marked seat and the cleanup
+  -- function reads a marker as a committed departure, so a marker is written only by a departure. Compared with the
+  -- session row locked above (an unchanged or omitted list is the normal case).
+  if v_next.left_player_ids is distinct from v_session.left_player_ids then
+    return jsonb_build_object('status', 'invalid', 'reason', 'departures_changed');
+  end if;
+
+  for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
+    -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no
+    -- guaranteed evaluation order, and jsonb_object_keys / ::uuid raise instead of answering `invalid`)
+    if jsonb_typeof(v_elem) is distinct from 'object'
+       or (v_elem->>'player_id') is null
+       or jsonb_typeof(v_elem->'player_id') <> 'string'
+       or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_write');
+    end if;
+    if exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats'))
+       or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
+       or (v_elem ? 'cards' and public.uno_cards_malformed(v_elem->'cards'))
+       or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object') then
+      return jsonb_build_object('status', 'invalid', 'reason', 'hand_write');
+    end if;
+  end loop;
+  if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_hand_writes) e) <> jsonb_array_length(p_hand_writes) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_duplicate');
+  end if;
+  if p_spectator_ids is not null
+     and (array_ndims(p_spectator_ids) > 1
+          or (select count(distinct sid) from unnest(p_spectator_ids) sid) <> cardinality(p_spectator_ids)
+          or exists (select 1 from unnest(p_spectator_ids) sid where sid is null)) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'spectators');
+  end if;
+
+  select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;
+  if v_cols is not null then
+    execute format(
+      'update public.uno_sessions s set (%1$s) = (select %1$s from jsonb_populate_record(null::public.uno_sessions, $1)) where s.game_id = $2',
+      v_cols
+    ) using p_session_patch, v_id;
+  else
+    -- an empty patch still advances the version (the move happened)
+    update public.uno_sessions set updated_at = updated_at where game_id = v_id;
+  end if;
+
+  for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
+    if v_elem ? 'cards' then
+      update public.uno_player_hands
+        set cards = coalesce(v_elem->'cards', cards),
+            stats = coalesce(v_elem->'stats', stats)
+        where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+    elsif coalesce(p_best_effort_stats, false) then
+      -- A STATS-ONLY write of the standalone UNO call (the caller says so) is best-effort: the counters were read under this very
+      -- version claim, so they cannot be stale, but a failure of the counter write itself must never undo the call it rides on.
+      -- Any other stats-only write (a Wild colour choice) is not: its failure rolls the whole move back so the caller can retry it.
+      begin
+        update public.uno_player_hands
+          set stats = coalesce(v_elem->'stats', stats)
+          where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+      exception when others then
+        raise warning 'apply_uno_move: stats write for % skipped: %', v_elem->>'player_id', sqlerrm;
+      end;
+    else
+      update public.uno_player_hands
+        set stats = coalesce(v_elem->'stats', stats)
+        where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+    end if;
+  end loop;
+
+  if p_spectator_ids is not null then
+    update public.players set spectator = true where game_id = v_id and id = any (p_spectator_ids);
+  end if;
+
+  -- The NEXT turn's deadline starts HERE, under the locks, at the moment the move publishes: a deadline the caller computed before
+  -- waiting for the games lock could already be (partly) spent when the move becomes visible.
+  if coalesce(p_restart_turn_timer, false) then
+    update public.uno_sessions
+      set turn_deadline_at = case when coalesce(v_timer, 0) > 0 then clock_timestamp() + make_interval(secs => v_timer) end
+      where game_id = v_id;
+  end if;
+  -- (stamped LAST, after every row write that can block on a lock, so a lock wait never spends the next turn's time)
+
+  return jsonb_build_object('status', 'applied');
+end;
+$$;
+
+revoke execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean) from public, anon, authenticated;
+grant execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean) to service_role;

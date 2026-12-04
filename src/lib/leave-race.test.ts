@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 
 vi.mock('server-only', () => ({}))
 
@@ -8,10 +8,12 @@ import {
   processUnoPlayMulti,
   processUnoDraw,
   processUnoChoose,
+  processUnoChallenge,
+  processUnoPass,
+  processUnoCall,
   processUnoSwap,
   processUnoTeamLeaveDecision,
   finishExpiredUnoGame,
-  UNO_MOVE_SETTLE_MS,
 } from './uno'
 import { INTERNAL_ERROR_MESSAGE } from './api-errors'
 
@@ -24,6 +26,14 @@ import { INTERNAL_ERROR_MESSAGE } from './api-errors'
 
 type Row = Record<string, unknown>
 type Tables = Record<string, Row[]>
+
+/** The next turn's deadline, stamped by the database at the moment a move publishes (`p_restart_turn_timer`). */
+function stampTurnClock(tables: Tables, gameId: string, sess: Row, args: Record<string, unknown>) {
+  const game = tables.games.find((g) => g.id === gameId)
+  const timer = Number(game?.timer_seconds ?? 0)
+  if (args.p_restart_turn_timer === true)
+    sess.turn_deadline_at = timer > 0 ? new Date(Date.now() + timer * 1000).toISOString() : null
+}
 
 /**
  * The lease functions of the owed post-finish bookkeeping (claim / renew / release / complete / fail_finish_bookkeeping), as the
@@ -86,7 +96,36 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     if (!marker || marker.owner !== args.p_owner) return 'not_owner'
     return name === 'upsert_round_facts_fenced' ? 'written' : 'no_room_game'
   }
-  // Only the finish function is emulated below: an unknown RPC name must never pass as a finish.
+  if (name === 'apply_uno_move') {
+    // The non-finishing move: the session claim and the move's hand / stats / spectator writes in one step.
+    const moveId = String(args.p_game_id).toUpperCase()
+    const sess = tables.uno_sessions.find((r) => r.game_id === moveId)
+    if (!sess) return { status: 'invalid', reason: 'session_missing' }
+    if (sess.phase === 'finished' || sess.updated_at !== args.p_expected_updated_at) return { status: 'lost' }
+    // a move applies only to an ACTIVE game (a game ended otherwise by Admin End answers `lost`, a waiting one is invalid)
+    const moveGame = tables.games.find((g) => g.id === moveId)
+    if (moveGame?.status === 'waiting') return { status: 'invalid', reason: 'game_waiting' }
+    if (moveGame && moveGame.status !== 'active') return { status: 'lost' }
+    // a move may change the phase (a Wild opens the colour choice) but never finishes the round: that is finish_uno_session's
+    const moveBad = Object.keys((args.p_session_patch as Row | null) ?? {}).find((k) =>
+      ['id', 'game_id', 'created_at', 'updated_at'].includes(k)
+    )
+    if (moveBad) return { status: 'invalid', reason: `patch_column: ${moveBad}` }
+    if ((args.p_session_patch as Row).phase === 'finished') return { status: 'invalid', reason: 'phase_finished' }
+    Object.assign(sess, args.p_session_patch as Row)
+    stampTurnClock(tables, moveId, sess, args)
+    sess.updated_at = `${String(args.p_expected_updated_at)}+move`
+    for (const w of args.p_hand_writes as Row[]) {
+      const row = tables.uno_player_hands.find((r) => r.game_id === sess.game_id && r.player_id === w.player_id)
+      if (row) Object.assign(row, { ...w, player_id: row.player_id })
+    }
+    for (const id of (args.p_spectator_ids as string[] | null | undefined) ?? []) {
+      const player = tables.players.find((p) => p.id === id)
+      if (player) player.spectator = true
+    }
+    return { status: 'applied' }
+  }
+  // Only the two move / finish functions are emulated below: an unknown RPC name must never pass as a finish.
   if (name !== 'finish_uno_session') return { status: 'invalid', reason: `unknown rpc ${name}`, games_flipped: false }
   const gameId = String(args.p_game_id).toUpperCase()
   const game = tables.games.find((g) => g.id === gameId)
@@ -608,6 +647,12 @@ describe('every Uno finish site is one finish_uno_session call', () => {
       expect(writes.find((w) => w.player_id === 'A')?.cards).toEqual([])
       // the drawer's own draw stats ride in the same call
       expect(writes.find((w) => w.player_id === 'A')?.stats).toBeDefined()
+      // and A's persisted stats carry the whole draw: the 2 drawn cards, the peak of 26, the forced hit
+      expect(t.uno_player_hands[0].stats).toMatchObject({
+        uno_cards_drawn: 2,
+        uno_peak_hand_size: 26,
+        uno_forced_hits: 1,
+      })
       // the setter of the fatal penalty is credited with the knockout inside the same call
       expect(writes.find((w) => w.player_id === 'B')?.stats?.uno_hs_knockouts).toBe(1)
       expect(args.p_series).toEqual({ winner_id: 'B', points: 0 + 250 })
@@ -666,15 +711,42 @@ describe('every Uno finish site is one finish_uno_session call', () => {
       expect(failed.uno_sessions[0].winner_player_id).toBe('B')
     })
 
-    it('a knockout that does NOT end the round stays the ordinary writes (no finish call)', async () => {
+    it('a knockout that does NOT end the round is ONE apply_uno_move call with the draw (no finish call, no separate write)', async () => {
       const t = duel({ uno_no_mercy_win: 'first_out' })
       const db = makeDb(t)
       const rec = recordWrites(db)
       expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
       expect(finishCalls(rec)).toHaveLength(0)
+      expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+      const args = rec.rpcs[0].args
+      expect(args.p_spectator_ids).toEqual(['A'])
+      const writes = args.p_hand_writes as { player_id: string; cards?: unknown[]; stats?: Record<string, number> }[]
+      expect(writes.find((w) => w.player_id === 'A')?.cards).toEqual([])
+      expect(writes.find((w) => w.player_id === 'A')?.stats).toBeDefined()
+      // the setter of the fatal penalty is credited with the knockout in the same call
+      expect(writes.find((w) => w.player_id === 'B')?.stats?.uno_hs_knockouts).toBe(1)
+      expect(args.p_session_patch).toMatchObject({ eliminated_player_ids: ['A'], draw_penalty: 0 })
       expect(t.uno_sessions[0].eliminated_player_ids).toEqual(['A'])
+      expect(t.uno_player_hands[0].cards).toEqual([])
+      expect(t.players[0].spectator).toBe(true)
       expect(t.uno_sessions[0].phase).not.toBe('finished')
       expect(t.games[0].status).toBe('active')
+      // every card is in exactly one place: the drawn ones went back with the knocked-out hand
+      expect(((t.uno_sessions[0].draw_pile as unknown[]) ?? []).length).toBe(3 - 2 + 26)
+    })
+
+    it('a lost or failed move leaves the knockout unapplied (nothing half-done: the drawer retries the whole draw)', async () => {
+      const lost = duel({ uno_no_mercy_win: 'first_out' })
+      expect(await processUnoDraw(lostClaim(lost).supabase, 'G', 'A')).toEqual({ skipped: true })
+      expect(lost.uno_sessions[0].eliminated_player_ids).toEqual([])
+      expect(lost.uno_player_hands[0].cards).toHaveLength(24)
+      expect(lost.players[0].spectator).toBeUndefined()
+      const failed = duel({ uno_no_mercy_win: 'first_out' })
+      expect(
+        await processUnoDraw(makeDb(failed, { failRpc: (n) => n === 'apply_uno_move' }).supabase, 'G', 'A')
+      ).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+      expect(failed.uno_sessions[0].eliminated_player_ids).toEqual([])
+      expect(failed.uno_player_hands[0].cards).toHaveLength(24)
     })
   })
 
@@ -772,12 +844,17 @@ describe('every Uno finish site is one finish_uno_session call', () => {
       expect(failed.uno_sessions[0].winner_player_id).toBe('B')
     })
 
-    it('a knockout that does NOT end the round stays the ordinary writes (no finish call)', async () => {
+    it('a knockout that does NOT end the round is ONE apply_uno_move call with the reveal (caster credit and stats included)', async () => {
       const t = roulette(hit, { uno_no_mercy_win: 'first_out' })
       const db = makeDb(t)
       const rec = recordWrites(db)
       expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
       expect(finishCalls(rec)).toHaveLength(0)
+      expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+      expect(rec.rpcs[0].args.p_spectator_ids).toEqual(['A'])
+      // the caster's running max reveal count and the knockout credit land together, on the one row
+      expect((t.uno_player_hands[1].stats as Record<string, number>).uno_hs_knockouts).toBe(1)
+      expect((t.uno_player_hands[1].stats as Record<string, number>).uno_hs_max_roulette_dealt).toBe(4)
       expect(t.uno_sessions[0].eliminated_player_ids).toEqual(['A'])
       expect(t.uno_sessions[0].phase).toBe('playing')
       expect(t.games[0].status).toBe('active')
@@ -1049,21 +1126,26 @@ describe('review round fixes: a move never writes a hand its session write did n
     return t
   }
 
-  it('the penalised hand is saved only after the turn advance landed; a lost claim or a failed write leaves it untouched', async () => {
+  it('the penalised hand and the turn advance are ONE apply_uno_move call: a lost claim or a failed write leaves the hand untouched', async () => {
     const lost = missedUno()
     expect(await processUnoDraw(lostClaim(lost).supabase, 'G', 'A')).toEqual({ skipped: true })
     expect(lost.uno_player_hands[2].cards).toHaveLength(1)
 
     const failed = missedUno()
-    const failDb = makeDb(failed, { failUpdates: (table) => table === 'uno_sessions' })
+    const failDb = makeDb(failed, { failRpc: (n) => n === 'apply_uno_move' })
     expect(await processUnoDraw(failDb.supabase, 'G', 'A')).toEqual({ error: INTERNAL_ERROR_MESSAGE })
     expect(failed.uno_player_hands[2].cards).toHaveLength(1)
 
     const won = missedUno()
-    expect(await processUnoDraw(makeDb(won).supabase, 'G', 'A')).toEqual({})
+    const wonDb = makeDb(won)
+    const rec = recordWrites(wonDb)
+    expect(await processUnoDraw(wonDb.supabase, 'G', 'A')).toEqual({})
     expect(won.uno_player_hands[2].cards).toHaveLength(3)
     expect(won.uno_sessions[0].current_turn_index).toBe(1)
     expect(won.uno_sessions[0].draw_pile).toEqual([])
+    // one transaction: the claim and the hand ride in the same call, and nothing is written to a table directly
+    expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+    expect((rec.rpcs[0].args.p_hand_writes as { player_id: string }[]).map((w) => w.player_id).sort()).toEqual(['C'])
   })
 
   it('a lost play race is a conflict (skipped), never a silent success', async () => {
@@ -1196,7 +1278,16 @@ describe('review round fixes (6173099944): a swap or rotation whose knockout end
     const rec = recordWrites(db)
     expect(await processUnoSwap(db.supabase, 'G', 'A', 'B')).toEqual({})
     expect(finishCalls(rec)).toHaveLength(0)
+    // the swap, both hands and the knockout are ONE call
+    expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+    expect(rec.rpcs[0].args.p_spectator_ids).toEqual(['A'])
     expect(t.uno_sessions[0].eliminated_player_ids).toEqual(['A'])
+    expect(t.uno_player_hands[0].cards).toEqual([])
+    expect(t.uno_player_hands[1].cards).toHaveLength(1)
+    // the knocked-out seat's 25 cards (B's former hand) went back into the deck
+    expect(((t.uno_sessions[0].draw_pile as { id: string }[]) ?? []).filter((c) => c.id.startsWith('b'))).toHaveLength(
+      25
+    )
     expect(t.games[0].status).toBe('active')
   })
 
@@ -1276,9 +1367,18 @@ describe('review round fixes (6173099944): a swap or rotation whose knockout end
 })
 
 describe('review round fixes (6178630509): a delegated timer action acts only on the turn that was due', () => {
-  // each delegated action of the expiry: the state it fires in, and a mutator for the poke's first read
-  const cases: { name: string; setup: (t: Tables) => void }[] = [
-    { name: 'play (the last card)', setup: () => {} },
+  // each delegated action of the expiry: the state it fires in, and the persisted effect of the action when it does act
+  const cases: { name: string; setup: (t: Tables) => void; effect: (t: Tables) => void }[] = [
+    {
+      name: 'play (the last card)',
+      setup: () => {},
+      effect: (t) => {
+        expect(t.uno_sessions[0].phase).toBe('finished')
+        expect(t.uno_sessions[0].winner_player_id).toBe('A')
+        expect(t.uno_player_hands[0].cards).toEqual([])
+        expect(t.games[0].status).toBe('finished')
+      },
+    },
     {
       name: 'draw',
       setup: (t) => {
@@ -1288,14 +1388,50 @@ describe('review round fixes (6178630509): a delegated timer action acts only on
           discard_pile: [],
         })
       },
+      effect: (t) => {
+        expect((t.uno_player_hands[0].cards as { id: string }[]).map((c) => c.id)).toEqual(['A1', 'p2'])
+        expect(t.uno_sessions[0].draw_pile).toEqual([num('p1', 'green', 1)])
+        expect(t.uno_sessions[0].current_turn_index).toBe(1)
+      },
     },
-    { name: 'pass', setup: (t) => Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' }) },
+    {
+      name: 'pass',
+      setup: (t) => Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' }),
+      effect: (t) => {
+        expect(t.uno_sessions[0].drawn_card_id).toBeNull()
+        expect(t.uno_sessions[0].current_turn_index).toBe(1)
+      },
+    },
     {
       name: 'choose a colour',
       setup: (t) => Object.assign(t.uno_sessions[0], { phase: 'choose_color', top_card: { id: 'w', kind: 'wild' } }),
+      effect: (t) => {
+        expect(t.uno_sessions[0].phase).toBe('playing')
+        expect(t.uno_sessions[0].required_color).toBeTruthy()
+        expect(t.uno_sessions[0].current_turn_index).toBe(1)
+        expect((t.uno_player_hands[0].stats as Record<string, number>).uno_color_changes).toBe(1)
+      },
     },
-    { name: 'challenge', setup: (t) => Object.assign(t.uno_sessions[0], { phase: 'challenge_window' }) },
-    { name: 'swap', setup: (t) => Object.assign(t.uno_sessions[0], { phase: 'swap_target' }) },
+    {
+      name: 'challenge',
+      setup: (t) => Object.assign(t.uno_sessions[0], { phase: 'challenge_window' }),
+      effect: (t) => {
+        // the window is closed (accepted): the board is back to ordinary play, past the challenger
+        expect(t.uno_sessions[0].phase).toBe('playing')
+        expect(t.uno_sessions[0].wd4_player_id).toBeNull()
+        expect(t.uno_sessions[0].current_turn_index).toBe(1)
+      },
+    },
+    {
+      name: 'swap',
+      setup: (t) => Object.assign(t.uno_sessions[0], { phase: 'swap_target' }),
+      effect: (t) => {
+        // A (on turn) swapped with the first other seat: the hands are exchanged
+        expect((t.uno_player_hands[0].cards as { id: string }[]).map((c) => c.id)).toEqual(['B1'])
+        expect((t.uno_player_hands[1].cards as { id: string }[]).map((c) => c.id)).toEqual(['A1'])
+        expect(t.uno_sessions[0].phase).toBe('playing')
+      },
+    },
   ]
 
   for (const c of cases) {
@@ -1334,9 +1470,11 @@ describe('review round fixes (6178630509): a delegated timer action acts only on
       const t = dueTurn()
       const db = makeDb(t)
       const rec = recordWrites(db)
-      const result = await processUnoExpireTurn(db.supabase, 'G')
-      expect(result).not.toEqual({ skipped: true })
-      expect(rec.mutations.length + rec.rpcs.length).toBeGreaterThan(0)
+      // the action must SUCCEED (not merely "not be skipped"): a refusal or an error would also differ from a skip
+      expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({})
+      expect(rec.rpcs.filter((r) => r.name === 'apply_uno_move' || r.name === 'finish_uno_session')).toHaveLength(1)
+      // and its effect is persisted
+      c.effect(t)
     })
   }
 })
@@ -1429,19 +1567,13 @@ describe('review round fixes: the game timer answers with the expiry outcome', (
   })
 })
 
-describe('review round fixes: an expiry does not rank hands a just-committed move has not written yet', () => {
-  // a fixed clock: the age of the session version is exactly what each test sets, however slow the runner is
-  const NOW = Date.parse('2030-01-01T00:00:00.000Z')
-  beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(NOW)
-  })
-  afterEach(() => {
-    vi.useRealTimers()
-  })
+describe('review round fixes: a move commits its hands with its session claim (no settle window is needed)', () => {
+  // A non-finishing move used to publish its session version BEFORE its hand writes, so an expiry that read that window ranked
+  // hands that predate the move (and a 3 s settle window narrowed it). apply_uno_move makes the version and the hands one
+  // transaction: a version a reader sees always comes with its hands.
   const recent = () => {
     const t = going({ game_duration_seconds: 60 })
-    t.uno_sessions[0].updated_at = new Date(NOW).toISOString()
+    t.uno_sessions[0].updated_at = new Date().toISOString()
     return t
   }
   const row = {
@@ -1454,24 +1586,40 @@ describe('review round fixes: an expiry does not rank hands a just-committed mov
     uno_mode: 'classic',
   } as unknown as Parameters<typeof finishExpiredUnoGame>[1]
 
-  it('the expiry refuses while the session version is younger than the settle window, then finishes', async () => {
-    const t = recent()
+  it('a draw is one apply_uno_move call and no direct row write, so no reader sees the new version with the old hand', async () => {
+    const t = going()
+    t.uno_sessions[0].draw_pile = [num('d1', 'blue', 7)]
+    t.uno_sessions[0].discard_pile = []
     const db = makeDb(t)
     const rec = recordWrites(db)
-    expect(await finishExpiredUnoGame(db.supabase, row)).toEqual({ won: false })
-    expect(rec.rpcs).toEqual([])
-    expect(t.uno_sessions[0].phase).toBe('playing')
-    // once the clock has crossed the window the same call finishes the round
-    vi.setSystemTime(NOW + UNO_MOVE_SETTLE_MS + 1)
-    expect(await finishExpiredUnoGame(makeDb(t).supabase, row)).toEqual({ won: true })
+    expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
+    expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+    expect(rec.mutations).toEqual([])
+    const call = rec.rpcs[0].args
+    expect(
+      (call.p_hand_writes as { player_id: string; cards?: unknown[] }[]).find((w) => w.player_id === 'A')?.cards
+    ).toHaveLength(2)
+    expect(t.uno_player_hands[0].cards).toHaveLength(2)
   })
 
-  it('a move that finds an expired timer on a just-written session is a conflict, not a ranking', async () => {
+  it("an expiry right after a move ranks the move's hands at once (no refusal while the version is young)", async () => {
+    const t = recent()
+    // A has just drawn: the move carried the drawn card, so the expiry ranks A's two cards (6 points: C's 4 is the lowest)
+    t.uno_player_hands[0].cards = [num('A1', 'red', 5), num('A2', 'red', 1)]
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await finishExpiredUnoGame(db.supabase, row)).toEqual({ won: true })
+    expect(finishCalls(rec)).toHaveLength(1)
+    expect(t.uno_sessions[0].phase).toBe('finished')
+    expect(t.uno_sessions[0].winner_player_id).toBe('C')
+  })
+
+  it('a move that finds an expired timer on a just-written session ends the round instead of refusing', async () => {
     const t = recent()
     t.uno_player_hands[0].cards = [num('A1', 'red', 5), num('A2', 'red', 9)]
     const db = makeDb(t)
-    expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({ skipped: true })
-    expect(t.uno_sessions[0].phase).toBe('playing')
+    expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({ error: "Time's up — the game has ended" })
+    expect(t.uno_sessions[0].phase).toBe('finished')
   })
 })
 
@@ -1493,8 +1641,9 @@ describe('review round fixes (6170669852): lost claims, delegated expiry, 0-rota
       const lostDb = lostClaim(lost)
       const rec = recordWrites(lostDb)
       expect(await processUnoChoose(lostDb.supabase, 'G', 'A', 'blue')).toEqual({ skipped: true })
-      // the only write is the (gated, lost) session claim: no stats row is touched
-      expect(rec.mutations).toEqual(['update:uno_sessions'])
+      // the only write is the (lost) apply_uno_move claim: the stats ride in the same call, so a lost claim touches no row
+      expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+      expect(rec.mutations).toEqual([])
       expect(lost.uno_sessions[0].phase).toBe('choose_color')
       expect((lost.uno_player_hands[0].stats as Record<string, number> | undefined)?.uno_color_changes).toBeUndefined()
       // a winning claim is still plain success and folds the chooser's stats
@@ -1623,5 +1772,264 @@ describe('review round fixes (6170669852): lost claims, delegated expiry, 0-rota
     expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true })
     expect(sessionDone).toBe(true)
     expect(handsAskedFirst).toBe(false)
+  })
+})
+
+describe('every non-finishing move is ONE apply_uno_move call (the claim, the hands, the stats and the spectator flags)', () => {
+  const mk = () => {
+    const t = unoTables()
+    t.uno_sessions[0].uno_pending_player = 'A'
+    return t
+  }
+
+  it('processUnoCall: a failed stats read does not block the call (only the credit is skipped)', async () => {
+    const t = mk()
+    const db = makeDb(t, { failSelect: (tb) => tb === 'uno_player_hands' })
+    expect(await processUnoCall(db.supabase, 'G', 'A')).toEqual({})
+    expect(t.uno_sessions[0].uno_called).toBe(true)
+    // no stats were written (nothing to overwrite a concurrent move's counters with)
+    expect(t.uno_player_hands[0].stats ?? {}).toEqual({})
+  })
+
+  it('processUnoCall reports skipped when the claim loses, an error when the write fails, success otherwise', async () => {
+    const lost = mk()
+    expect(await processUnoCall(lostClaim(lost).supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(lost.uno_sessions[0].uno_called).toBeUndefined()
+    // a call that lost to a move credits nothing: the move's counters are not replaced by an older object
+    expect(lost.uno_player_hands[0].stats ?? {}).toEqual({})
+    const failed = await processUnoCall(makeDb(mk(), { failRpc: (n) => n === 'apply_uno_move' }).supabase, 'G', 'A')
+    expect(failed.error).toBe(INTERNAL_ERROR_MESSAGE)
+    const ok = mk()
+    const okDb = makeDb(ok)
+    const okRec = recordWrites(okDb)
+    expect(await processUnoCall(okDb.supabase, 'G', 'A')).toEqual({})
+    expect(ok.uno_sessions[0].uno_called).toBe(true)
+    // ONE move call carries A's credit; no separate write credits the stat
+    expect(okRec.trace).toEqual(['rpc:apply_uno_move'])
+    expect(
+      (okRec.rpcs[0].args.p_hand_writes as { player_id: string; stats?: Record<string, number> }[]).find(
+        (w) => w.player_id === 'A'
+      )?.stats?.uno_uno_calls
+    ).toBe(1)
+    expect((ok.uno_player_hands[0].stats as Record<string, number>).uno_uno_calls).toBe(1)
+  })
+
+  it('a stale session read can never restore older counters over a move that committed in between', async () => {
+    const t = mk()
+    t.uno_player_hands[0].stats = { uno_uno_calls: 0 }
+    let raced = false
+    const db = makeDb(t, {
+      afterSessionRead: (tb) => {
+        // after the call has READ its counters, a Jump-In commits new counters and a new version
+        if (tb !== 'uno_player_hands' || raced) return
+        raced = true
+        t.uno_player_hands[0].stats = { uno_uno_calls: 0, uno_jump_ins: 1 }
+        t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+      },
+    })
+    expect(await processUnoCall(db.supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(t.uno_player_hands[0].stats).toEqual({ uno_uno_calls: 0, uno_jump_ins: 1 })
+    expect(t.uno_sessions[0].uno_called).toBeUndefined()
+  })
+
+  it('a move asks the database to restart the turn timer; the UNO call keeps the running deadline and is the one best-effort stats write', async () => {
+    const t = unoTables()
+    t.games[0].timer_seconds = 30
+    Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' })
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoPass(db.supabase, 'G', 'A')).toEqual({})
+    const move = rec.rpcs[0].args
+    expect(move.p_restart_turn_timer).toBe(true)
+    expect(move.p_session_patch).not.toHaveProperty('turn_deadline_at')
+    expect(move.p_best_effort_stats).toBe(false)
+    expect(t.uno_sessions[0].turn_deadline_at).toBeTruthy()
+    const call = mk()
+    const callDb = makeDb(call)
+    const callRec = recordWrites(callDb)
+    expect(await processUnoCall(callDb.supabase, 'G', 'A')).toEqual({})
+    const callMove = callRec.rpcs[0].args
+    expect(callMove.p_restart_turn_timer).toBe(false)
+    expect(callMove.p_best_effort_stats).toBe(true)
+    expect(callMove.p_session_patch).not.toHaveProperty('turn_deadline_at')
+  })
+
+  it('an untimed room still marks the handoff: the database decides the deadline (a timer set after the read gets one)', async () => {
+    const t = unoTables()
+    t.games[0].timer_seconds = 0
+    Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' })
+    const db = makeDb(t)
+    const real = db.supabase.rpc
+    db.supabase.rpc = (name: string, args: Record<string, unknown>) => {
+      // the timer is switched on AFTER every read the app made: its settings snapshot says 0 while the database reads 30
+      t.games[0].timer_seconds = 30
+      return real(name, args)
+    }
+    const rec = recordWrites(db)
+    expect(await processUnoPass(db.supabase, 'G', 'A')).toEqual({})
+    expect(rec.rpcs[0].args.p_restart_turn_timer).toBe(true)
+    expect(t.uno_sessions[0].turn_deadline_at).toBeTruthy()
+  })
+
+  it('a rejected payload (the function answers invalid) is an internal error, never a silent success', async () => {
+    const t = unoTables()
+    Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1', phase: 'playing' })
+    const db = makeDb(t)
+    const real = db.supabase.rpc
+    db.supabase.rpc = () => Promise.resolve({ data: { status: 'invalid', reason: 'turn_index' }, error: null })
+    expect(await processUnoPass(db.supabase, 'G', 'A')).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+    db.supabase.rpc = real
+  })
+
+  it('a move on a game Play Again reopened or cleared (waiting / no session) loses its claim: skipped, not a server error', async () => {
+    for (const answer of [
+      { status: 'invalid', reason: 'game_waiting' },
+      { status: 'invalid', reason: 'session_missing' },
+      { status: 'lost' },
+    ]) {
+      const t = unoTables()
+      Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' })
+      const db = makeDb(t)
+      db.supabase.rpc = () => Promise.resolve({ data: answer, error: null })
+      expect(await processUnoPass(db.supabase, 'G', 'A')).toEqual({ skipped: true })
+    }
+  })
+
+  it('a move on a game that was ended otherwise (Admin End) loses its claim and writes nothing', async () => {
+    const t = unoTables()
+    t.games[0].status = 'finished'
+    Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' })
+    const before = JSON.stringify([t.uno_player_hands, t.uno_sessions])
+    expect(await processUnoPass(makeDb(t).supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(JSON.stringify([t.uno_player_hands, t.uno_sessions])).toBe(before)
+  })
+
+  it("a Wild Draw Four challenge carries the loser's hand and the winner's stats in ONE call; a lost claim writes neither", async () => {
+    const t = going({ uno_wd4_challenge: true, uno_stacking: false })
+    Object.assign(t.uno_sessions[0], {
+      phase: 'challenge_window',
+      current_turn_index: 1,
+      wd4_player_id: 'A',
+      challenge_prev_color: 'red',
+      draw_penalty: 4,
+      draw_pile: [num('d1', 'green', 1), num('d2', 'green', 2), num('d3', 'green', 3), num('d4', 'green', 4)],
+      discard_pile: [],
+    })
+    // A holds a red card: the bluff is caught
+    t.uno_player_hands[0].cards = [num('A1', 'red', 5)]
+    const lost = JSON.parse(JSON.stringify(t)) as Tables
+    expect(await processUnoChallenge(lostClaim(lost).supabase, 'G', 'B', true)).toEqual({ skipped: true })
+    expect(lost.uno_player_hands[0].cards).toHaveLength(1)
+    expect(lost.uno_player_hands[1].stats ?? {}).toEqual({})
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoChallenge(db.supabase, 'G', 'B', true)).toEqual({})
+    expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+    expect(t.uno_player_hands[0].cards).toHaveLength(5)
+    expect((t.uno_player_hands[1].stats as Record<string, number>).uno_challenges_won).toBe(1)
+  })
+})
+
+describe('more one-call move guarantees', () => {
+  it('a play that empties the hand while others keep playing flags the out seat in the same call', async () => {
+    const t = going({ game_duration_seconds: 600, session_started_at: new Date().toISOString() })
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({})
+    expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+    expect(rec.rpcs[0].args.p_spectator_ids).toEqual(['A'])
+    expect(t.players[0].spectator).toBe(true)
+    expect(t.uno_sessions[0].phase).toBe('playing')
+  })
+
+  it("a forced draw carries the penalty setter's stats and the missed-UNO penalty hand in the same call", async () => {
+    const t = going({ uno_mode: 'no_mercy' })
+    Object.assign(t.uno_sessions[0], {
+      draw_penalty: 2,
+      draw_penalty_kind: 'draw2',
+      last_play_player_id: 'B',
+      draw_pile: [
+        num('p1', 'blue', 1),
+        num('p2', 'blue', 2),
+        num('p3', 'blue', 3),
+        num('p4', 'blue', 4),
+        num('p5', 'blue', 5),
+      ],
+      discard_pile: [],
+      uno_pending_player: 'C',
+      uno_called: false,
+    })
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
+    expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+    expect((t.uno_player_hands[1].stats as Record<string, number>).uno_hs_max_stack_sent).toBe(2)
+    expect(t.uno_player_hands[2].cards).toHaveLength(3)
+    expect(t.uno_player_hands[0].cards).toHaveLength(3)
+  })
+
+  it('a failed Wild Draw Four challenge credits the survivor in the same call', async () => {
+    const t = going({ uno_wd4_challenge: true, uno_stacking: false, uno_wd4_challenge_penalty: 6 })
+    Object.assign(t.uno_sessions[0], {
+      phase: 'challenge_window',
+      current_turn_index: 1,
+      wd4_player_id: 'A',
+      challenge_prev_color: 'green',
+      draw_penalty: 4,
+      draw_pile: Array.from({ length: 8 }, (_, i) => num(`d${i}`, 'green', 1)),
+      discard_pile: [],
+    })
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoChallenge(db.supabase, 'G', 'B', true)).toEqual({})
+    expect(rec.trace).toEqual(['rpc:apply_uno_move'])
+    expect((t.uno_player_hands[0].stats as Record<string, number>).uno_bluff_survived).toBe(1)
+    expect((t.uno_player_hands[1].cards as unknown[]).length).toBeGreaterThan(1)
+  })
+
+  it('a knockout credit goes only to a seat still in the round (a departed caster is not credited, the knockout still commits)', async () => {
+    const t = going({ uno_mode: 'no_mercy', uno_no_mercy_win: 'first_out' })
+    Object.assign(t.uno_sessions[0], {
+      turn_order: ['A', 'B', 'C'],
+      phase: 'color_roulette',
+      color_roulette_player_id: 'A',
+      color_roulette_reveals: 3,
+      required_color: 'blue',
+      pending_wild: 'wild_color_roulette',
+      draw_pile: [num('p1', 'green', 1), num('hit', 'blue', 5)],
+      discard_pile: [],
+      last_play_player_id: 'B',
+      left_player_ids: ['B'],
+    })
+    t.players = t.players.filter((p) => ['A', 'B', 'C'].includes(p.id as string))
+    t.uno_player_hands = t.uno_player_hands.filter((h) => ['A', 'B', 'C'].includes(h.player_id as string))
+    t.uno_player_hands[0].cards = Array.from({ length: 24 }, (_, i) => num(`a${i}`, 'blue', 1))
+    const db = makeDb(t)
+    expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
+    expect(t.uno_sessions[0].eliminated_player_ids).toEqual(['A'])
+    expect((t.uno_player_hands[1].stats as Record<string, number> | undefined)?.uno_hs_knockouts).toBeUndefined()
+  })
+
+  it('a Team-Up continue sends no caller deadline: the database stamps it', async () => {
+    const t = going({ uno_team_mode: true, timer_seconds: 30 })
+    Object.assign(t.uno_sessions[0], {
+      phase: 'team_leave_decision',
+      team_decider_id: 'A',
+      left_player_ids: ['C'],
+      turn_deadline_at: null,
+    })
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoTeamLeaveDecision(db.supabase, 'G', 'A', 'continue')).toEqual({})
+    const args = rec.rpcs.find((c) => c.name === 'apply_uno_move')!.args
+    expect(args.p_session_patch).not.toHaveProperty('turn_deadline_at')
+    expect(args.p_restart_turn_timer).toBe(true)
+    expect(t.uno_sessions[0].turn_deadline_at).toBeTruthy()
+  })
+
+  it('processUnoCall: a failed session read is an error, not "Session not found"', async () => {
+    const t = unoTables()
+    const db = makeDb(t, { failSelect: (tb) => tb === 'uno_sessions' })
+    expect(await processUnoCall(db.supabase, 'G', 'A')).toEqual({ error: INTERNAL_ERROR_MESSAGE })
   })
 })
