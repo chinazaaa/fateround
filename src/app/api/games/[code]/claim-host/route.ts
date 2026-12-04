@@ -34,6 +34,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
 
   const newHostToken = generateToken()
 
+  // The nomination is a HINT, re-validated where it is used: a nominee who has since sat out (spectator) or is a bot cannot claim it,
+  // however it came to name them (a spectate after the nomination does not touch it; settle_host_leave replaces it).
+  if (isBot || isSpectator) {
+    return NextResponse.json({ error: 'No pending host transfer for you' }, { status: 409 })
+  }
+
   // Try the named-nominee swap first. Succeeds while this player is still the pending
   // nominee — atomic on the row, so a second racing claim of the same shape gets 409.
   const { data: namedUpdate, error: namedError } = await supabase
@@ -62,9 +68,6 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   // for OPEN_CLAIM_AFTER_SECONDS. Prevents a nominee ignoring the banner from
   // stalling the game for the idle-reaper window.
   const OPEN_CLAIM_AFTER_SECONDS = 60
-  if (isBot || isSpectator) {
-    return NextResponse.json({ error: 'No pending host transfer for you' }, { status: 409 })
-  }
   const cutoff = new Date(Date.now() - OPEN_CLAIM_AFTER_SECONDS * 1000).toISOString()
   const { data: openUpdate, error: openError } = await supabase
     .from('games')

@@ -52,11 +52,22 @@
 --     transaction that holds the games row and wants that seat it is the one inversion left, and PostgreSQL aborts one of the two
 --     (a transient, retryable error, never a wrong outcome). The per-game engines in this change delete through
 --     delete_seat_if_game_open (games row first) so they are not exposed; engines outside it (Rummy, Whot, UNO, ...) still are.
---   * A PROMOTION (spectator := false) is the same shape: the row lock is taken before the BEFORE UPDATE guard below can take the games
---     row, so a promotion of a seat that a removal holds the games row to delete waits both ways and is aborted by PostgreSQL. Taking the
---     games row first would need every promotion call site (ready, promote, start, viewers, session-clear, per-game engines) to go
---     through one function, which is outside this change; the exposure is a spectator seat being deleted at the very moment it is
---     promoted, and the outcome is a retryable error.
+--   * A spectator PROMOTION (spectator := false) is an UPDATE of the seat like any other: it takes no games lock and is not guarded here
+--     (promotion into a room a host-leave finished is deferred, see the PR description).
+
+-- THE NOMINEE IS A HINT. games.pending_host_player_id says who the room would like as its next host; it is not a promise that the
+-- named seat is still eligible. A seat can sit out (spectate / become a bot: an UPDATE that takes no games lock) after the nomination
+-- is written, or between the host delete and the nominee's own update, so a spectator can be the nominee for a moment. That is
+-- harmless because the nomination is RE-VALIDATED (seated here, not a bot, not a spectator, not a recorded Word Rush leaver) at every
+-- point where it is USED, under the games row lock, and an ineligible nominee is replaced by the oldest eligible player (or cleared
+-- when nobody is eligible) instead of being acted on:
+--   * settle_host_leave        a nominee only counts as "settled" while eligible (and is locked); otherwise the election replaces it;
+--   * the BEFORE DELETE trigger  keeps a nomination only for a locked, eligible nominee, else elects (host seat removal), and a
+--                              nominee's own removal elects a replacement for a hostless room;
+--   * end_game_if_host_alone / lock_host_successor / remove_player_if_game_open  never read the nominee: eligibility comes from the
+--                              roster itself, so a stale nominee can neither keep a room alive nor be chosen as the successor;
+--   * the claim-host route     refuses a spectator or bot claimant (unchanged), so a stale nomination can never be claimed.
+-- No UPDATE trigger maintains the nomination (that would take the games row after the seat row, the inverse of the lock order above).
 
 -- What this migration changes, for deployers:
 --   * new functions: settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open, delete_seat_if_game_open,
@@ -459,100 +470,6 @@ create trigger players_require_unfinished_game
   before insert on public.players
   for each row execute function public.players_require_unfinished_game();
 
--- A spectator is never promoted to a PLAYER in a game its host just ended. The finish (end_game_if_host_alone / settle_host_leave)
--- reads the roster under the games row lock and ends the game because nobody eligible is left; a promotion (spectator := false)
--- that committed after that read and before the finish would seat an eligible player in a `host_ended` game. The BEFORE UPDATE
--- guard takes the same lock as the insert guard above (FOR NO KEY UPDATE, conflicting with every finish) and re-checks the
--- status under it: a promotion that commits first is seen by the finish (the roster read follows the lock), one that waits is refused.
--- (Row lock first, then this games lock: the one inversion a promotion can be part of is described under LOCK ORDER at the top.)
-create or replace function public.players_require_unfinished_game_on_promote()
-returns trigger
-language plpgsql
-security definer
-set search_path = public, pg_temp
-as $$
-declare
-  v_status text;
-  v_reason text;
-begin
-  select status, result_reason into v_status, v_reason from public.games where id = new.game_id for no key update;
-  if found and v_status = 'finished' and v_reason = 'host_ended' then
-    raise exception 'game_finished: cannot seat a player in a game its host ended' using errcode = 'P0001';
-  end if;
-  return new;
-end;
-$$;
-
-revoke execute on function public.players_require_unfinished_game_on_promote() from public, anon, authenticated;
-
-drop trigger if exists players_require_unfinished_game_on_promote on public.players;
-create trigger players_require_unfinished_game_on_promote
-  before update of spectator on public.players
-  for each row
-  when (new.spectator = false and old.spectator is distinct from false)
-  execute function public.players_require_unfinished_game_on_promote();
-
--- Play Again in a room its host ENDED (status finished, result_reason host_ended) must seat the host again, which is a promotion
--- the guard above refuses while the room is still finished. Doing the reopen and the seat reset as separate statements would
--- leave a failure between them as "finished, everybody a spectator". So both happen in ONE transaction here: the games row is
--- locked FOR UPDATE first and the LOCKED row decides (the caller's earlier read only supplies the generation it saw), the room is
--- reopened (status waiting, markers cleared, a new generation), and only then the seats are reset (players locked by id, after
--- the games row), so the promotion the guard sees is one in a room that is no longer finished. Outcomes (jsonb `status`):
---   game_missing     no such game
---   session_changed  another Play Again generation is installed (sessions_played differs): nothing changed
---   not_host_ended   the locked row is not a host-ended finished room: nothing changed (the caller's ordinary path applies)
---   reopened         the room is a waiting lobby of the next generation; every human seat spectates except p_keep_player_ids
--- A seat outside the room, or an eliminated one, is never promoted.
-create or replace function public.reopen_host_ended_game_for_play_again(
-  p_game_id text,
-  p_expected_sessions_played integer,
-  p_keep_player_ids uuid[] default '{}'
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public, pg_temp
-as $$
-declare
-  v_game public.games%rowtype;
-begin
-  if p_game_id is null then
-    raise exception 'reopen_host_ended_game_for_play_again: game id is required';
-  end if;
-  select * into v_game from public.games where id = upper(p_game_id) for update;
-  if not found then
-    return jsonb_build_object('status', 'game_missing');
-  end if;
-  if v_game.sessions_played is distinct from p_expected_sessions_played then
-    return jsonb_build_object('status', 'session_changed', 'sessions_played', v_game.sessions_played);
-  end if;
-  if not (v_game.status = 'finished' and v_game.result_reason = 'host_ended') then
-    return jsonb_build_object('status', 'not_host_ended', 'game_status', v_game.status);
-  end if;
-
-  update public.games
-     set status = 'waiting',
-         result_reason = null,
-         finished_at = null,
-         session_started_at = null,
-         current_round_number = 0,
-         sessions_played = coalesce(v_game.sessions_played, 1) + 1
-   where id = v_game.id;
-
-  -- Games row first (above), then the seats by id.
-  perform 1 from public.players where game_id = v_game.id order by id for update;
-  update public.players set spectator = true where game_id = v_game.id and is_bot = false and spectator is distinct from true;
-  if coalesce(array_length(p_keep_player_ids, 1), 0) > 0 then
-    update public.players set spectator = false
-     where game_id = v_game.id and is_eliminated = false and id = any (p_keep_player_ids) and spectator is distinct from false;
-  end if;
-  return jsonb_build_object('status', 'reopened', 'sessions_played', coalesce(v_game.sessions_played, 1) + 1);
-end;
-$$;
-
-revoke execute on function public.reopen_host_ended_game_for_play_again(text, integer, uuid[]) from public, anon, authenticated;
-grant execute on function public.reopen_host_ended_game_for_play_again(text, integer, uuid[]) to service_role;
-
 -- Remove a player's seat only while the game is still open (the generic removal; the per-game engines that keep their own seat deletes are unchanged).
 -- The caller's own status read can be stale by the time it deletes (another request finishes the game in between), and
 -- deleting a seat of a FINISHED game erases that player's row from the result (the score tables cascade off it). The game
@@ -582,6 +499,7 @@ as $$
 declare
   v_game public.games%rowtype;
   v_participant_id uuid;
+  v_seat_name text;
   v_name_ids uuid[];
   v_deleted integer;
   v_now timestamptz;
@@ -638,7 +556,7 @@ begin
   -- nothing, so it can never take a participant row of someone else who now holds the same name). The seat's own
   -- participant_id is read before the delete; the name is only the fallback for a seat that has none. One transaction.
   if p_participant_name is not null then
-    select participant_id into v_participant_id from public.players
+    select participant_id, name into v_participant_id, v_seat_name from public.players
       where id = p_player_id and game_id = upper(p_game_id)
       -- locked: a concurrent claim that relinks the seat to another participant (it does not take the games lock) waits, so the
       -- participant read here is the one the seat still has when it is deleted below (lock order: games, then this seat)
@@ -650,6 +568,12 @@ begin
     -- participant to this name (a participants update does not touch the games row) waits, so it can neither slip between the
     -- count and the delete nor be deleted with this seat.
     if v_participant_id is null and exists (select 1 from public.players where id = p_player_id and game_id = upper(p_game_id)) then
+      -- The name the caller passed is only the seat's name as the caller READ it; a rename (it takes no games lock) may have landed
+      -- since, and the seat lock above is what now fixes the name. A name that no longer matches could pick another participant's
+      -- row, so nothing is deleted (neither the seat nor a participant) and the caller retries with the current name.
+      if v_seat_name is distinct from p_participant_name then
+        return jsonb_build_object('status', 'seat_renamed');
+      end if;
       select array_agg(id) into v_name_ids from (
         select id from public.participants pt where pt.game_id = upper(p_game_id) and pt.name = p_participant_name
           -- only rows NO seat references: another seat's linked participant is never this seat's by name

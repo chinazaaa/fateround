@@ -1886,8 +1886,15 @@ export async function DELETE(req: NextRequest) {
             : { success: true, left: true }
         )
       }
-      // (Other games' removals already word an unreadable seat themselves; Codewords' 500 is the bare removal error.)
-      if (seatNow === 'unknown' && isCodewordsGame(parseGameType(ctx.handoff.gameType))) {
+      // A removal that reports only an error (Codewords' bare removal error, a per-game engine's such as Ludo's) may have committed
+      // although its response was lost: an unreadable seat is uncertain, not a failure the leaver can repeat.
+      if (seatNow === 'unknown') {
+        // (The generic removal already words an unreadable seat itself, with the same meaning: keep its answer.)
+        const own = (await res
+          .clone()
+          .json()
+          .catch(() => ({}))) as { error?: unknown }
+        if (typeof own.error === 'string' && /^Could not confirm/.test(own.error)) return res
         return NextResponse.json(
           {
             error:
@@ -2423,16 +2430,13 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
       removedTeam
     )
     if (reconcileError) {
-      // The removal AND the host handoff committed together (the settlement was acknowledged, so DELETE settles nothing
-      // after this and its "unresolved" handling never runs): the leaver is gone and their resume token no longer
-      // resolves, so a 500 that invites a retry would be a lie that nothing can honour. Say they left and that only the
-      // team repair is pending; the board read repairs a team left without a spymaster or operatives
-      // (repairBrokenCodewordsRoster), so it completes without the leaver. Logged for the operator.
-      if (handoffSettled) {
-        console.error(`players: team reconcile after a committed Codewords leave failed for ${id}`, reconcileError)
-        return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
-      }
-      return NextResponse.json({ error: reconcileError }, { status: 500 })
+      // The seat's deletion is confirmed here (no removal error, no retained seat), whether or not a host handoff was part of it: the
+      // leaver is gone and their resume token no longer resolves, so a 500 that invites a retry would be a lie that nothing can
+      // honour. Say they left and that only the team repair is pending; the board read repairs a team left without a spymaster or
+      // operatives (repairBrokenCodewordsRoster), so it completes without the leaver. A handoff that was not part of the removal is
+      // still settled by DELETE after this response. Logged for the operator.
+      console.error(`players: team reconcile after a confirmed Codewords leave failed for ${id}`, reconcileError)
+      return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
     }
 
     return NextResponse.json({ success: true, ...outcome })

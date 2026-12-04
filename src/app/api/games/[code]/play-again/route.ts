@@ -399,24 +399,6 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
 
   const admin = getSupabaseAdmin()
 
-  // A room its host ENDED cannot seat the host again while it is still finished (the database refuses that promotion), so the
-  // reopen and the seat reset happen in ONE database transaction before anything below promotes a seat: a failure can then never
-  // leave a finished room whose players all spectate. The locked row decides (`not_host_ended` leaves the ordinary path to run
-  // exactly as before); the generation this request read must still be current.
-  if (game.status === 'finished' && game.result_reason === 'host_ended') {
-    const { data: reopened, error: reopenError } = await admin.rpc('reopen_host_ended_game_for_play_again', {
-      p_game_id: gameId,
-      p_expected_sessions_played: game.sessions_played ?? 1,
-      p_keep_player_ids: hostPlayerId ? [hostPlayerId] : [],
-    })
-    if (reopenError)
-      return NextResponse.json({ error: internalErrorMessage('games/code/play-again', reopenError) }, { status: 500 })
-    const outcome = (reopened as { status?: string } | null)?.status
-    if (outcome === 'game_missing') return NextResponse.json({ error: 'Game not found' }, { status: 404 })
-    if (outcome === 'session_changed')
-      return NextResponse.json({ error: 'The room was reset by another request. Try again.' }, { status: 409 })
-  }
-
   const { error: votesError } = await admin.from('votes').delete().eq('game_id', gameId)
   if (votesError)
     return NextResponse.json({ error: internalErrorMessage('games/code/play-again', votesError) }, { status: 500 })

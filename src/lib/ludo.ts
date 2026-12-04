@@ -1164,11 +1164,21 @@ export async function removeLudoPlayer(
     if (turnOrder.length === 0) currentTurnIndex = 0
 
     const removedName = playerName ?? 'A player'
-    const { data: gameRow } = await supabase.from('games').select('timer_seconds').eq('id', gameId).maybeSingle()
-    const timerSeconds = gameRow?.timer_seconds ?? 0
     const { data: playerRows } = await supabase.from('players').select('id, name').eq('game_id', gameId)
     const names = new Map<string, string>()
     for (const p of playerRows ?? []) names.set(p.id, p.name)
+    // The game's status is read as late as possible, right before the session write: a game that another request (an admin finish)
+    // finished since this leave read the session owns its result, and a leave must not rewrite the session (a new phase, turn order
+    // and turn deadline) under it. The seat is then left alone too (the same answer the guarded delete would give). The write itself
+    // cannot be made conditional on the game's status from here (the session row does not carry it), so a finish that commits in the
+    // few statements between this read and the write is not excluded; the seat delete below stays guarded either way.
+    const { data: gameRow } = await supabase
+      .from('games')
+      .select('timer_seconds, status')
+      .eq('id', gameId)
+      .maybeSingle()
+    if ((gameRow as { status?: string } | null)?.status === 'finished') return { error: null, gameFinished: true }
+    const timerSeconds = gameRow?.timer_seconds ?? 0
 
     const update: Record<string, unknown> = {
       turn_order: turnOrder,

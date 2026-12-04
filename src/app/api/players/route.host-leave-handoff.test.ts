@@ -19,6 +19,20 @@ vi.mock('@/lib/uno', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/uno')>()),
   removeUnoPlayer: async (_s: unknown, _g: string, playerId: string) => removed(removal.uno, playerId),
 }))
+// Ludo: the engine's removal is scripted (it reports only an error; the seat is read back by the route).
+const ludo = vi.hoisted(() => ({ error: null as string | null, onCall: null as (() => void) | null }))
+vi.mock('@/lib/ludo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/ludo')>()
+  return {
+    ...actual,
+    // Scripted only when a test sets an error; every other test runs the real engine.
+    removeLudoPlayer: async (...args: Parameters<typeof actual.removeLudoPlayer>) => {
+      if (ludo.error === null) return actual.removeLudoPlayer(...args)
+      ludo.onCall?.()
+      return { error: ludo.error }
+    },
+  }
+})
 // Rummy: the seat delete's outcome is scripted (the helper reports whether the DELETE was issued).
 const rummy = vi.hoisted(() => ({
   result: { error: null } as { error: string | null; conflict?: boolean; seatDeleteIssued?: boolean },
@@ -715,6 +729,8 @@ beforeEach(() => {
   rummy.commits = false
   failGamesSessionRead = false
   removal.reconcileError = null
+  ludo.error = null
+  ludo.onCall = null
   removal.reconcileTeams = []
   removal.seatPresentAtReconcile = []
   removal.uno.error = null
@@ -1193,7 +1209,7 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
     setup('trivia')
     answerWithHandoff = false
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
-    // The first settle's answer was lost after it committed the finish: the retry only observes it.
+    // The finish of the same generation committed after the removal (a Start moved session_started_at): the settlement only observes it.
     afterPlayerDelete = () =>
       Object.assign(tables.games[0], {
         status: 'finished',
@@ -1209,6 +1225,25 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
       session_changed: true,
       replayed: false,
     })
+    expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
+  })
+
+  it('a settlement that COMMITS the finish but loses its response: the retry observes the finish and runs the cleanup', async () => {
+    setup('trivia')
+    answerWithHandoff = false
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
+    // The only successor is gone once the seat is deleted: the settlement has nobody to hand over to and finishes the game.
+    afterPlayerDelete = () => {
+      tables.players = tables.players.filter((p) => p.id !== OTHER_PID)
+    }
+    settleCommitThenLose = 1
+    const res = await leave()
+    expect(res.status).toBe(200)
+    // First attempt: committed the finish (finished_now), response lost. Second: only observes it.
+    expect(settleAttempts).toHaveLength(2)
+    expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: true })
+    expect(settleResults[1]).toMatchObject({ status: 'finished', finished_now: false, finished_at: FINISHED_AT })
+    expect(tables.games[0].status).toBe('finished')
     expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
   })
 
@@ -1596,8 +1631,9 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     const res = await leave()
     expect(res.status).toBe(500)
     const body = (await res.json()) as { error: string; handoff?: string }
-    // The original status and the removal's own message are kept (as `removalError`); the retry advice is not.
-    expect((body as { removalError?: string }).removalError).toBe('cleanup failed')
+    // The departure itself is confirmed (the seat is gone): the failed team repair is not reported as a failed removal, and the
+    // only thing left unresolved is the handoff, whose own message is used (no retry advice).
+    expect((body as { removalError?: string }).removalError).toBeUndefined()
     // The read-back CONFIRMS the seat is gone, so it is said to be gone (not "unknown").
     expect(body.error).toMatch(/You left the game/)
     expect(body.error).not.toMatch(/try again|retry/i)
@@ -2250,6 +2286,51 @@ describe('DELETE /api/players: an unlinked seat whose name matches several parti
     }
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     expect(tables.participants.map((r) => r.id)).toEqual(['p1', 'p2'])
+  })
+})
+
+describe('DELETE /api/players: a Codewords departure whose team repair fails', () => {
+  it('an ordinary player (no host handoff) whose seat deletion is confirmed reports left with the repair pending, not a 500', async () => {
+    setup('codewords')
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    removal.reconcileError = 'cleanup failed'
+    const res = await DELETE(
+      new NextRequest('https://x.test/api/players', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ gameCode: 'abcd', playerId: OTHER_PID, resumeToken: 'ZZZZ9999' }),
+      })
+    )
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
+    expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)
+  })
+})
+
+describe('DELETE /api/players: a per-game engine removal that reports only an error', () => {
+  it('Ludo: an error whose seat cannot be read back is "may or may not have completed", not the bare removal error', async () => {
+    setup('ludo')
+    ludo.error = 'ludo failed'
+    answerWithHandoff = false
+    ludo.onCall = () => {
+      failPlayersRead = true
+    }
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { error: string }).error).toMatch(/may or may not/i)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('Ludo: an error whose seat is confirmed still there keeps the original error', async () => {
+    setup('ludo')
+    ludo.error = 'ludo failed'
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(((await res.json()) as { error: string }).error).toBe('ludo failed')
   })
 })
 

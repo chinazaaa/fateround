@@ -359,6 +359,16 @@ select pg_temp.assert_eq('14c ambiguous name: the seat is not deleted either', (
 -- An unambiguous unlinked name still goes with the seat; an unlinked seat with NO matching participant just goes.
 select pg_temp.assert_eq('14c unambiguous unlinked name: deleted', public.remove_player_if_game_open('ST;', pg_temp.early('ST;'), p_participant_name => 'Early')->>'status', 'deleted');
 select pg_temp.assert_eq('14c ...with its one participant', (select count(*) from public.participants where game_id = 'ST;' and name = 'Early'), 0::bigint);
+-- An UNLINKED seat renamed after the caller read its name (a rename takes no games lock): the name the caller holds no longer
+-- identifies this seat, so nothing is deleted (not the seat, not the participant that happens to carry the old name).
+select pg_temp.mk('ST<', 'active');
+insert into public.participants (game_id, name) values ('ST<', 'Late');
+update public.players set name = 'Renamed' where id = pg_temp.late('ST<');
+select pg_temp.assert_eq('14c renamed seat: refused', public.remove_player_if_game_open('ST<', pg_temp.late('ST<'), p_participant_name => 'Late')->>'status', 'seat_renamed');
+select pg_temp.assert_eq('14c renamed seat: the participant with the old name is kept', (select count(*) from public.participants where game_id = 'ST<' and name = 'Late'), 1::bigint);
+select pg_temp.assert_eq('14c renamed seat: the seat is kept', (select count(*) from public.players where id = pg_temp.late('ST<')), 1::bigint);
+select pg_temp.assert_eq('14c renamed seat: with the current name it goes, with no participant', public.remove_player_if_game_open('ST<', pg_temp.late('ST<'), p_participant_name => 'Renamed')->>'status', 'deleted');
+select pg_temp.assert_eq('14c ...and the old-name participant is still kept', (select count(*) from public.participants where game_id = 'ST<' and name = 'Late'), 1::bigint);
 select pg_temp.assert_eq('14c finished: participant kept', (select count(*) from public.participants where game_id = 'STR' and name = 'Early'), 1::bigint);
 select pg_temp.assert_eq('14c finished: seat kept', (select count(*) from public.players where id = pg_temp.early('STR')), 1::bigint);
 
@@ -462,6 +472,7 @@ create temp table nf_ids as select gen_random_uuid() as linked, gen_random_uuid(
 insert into public.participants (id, game_id, name) select linked, 'STY', 'Dup' from nf_ids;
 insert into public.participants (id, game_id, name) select free, 'STY', 'Dup' from nf_ids;
 update public.players set participant_id = (select linked from nf_ids) where id = pg_temp.early('STY');
+update public.players set name = 'Dup' where id = pg_temp.late('STY');
 select pg_temp.assert_eq('8 the unlinked seat is not "ambiguous" with another seat linked participant', public.remove_player_if_game_open('STY', pg_temp.late('STY'), p_participant_name => 'Dup')->>'status', 'deleted');
 select pg_temp.assert_eq('8 ...only the unreferenced participant went', (select count(*) from public.participants where id = (select free from nf_ids)), 0::bigint);
 select pg_temp.assert_eq('8 ...the participant linked to the other seat stays', (select count(*) from public.participants where id = (select linked from nf_ids)), 1::bigint);
@@ -541,29 +552,6 @@ update public.games set host_player_id = pg_temp.late('STG') where id = 'STG';
 delete from public.players where id = pg_temp.early('STG');
 delete from public.players where id = pg_temp.late('STG');
 select pg_temp.assert_eq('26 ...nobody eligible: nothing is nominated', (pg_temp.g('STG')).pending_host_player_id, null::uuid);
-
--- 27. A spectator is never promoted to a player in a game its host ended (the insert guard's twin); every other promotion and every demotion works.
-select pg_temp.remk('STG', 'active');
-update public.players set spectator = true where id = pg_temp.early('STG');
-update public.players set spectator = false where id = pg_temp.early('STG');
-select pg_temp.assert_eq('27 a promotion in a live game works', (select spectator from public.players where id = pg_temp.early('STG')), false);
-update public.players set spectator = true where id = pg_temp.early('STG');
-update public.games set status = 'finished', result_reason = 'admin_ended', finished_at = now() where id = 'STG';
-update public.players set spectator = false where id = pg_temp.early('STG');
-select pg_temp.assert_eq('27 a promotion in a game that finished another way still works (unchanged)', (select spectator from public.players where id = pg_temp.early('STG')), false);
-update public.players set spectator = true where id = pg_temp.early('STG');
-update public.games set result_reason = 'host_ended' where id = 'STG';
-do $$ begin
-  begin
-    update public.players set spectator = false where id = pg_temp.early('STG');
-    raise exception 'FAIL 27 the promotion into a host-ended game was allowed';
-  exception when sqlstate 'P0001' then
-    if sqlerrm not like 'game_finished:%' then raise; end if;
-  end;
-end $$;
-select pg_temp.assert_eq('27 ...the spectator stays a spectator', (select spectator from public.players where id = pg_temp.early('STG')), true);
-update public.players set name = 'Renamed' where id = pg_temp.early('STG');
-
 
 -- 24. A nominee who leaves while a CURRENT host is still seated just cancels the transfer (the host is never nominated to themselves);
 -- a hostless room still gets a replacement.
@@ -652,70 +640,29 @@ select pg_temp.assert_eq('29 service_role only',
       and not has_function_privilege('authenticated', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')
       and not has_function_privilege('anon', 'public.delete_seat_if_game_open(text, uuid, boolean)', 'execute')), true);
 
--- 30. Play Again in a room its host ended: the reopen and the seat reset are ONE step (reopen_host_ended_game_for_play_again), decided
--- from the locked row. (Run as separate statements the reset's promotion of the host seat is refused by case 27's guard.)
+-- 30. The pending nominee is a HINT, re-validated where it is USED. A demotion that lands after the host seat's deletion kept the
+-- nominee (case Z of the lock test) leaves a spectator as nominee, transiently; nothing acts on it: the settlement that follows the
+-- delete replaces it with the oldest eligible player, or ends the game when nobody is eligible.
 select pg_temp.remk('STG', 'active');
-update public.games set status = 'finished', result_reason = 'host_ended', finished_at = now(), sessions_played = 3, session_started_at = now(), current_round_number = 4 where id = 'STG';
--- separate statements: the reset's second step trips the guard (this is the failure the function exists to prevent)
-update public.players set spectator = true where game_id = 'STG' and is_bot = false;
-do $$ begin
-  begin
-    update public.players set spectator = false where id = pg_temp.early('STG');
-    raise exception 'FAIL 30 the unfenced promotion was allowed';
-  exception when sqlstate 'P0001' then null;
-  end;
-end $$;
-update public.games set status = 'waiting' where id = 'STG';
-update public.players set spectator = false where game_id = 'STG' and is_bot = false;
-update public.games set status = 'finished' where id = 'STG';
--- a stale generation changes nothing
-select pg_temp.assert_eq('30 stale generation', public.reopen_host_ended_game_for_play_again('STG', 2, array[pg_temp.early('STG')])->>'status', 'session_changed');
-select pg_temp.assert_eq('30 ...still finished', (pg_temp.g('STG')).status || '/' || (pg_temp.g('STG')).result_reason, 'finished/host_ended');
-select pg_temp.assert_eq('30 ...seats untouched', (select count(*) from public.players where game_id = 'STG' and spectator = false), 3::bigint);
-select pg_temp.assert_eq('30 unknown game', public.reopen_host_ended_game_for_play_again('NOPE', 3, '{}')->>'status', 'game_missing');
--- a failure partway (here: a promotion that raises) rolls the reopen back with it: never "finished + everybody a spectator"
-create function pg_temp.boom() returns trigger language plpgsql as $$ begin raise exception 'boom'; end $$;
-create trigger boom before update of spectator on public.players for each row when (new.spectator = false) execute function pg_temp.boom();
-do $$ begin
-  begin
-    perform public.reopen_host_ended_game_for_play_again('STG', 3, array[pg_temp.early('STG')]);
-    raise exception 'FAIL 30 the failing promotion was swallowed';
-  exception when others then
-    if sqlerrm <> 'boom' then raise; end if;
-  end;
-end $$;
-drop trigger boom on public.players;
-select pg_temp.assert_eq('30 atomic: still finished after the failure', (pg_temp.g('STG')).status || '/' || (pg_temp.g('STG')).result_reason, 'finished/host_ended');
-select pg_temp.assert_eq('30 atomic: no seat was demoted', (select count(*) from public.players where game_id = 'STG' and spectator = true), 0::bigint);
--- the real reopen
-select pg_temp.assert_eq('30 reopened', public.reopen_host_ended_game_for_play_again('STG', 3, array[pg_temp.early('STG')])->>'status', 'reopened');
-select pg_temp.assert_eq('30 ...waiting, markers cleared, next generation',
-  (pg_temp.g('STG')).status || '/' || coalesce((pg_temp.g('STG')).result_reason, '-') || '/' || coalesce((pg_temp.g('STG')).finished_at::text, '-') || '/' || coalesce((pg_temp.g('STG')).session_started_at::text, '-') || '/' || (pg_temp.g('STG')).current_round_number || '/' || (pg_temp.g('STG')).sessions_played,
-  'waiting/-/-/-/0/4');
-select pg_temp.assert_eq('30 ...the kept seat plays, the other human spectates, the bot is untouched',
-  (select string_agg(name || ':' || spectator, ',' order by name) from public.players where game_id = 'STG'), 'Bot:false,Early:false,Late:true');
--- a replay of the same call (the generation moved on) and a room that is not host-ended change nothing
-select pg_temp.assert_eq('30 repeat is stale', public.reopen_host_ended_game_for_play_again('STG', 3, array[pg_temp.early('STG')])->>'status', 'session_changed');
-select pg_temp.assert_eq('30 not host-ended', public.reopen_host_ended_game_for_play_again('STG', 4, array[pg_temp.early('STG')])->>'status', 'not_host_ended');
-update public.games set status = 'finished', result_reason = 'admin_ended', finished_at = now() where id = 'STG';
-select pg_temp.assert_eq('30 finished another way', public.reopen_host_ended_game_for_play_again('STG', 4, '{}')->>'status', 'not_host_ended');
-select pg_temp.assert_eq('30 ...nothing changed', (pg_temp.g('STG')).status || '/' || (pg_temp.g('STG')).sessions_played, 'finished/4');
--- an eliminated seat is never promoted; an out-of-band promotion into a re-ended room is still refused afterwards
-update public.games set status = 'finished', result_reason = 'host_ended' where id = 'STG';
-update public.players set is_eliminated = true where id = pg_temp.early('STG');
-select pg_temp.assert_eq('30 eliminated keep seat', public.reopen_host_ended_game_for_play_again('STG', 4, array[pg_temp.early('STG')])->>'status', 'reopened');
-select pg_temp.assert_eq('30 ...stays a spectator', (select spectator from public.players where id = pg_temp.early('STG')), true);
-update public.games set status = 'finished', result_reason = 'host_ended' where id = 'STG';
-do $$ begin
-  begin
-    update public.players set spectator = false where id = pg_temp.late('STG');
-    raise exception 'FAIL 30 an out-of-band promotion into a host-ended room was allowed';
-  exception when sqlstate 'P0001' then null;
-  end;
-end $$;
-select pg_temp.assert_eq('30 service_role only',
-  (select has_function_privilege('service_role', 'public.reopen_host_ended_game_for_play_again(text, integer, uuid[])', 'execute')
-      and not has_function_privilege('authenticated', 'public.reopen_host_ended_game_for_play_again(text, integer, uuid[])', 'execute')
-      and not has_function_privilege('anon', 'public.reopen_host_ended_game_for_play_again(text, integer, uuid[])', 'execute')), true);
+select pg_temp.mk_third('STG') as third30 \gset
+update public.games set host_player_id = pg_temp.late('STG'), pending_host_player_id = pg_temp.early('STG'), pending_host_nominated_at = now() where id = 'STG';
+delete from public.players where id = pg_temp.late('STG');
+update public.players set spectator = true where id = pg_temp.early('STG');
+select pg_temp.assert_eq('30 the stale nomination of a spectator may exist for a moment', (pg_temp.g('STG')).pending_host_player_id, pg_temp.early('STG'));
+select pg_temp.assert_eq('30 ...use-time revalidation (settle_host_leave) replaces it', pg_temp.settle('STG')->>'status', 'nominated');
+select pg_temp.assert_eq('30 ...with the eligible player', (pg_temp.g('STG')).pending_host_player_id, :'third30'::uuid);
+-- the same with nobody else eligible: the settlement finishes the game instead of leaving a spectator nominated
+select pg_temp.remk('STG', 'active');
+update public.games set host_player_id = pg_temp.late('STG'), pending_host_player_id = pg_temp.early('STG'), pending_host_nominated_at = now() where id = 'STG';
+delete from public.players where id = pg_temp.late('STG');
+update public.players set spectator = true where id = pg_temp.early('STG');
+select pg_temp.assert_eq('30 no eligible player: the settlement ends the game', pg_temp.settle('STG')->>'status', 'finished');
+select pg_temp.assert_eq('30 ...and clears the nomination', (pg_temp.g('STG')).pending_host_player_id, null::uuid);
+-- the stale nominee's own seat removal never re-nominates it and never lands on it as the successor
+select pg_temp.remk('STG', 'active');
+select pg_temp.mk_third('STG') as third30b \gset
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STG'), pending_host_nominated_at = now() where id = 'STG';
+update public.players set spectator = true where id = pg_temp.early('STG');
+select pg_temp.assert_eq('30 the election never picks the stale nominee', public.lock_host_successor('STG', pg_temp.late('STG')), :'third30b'::uuid);
 
 rollback;

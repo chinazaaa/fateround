@@ -16,19 +16,19 @@ const ALLOWED: Record<string, Record<string, number>> = {
   end_game_if_host_alone: { 'src/app/api/players/route.ts': 1 },
   remove_player_if_game_open: { 'src/lib/codewords.ts': 1 },
   delete_seat_if_game_open: { 'src/lib/seat-removal.ts': 1 },
-  reopen_host_ended_game_for_play_again: { 'src/app/api/games/[code]/play-again/route.ts': 1 },
 }
 
 /**
- * The number of `<expr>.rpc('fn', …)` call expressions in `source`, found with the TypeScript parser, so formatting does not
- * matter (a comment or line break between the parts of the call is still one call; the text of a comment or a string that
- * merely contains `.rpc('fn')` is not a call). The name must be a string literal (a template without substitutions counts).
+ * The number of `<expr>.rpc('fn', …)` call expressions per function name in `source`, found with the TypeScript parser, so formatting
+ * does not matter (a comment or line break between the parts of the call is still one call; the text of a comment or a string that
+ * merely contains `.rpc('fn')` is not a call) and an escaped literal (`'delete_seat_if_game_\u006fpen'`) counts under its DECODED
+ * name. Every file is parsed (no text prefilter: an escape hides the name from a text search), with the grammar its extension
+ * selects (a `.ts` file must not be read as TSX: `<T>x` is a type assertion there). The name must be a string literal (a template
+ * without substitutions counts).
  */
-function countRpcCalls(source: string, fn: string, fileName = 'x.tsx'): number {
-  // The function name has to appear in the text for the file to hold such a call: skip the parse for every other file.
-  if (!source.includes(fn)) return 0
-  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
-  let count = 0
+function rpcCallCounts(source: string, fileName = 'x.ts'): Record<string, number> {
+  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true)
+  const counts: Record<string, number> = {}
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
       const callee = node.expression
@@ -38,13 +38,16 @@ function countRpcCalls(source: string, fn: string, fileName = 'x.tsx'): number {
           ts.isStringLiteralLike(callee.argumentExpression) &&
           callee.argumentExpression.text === 'rpc')
       const first = node.arguments[0]
-      if (isRpc && first && ts.isStringLiteralLike(first) && first.text === fn) count++
+      if (isRpc && first && ts.isStringLiteralLike(first)) counts[first.text] = (counts[first.text] ?? 0) + 1
     }
     ts.forEachChild(node, visit)
   }
   visit(sf)
-  return count
+  return counts
 }
+
+const countRpcCalls = (source: string, fn: string, fileName = 'x.ts'): number =>
+  rpcCallCounts(source, fileName)[fn] ?? 0
 
 // Not source: dependencies and build output (a mobile or package install can carry thousands of files).
 const SKIPPED_DIRS = new Set(['node_modules', 'dist', 'build', '.next', '.expo', 'ios', 'android', 'coverage'])
@@ -83,6 +86,13 @@ describe('the RPC call matcher', () => {
   ])('does not count %j', (src) => {
     expect(countRpcCalls(src, 'f')).toBe(0)
   })
+  it('counts an escaped literal under its decoded name', () => {
+    expect(countRpcCalls(`client.rpc('delete_seat_if_game_\\u006fpen', args)`, 'delete_seat_if_game_open')).toBe(1)
+  })
+  it('reads a .ts file as TypeScript, not TSX (a type assertion does not swallow the next call)', () => {
+    const src = `const typed = <Client>client\ntyped.rpc('f')`
+    expect(countRpcCalls(src, 'f', 'x.ts')).toBe(1)
+  })
   it('counts every call', () => {
     expect(countRpcCalls(`a.rpc('f'); b.rpc('f'); c.rpc('g')`, 'f')).toBe(2)
   })
@@ -96,12 +106,15 @@ describe('service-role-only database functions', () => {
     return statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? sourceFiles(dir) : []
   })
 
+  // Each file is parsed once; the counts are looked up per audited function below.
+  const parsed = files.map((f) => ({
+    path: relative(process.cwd(), f).split(sep).join('/'),
+    counts: rpcCallCounts(readFileSync(f, 'utf8'), f),
+  }))
+
   it.each(Object.entries(ALLOWED))('%s is called only from the audited call sites', (fn, allowed) => {
     const callers: Record<string, number> = {}
-    for (const f of files) {
-      const count = countRpcCalls(readFileSync(f, 'utf8'), fn, f)
-      if (count > 0) callers[relative(process.cwd(), f).split(sep).join('/')] = count
-    }
+    for (const { path, counts } of parsed) if ((counts[fn] ?? 0) > 0) callers[path] = counts[fn]
     expect(callers).toEqual(allowed)
   })
 })

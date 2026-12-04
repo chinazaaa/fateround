@@ -751,6 +751,8 @@ export async function removePlayerIfGameOpen(
       participantAmbiguous: true,
     }
   }
+  // The seat was renamed after the caller read its name: nothing was deleted; the leave can simply be repeated.
+  if (status === 'seat_renamed') return { error: SEAT_RENAMED_MESSAGE, gameFinished: false }
   if (status === 'session_changed') return { error: null, gameFinished: false, sessionChanged: true }
   return {
     error: null,
@@ -760,6 +762,9 @@ export async function removePlayerIfGameOpen(
     ...(status === 'host_ended' && answer?.finished_at ? { hostEnded: { finishedAt: answer.finished_at } } : {}),
   }
 }
+
+export const SEAT_RENAMED_MESSAGE =
+  'The seat was renamed while it was being removed, so nothing was removed — try again'
 
 export const PARTICIPANT_AMBIGUOUS_MESSAGE =
   "More than one participant has this seat's name, so the removal cannot tell which one belongs to it — the host should rename or remove the duplicate participant (or restore the seat's link), then try again"
