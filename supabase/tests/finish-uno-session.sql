@@ -730,7 +730,7 @@ begin
   update public.uno_sessions set turn_deadline_at = now() - interval '1 hour' where game_id = 'GXW2';
   v_dead := (pg_temp.sess('GXW2')).turn_deadline_at;
   execute 'create trigger t_log_uno_session_update after update on public.uno_sessions for each row when (new.game_id = ''GXW2'') execute function public.t_log_uno_session_update()';
-  perform pg_temp.assert_eq('6wn move applies', public.apply_uno_move('GXW2', v_v,
+  perform pg_temp.assert_eq('6wn move applies', public.apply_uno_move('GXW2', (pg_temp.sess('GXW2')).updated_at,
     jsonb_build_object('current_turn_index', 1, 'status_message', 'x'), '[]'::jsonb, null, true)->>'status', 'applied');
   perform pg_temp.assert_eq('6wn one session row version', (select count(*)::int from public.t_uno_session_updates), 1);
   perform pg_temp.assert_eq('6wn that version has the new turn and a fresh deadline',

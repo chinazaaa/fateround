@@ -1485,9 +1485,17 @@ function seriesAward(
   hands: UnoPlayerHand[],
   eliminatedCount: number,
   // The committed seating the finish acts on (the session, with the finish's own patch applied).
-  seating: { turn_order?: string[] | null; left_player_ids?: string[] | null }
+  seating: { turn_order?: string[] | null; left_player_ids?: string[] | null; finish_order?: string[] | null }
 ): { winner_id: string; points: number } | null {
   if (!winnerId) return null
+  // The award needs a seat that still has a hand row (finish_uno_session rejects a series winner without one, which would
+  // fail the whole finish and every retry of it). The first finisher may have left after going out: the award then goes
+  // to the next seat that went out and is still seated, and with none the round ends without series points.
+  if (!hands.some((h) => h.player_id === winnerId)) {
+    const heir = (seating.finish_order ?? []).find((id) => hands.some((h) => h.player_id === id))
+    if (!heir) return null
+    winnerId = heir
+  }
   // Only seats still in the round pay out (Team-Up leavers stay in turn_order and are excluded through left_player_ids).
   const order = seating.turn_order ?? []
   const left = new Set(seating.left_player_ids ?? [])

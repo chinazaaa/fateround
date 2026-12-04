@@ -180,6 +180,10 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     if (!tables.uno_player_hands.some((r) => r.game_id === gameId && r.player_id === w.player_id))
       return { status: 'invalid', reason: 'hand_write', games_flipped: false }
   }
+  // like the function: a series winner must still have a hand row, or the whole finish is rejected
+  const awardTo = (args.p_series as { winner_id?: string } | null | undefined)?.winner_id
+  if (awardTo && !tables.uno_player_hands.some((r) => r.game_id === gameId && r.player_id === awardTo))
+    return { status: 'invalid', reason: 'series', games_flipped: false }
   Object.assign(session, args.p_session_patch as Row, { phase: 'finished', turn_deadline_at: null })
   session.updated_at = `${String(args.p_expected_updated_at)}+finished`
   for (const w of args.p_hand_writes as Row[]) {
@@ -2219,15 +2223,38 @@ describe('review round fixes (6189954766): a knockout that does not end the roun
     expect(allIds(t)).toEqual(before)
   })
 
-  it('a knockout that leaves a pending UNO call on the knocked-out seat clears the call', async () => {
+  it("a knockout keeps the survivor's pending UNO call (the swap leaves A with B's single card)", async () => {
     const t = base({ uno_zero_seven: true })
     t.uno_sessions[0].phase = 'swap_target'
     t.uno_sessions[0].last_play_player_id = 'A'
     t.uno_player_hands[0].cards = many('a', 25)
     t.uno_player_hands[1].cards = [num('B1', 'blue', 9)]
     expect(await processUnoSwap(makeDb(t).supabase, 'G', 'A', 'B')).toEqual({})
-    // A now holds B1 alone: A owes the call, B (knocked out) does not
+    // A now holds B1 alone and owes the call: the survivor keeps it while B (knocked out) owes none
     expect(t.uno_sessions[0].uno_pending_player).toBe('A')
     expectLiveTurn(t, ['B'])
+  })
+  it('the round still finishes when the first player out has left: the award goes to the next finisher still seated', async () => {
+    const t = going()
+    Object.assign(t.uno_sessions[0], {
+      turn_order: ['A', 'B', 'C', 'D'],
+      current_turn_index: 2,
+      finish_order: ['A', 'B'],
+      draw_pile: [num('p1', 'green', 1)],
+      discard_pile: [],
+    })
+    // A went out first and then left (the hand row is gone, the placement stays); B went out second
+    t.uno_player_hands = t.uno_player_hands.filter((h) => h.player_id !== 'A')
+    t.uno_player_hands[0].cards = []
+    t.uno_player_hands[1].cards = [num('C1', 'red', 4)]
+    t.uno_player_hands[2].cards = [num('D1', 'blue', 6), num('D2', 'blue', 7)]
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoPlay(db.supabase, 'G', 'C', 'C1')).toEqual({})
+    const [call] = finishCalls(rec)
+    expect(call.args.p_session_patch).toMatchObject({ winner_player_id: 'A' })
+    expect(call.args.p_series).toEqual({ winner_id: 'B', points: 13 })
+    expect(t.uno_sessions[0].phase).toBe('finished')
+    expect(t.games[0].uno_series_scores).toEqual({ B: 13 })
   })
 })

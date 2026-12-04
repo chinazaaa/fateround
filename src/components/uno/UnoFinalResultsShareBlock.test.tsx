@@ -76,7 +76,8 @@ describe('UnoFinalResultsShareBlock winners follow the effective Team-Up rule', 
     expect(share).toHaveBeenLastCalledWith(expect.objectContaining({ whotWinnerName: 'Player A' }))
     // individual standings: the winner's own seat is first and the second seat is not grouped into the winner
     const standings = (share.mock.lastCall![0] as { whotStandings: { playerId: string }[] }).whotStandings
-    expect(standings[0].playerId).toBe('A')
+    // A went out; D holds nothing, C 4 and B 9. Team-Up pairing would rank C (A's teammate) ahead of D.
+    expect(standings.map((r) => r.playerId)).toEqual(['A', 'D', 'C', 'B'])
   })
 
   it('a finished round with every seat knocked out names no winner (no rank-1 fallback)', () => {
