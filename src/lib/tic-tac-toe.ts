@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
-import { deleteSeatIfGameOpen, finishGameAndDeleteSeat } from '@/lib/seat-removal'
+import { deleteSeatIfGameOpen, type SeatDeleteResult } from '@/lib/seat-removal'
 import { markGameFinished } from '@/lib/game-finish'
 import type { TicTacToeBoardResult, TicTacToeMark, TicTacToeSession } from '@/types'
 import { TIC_TAC_TOE_DEFAULT_MAX_PLAYERS, TIC_TAC_TOE_MAX_PLAYERS, TIC_TAC_TOE_MIN_PLAYERS } from '@/lib/player-limits'
@@ -363,7 +363,7 @@ export async function removeTicTacToePlayer(
   gameId: string,
   playerId: string,
   playerName?: string
-): Promise<{ error: string | null; gameFinished?: true }> {
+): Promise<SeatDeleteResult> {
   const { data: sessionRaw } = await supabase
     .from('tic_tac_toe_sessions')
     .select('*')
@@ -396,10 +396,11 @@ export async function removeTicTacToePlayer(
       .eq('game_id', gameId)
     if (sessionError) return { error: internalErrorMessage('tic-tac-toe', sessionError) }
 
-    return finishGameAndDeleteSeat(supabase, gameId, playerId)
+    await markGameFinished(supabase, gameId)
+    const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
+    return { error: error?.message ?? null }
   }
 
   // Already finished, still in the lobby, or not one of the seated players — just drop the row.
-  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
-  return removal
+  return deleteSeatIfGameOpen(supabase, gameId, playerId)
 }

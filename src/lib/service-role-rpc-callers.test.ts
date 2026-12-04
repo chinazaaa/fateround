@@ -16,7 +16,6 @@ const ALLOWED: Record<string, Record<string, number>> = {
   end_game_if_host_alone: { 'src/app/api/players/route.ts': 1 },
   remove_player_if_game_open: { 'src/lib/codewords.ts': 1 },
   delete_seat_if_game_open: { 'src/lib/seat-removal.ts': 1 },
-  leave_seat_with_session: { 'src/lib/seat-removal.ts': 1 },
   claim_host_transfer: { 'src/app/api/games/[code]/claim-host/route.ts': 1 },
 }
 

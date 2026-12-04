@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import ts from 'typescript'
 
 /**
  * Guard: a finished game's roster is immutable.
@@ -26,6 +27,46 @@ const deleteHandler = (() => {
   const start = ROUTE.indexOf('export async function DELETE(')
   expect(start, 'DELETE handler not found').toBeGreaterThan(-1)
   return ROUTE.slice(start)
+})()
+
+/**
+ * The call expressions of the DELETE handler's source (the handler and what follows it in the file), found with the TypeScript parser, so
+ * a comment or a string that merely contains a call's text is not a call and the quote style of a literal does not matter.
+ */
+const deleteCalls = (() => {
+  const offset = ROUTE.indexOf('export async function DELETE(')
+  const file = ts.createSourceFile('route.ts', ROUTE, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const calls: ts.CallExpression[] = []
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && node.getStart(file) >= offset) calls.push(node)
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  return {
+    /** Start offsets of calls to the plain function `name(...)`. */
+    named: (name: string) =>
+      calls.filter((c) => ts.isIdentifier(c.expression) && c.expression.text === name).map((c) => c.getStart(file)),
+    /** Whether some chain `<...>.from('players')<...>.delete()` is called (a direct, unguarded seat delete). */
+    directPlayersDelete: () =>
+      calls.some((c) => {
+        if (!ts.isPropertyAccessExpression(c.expression) || c.expression.name.text !== 'delete') return false
+        let e: ts.Expression = c.expression.expression
+        for (;;) {
+          if (ts.isCallExpression(e)) {
+            if (
+              ts.isPropertyAccessExpression(e.expression) &&
+              e.expression.name.text === 'from' &&
+              e.arguments[0] &&
+              ts.isStringLiteralLike(e.arguments[0]) &&
+              e.arguments[0].text === 'players'
+            )
+              return true
+            e = e.expression
+          } else if (ts.isPropertyAccessExpression(e)) e = e.expression
+          else return false
+        }
+      }),
+  }
 })()
 
 describe('removal from a finished game', () => {
@@ -57,10 +98,13 @@ describe('removal from a finished game', () => {
 
   it('runs before the generic delete too', () => {
     const guardAt = deleteHandler.search(/status === 'finished'/)
-    // The generic removal is the conditional `remove_player_if_game_open` (it re-checks the status under a lock).
-    const genericDelete = deleteHandler.search(/removePlayerIfGameOpen\(/)
-    expect(genericDelete).toBeGreaterThan(guardAt)
-    expect(deleteHandler).not.toMatch(/from\('players'\)\s*\.delete\(\)/)
+    // The generic removal is the conditional `remove_player_if_game_open` (it re-checks the status under a lock): a real call, after
+    // the finish check, and never a direct delete of the seat (whatever the quote style of the table name).
+    const guarded = deleteCalls.named('removePlayerIfGameOpen')
+    expect(guarded.length, 'expected a removePlayerIfGameOpen call').toBeGreaterThan(0)
+    const offset = ROUTE.indexOf('export async function DELETE(')
+    for (const at of guarded) expect(at - offset).toBeGreaterThan(guardAt)
+    expect(deleteCalls.directPlayersDelete()).toBe(false)
   })
 
   it("unsubscribes the leaver from this game's pushes", () => {

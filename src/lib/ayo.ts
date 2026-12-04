@@ -1,5 +1,5 @@
 import { internalErrorMessage } from '@/lib/api-errors'
-import { deleteSeatIfGameOpen, finishGameAndDeleteSeat } from '@/lib/seat-removal'
+import { deleteSeatIfGameOpen, type SeatDeleteResult } from '@/lib/seat-removal'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { markGameFinished } from '@/lib/game-finish'
 import type { AyoSession, AyoSide, AyoStats, AyoVariant } from '@/types'
@@ -1192,7 +1192,7 @@ export async function removeAyoPlayer(
   gameId: string,
   playerId: string,
   playerName?: string
-): Promise<{ error: string | null; gameFinished?: true }> {
+): Promise<SeatDeleteResult> {
   const { data: sessionRaw } = await supabase.from('ayo_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as AyoSession | null
 
@@ -1223,9 +1223,10 @@ export async function removeAyoPlayer(
       .eq('game_id', gameId)
     if (sessionError) return { error: internalErrorMessage('ayo', sessionError) }
 
-    return finishGameAndDeleteSeat(supabase, gameId, playerId)
+    await markGameFinished(supabase, gameId)
+    const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
+    return { error: error?.message ?? null }
   }
 
-  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, { requireOpen: true })
-  return removal
+  return deleteSeatIfGameOpen(supabase, gameId, playerId)
 }

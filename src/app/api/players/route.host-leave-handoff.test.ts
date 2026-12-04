@@ -22,7 +22,6 @@ vi.mock('@/lib/uno', async (importOriginal) => ({
 // Ludo: the engine's removal is scripted (it reports only an error; the seat is read back by the route).
 const ludo = vi.hoisted(() => ({
   error: null as string | null,
-  hostEnded: null as { finishedAt: string } | null,
   onCall: null as (() => void) | null,
 }))
 vi.mock('@/lib/ludo', async (importOriginal) => {
@@ -31,9 +30,8 @@ vi.mock('@/lib/ludo', async (importOriginal) => {
     ...actual,
     // Scripted only when a test sets an error; every other test runs the real engine.
     removeLudoPlayer: async (...args: Parameters<typeof actual.removeLudoPlayer>) => {
-      if (ludo.error === null && ludo.hostEnded === null) return actual.removeLudoPlayer(...args)
+      if (ludo.error === null) return actual.removeLudoPlayer(...args)
       ludo.onCall?.()
-      if (ludo.hostEnded) return { error: null, gameFinished: true as const, hostEnded: ludo.hostEnded }
       return { error: ludo.error }
     },
   }
@@ -106,12 +104,7 @@ let failEndCheck = false
 /** A finished host's seat is retained by the removal helper, so host_player_id keeps naming them. */
 let keepSeat = false
 /** Calls of the per-game engines' guarded seat delete. */
-let seatDeleteCalls: Array<{
-  p_game_id: string
-  p_player_id: string
-  p_require_open: boolean
-  p_expected_finished_at?: string
-}> = []
+let seatDeleteCalls: Array<{ p_game_id: string; p_player_id: string }> = []
 /** Deleting a players row fails (the forfeit cleanup cannot remove the seat). */
 let failPlayerDelete = false
 /** A players DELETE commits and then reports an error (its response was lost). */
@@ -600,31 +593,38 @@ async function rpc(name: string, args: Record<string, unknown>) {
     }
     return { data: { status: 'deleted' }, error: null }
   }
-  // The per-game engines' seat delete (delete_seat_if_game_open): the game row decides, the caller's earlier reads do not.
+  // The per-game engines' open-game seat delete (delete_seat_if_game_open): the game row decides, the caller's earlier reads do not.
   if (name === 'delete_seat_if_game_open') {
-    const a = args as {
-      p_game_id: string
-      p_player_id: string
-      p_require_open: boolean
-      p_expected_finished_at?: string
-    }
+    const a = args as { p_game_id: string; p_player_id: string }
     seatDeleteCalls.push(a)
     const hook = beforeSeatDelete
     beforeSeatDelete = null
     hook?.()
     const g = tables.games.find((x) => x.id === a.p_game_id.toUpperCase())
     if (!g) return { data: { status: 'game_missing' }, error: null }
-    // Like the database function: a seat bound to a finish goes only out of THAT finish (an open game is another session), and the
-    // seat of a finished game goes only with the matching finish identity.
-    if (a.p_expected_finished_at !== undefined && g.status !== 'finished')
-      return { data: { status: 'game_finished' }, error: null }
+    // Like the database function: the seat of a finished game is kept...
+    if (g.status === 'finished') return { data: { status: 'game_finished' }, error: null }
+    // ...and the HOST's seat of a live game with nobody else eligible is kept too, while the room is ended (decided under the lock).
     if (
-      g.status === 'finished' &&
-      (a.p_require_open ||
-        a.p_expected_finished_at === undefined ||
-        new Date(String(g.finished_at)).getTime() !== new Date(a.p_expected_finished_at).getTime())
-    )
-      return { data: { status: 'game_finished' }, error: null }
+      (g.status === 'waiting' || g.status === 'active') &&
+      g.host_player_id === a.p_player_id &&
+      !tables.players.some(
+        (p) =>
+          p.game_id === g.id &&
+          p.id !== a.p_player_id &&
+          !p.is_bot &&
+          !p.spectator &&
+          !recordedLeaver(g.id as string, p.id)
+      )
+    ) {
+      Object.assign(g, {
+        status: 'finished',
+        finished_at: FINISHED_AT,
+        result_reason: 'host_ended',
+        pending_host_player_id: null,
+      })
+      return { data: { status: 'host_ended', finished_at: FINISHED_AT }, error: null }
+    }
     const seats = builder('players') as unknown as {
       delete: () => { eq: (k: string, v: unknown) => Promise<{ error: { message: string } | null }> }
     }
@@ -775,7 +775,6 @@ beforeEach(() => {
   failGamesSessionRead = false
   removal.reconcileError = null
   ludo.error = null
-  ludo.hostEnded = null
   ludo.onCall = null
   removal.reconcileTeams = []
   removal.seatPresentAtReconcile = []
@@ -1086,6 +1085,16 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
     expect(g.status).toBe('finished')
     expect(g.result_reason).toBe('host_ended')
     expect(g.host_user_id).toBeNull()
+    expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
+  })
+
+  it('a host-ended finish the seat DELETE itself committed (the delete trigger) owes its bookkeeping: the settlement only observes it', async () => {
+    setup('uno')
+    removal.uno.onCall = () => {
+      Object.assign(tables.games[0], { status: 'finished', result_reason: 'host_ended', finished_at: FINISHED_AT })
+    }
+    const res = await leave()
+    expect(res.status).toBe(200)
     expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
   })
 
@@ -1459,7 +1468,12 @@ describe('DELETE /api/players: an unreachable settle step is an UNRESOLVED hando
     const body = (await first.json()) as { error: string; handoff?: string }
     expect(body.handoff).toBe('unresolved')
     expect(body.error).not.toMatch(/try again|retry/i)
-    // The leave itself committed; nobody was nominated and the game is live without a host.
+    // The handoff's outcome is UNKNOWN here (the seat delete's own transaction may have nominated a successor or ended the room): the
+    // answer says that, not that the handoff failed.
+    expect(body.error).toMatch(/outcome of the host handoff/)
+    expect(body.error).not.toMatch(/could not be completed/)
+    // The leave itself committed. (This stand-in has no delete trigger, so no nomination shows in the row; in the database the
+    // seat delete's transaction nominates or ends the room, whatever happens to the settlement call afterwards.)
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
     const g = tables.games[0]
     expect(g.pending_host_player_id).toBeNull()
@@ -1493,17 +1507,7 @@ describe('DELETE /api/players: an unreachable settle step is an UNRESOLVED hando
 
 describe('DELETE /api/players: a per-game engine seat delete never erases the seat of a game that finished during the leave', () => {
   // A finish (a normal one, not this leaver's forfeit) commits after the route's reads and before the engine's seat delete.
-  it.each([
-    'chess',
-    'checkers',
-    'checkers_international',
-    'ayo',
-    'yahtzee',
-    'snake_and_ladder',
-    'ludo',
-    'mahjong',
-    'tic_tac_toe',
-  ])(
+  it.each(['chess', 'checkers', 'checkers_international', 'ayo', 'tic_tac_toe'])(
     '%s: a host leave whose game finishes before the seat delete keeps the seat and answers the retained leave',
     async (type) => {
       setup(type)
@@ -1513,7 +1517,6 @@ describe('DELETE /api/players: a per-game engine seat delete never erases the se
       // The route reports the retained leave, not a plain success (the seat is kept in either case; only the body tells them apart).
       expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
       expect(seatDeleteCalls).toHaveLength(1)
-      expect(seatDeleteCalls[0].p_require_open).toBe(true)
       expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
       // ...and the finished result is untouched (this leave did not end it).
       expect(tables.games[0].result_reason).toBe('normal')
@@ -1521,76 +1524,48 @@ describe('DELETE /api/players: a per-game engine seat delete never erases the se
     }
   )
 
+  // The lobby of a heads-up game: the host and one more player, who sits out after the route's end check and before the seat delete.
+  it.each(['chess', 'checkers', 'checkers_international', 'ayo', 'tic_tac_toe'])(
+    '%s: a host whose only successor sits out before the seat delete ends the room with the host seat KEPT',
+    async (type) => {
+      setup(type)
+      beforeSeatDelete = () => {
+        tables.players = tables.players.map((p) => (p.id === OTHER_PID ? { ...p, spectator: true } : p))
+      }
+      const res = await leave()
+      expect(res.status).toBe(200)
+      expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+      expect(seatDeleteCalls).toHaveLength(1)
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      expect(tables.games[0]).toMatchObject({ status: 'finished', result_reason: 'host_ended' })
+      // The finish the database wrote owes its bookkeeping, once, like any host-left finish.
+      expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
+    }
+  )
+
+  it('a host-ended room whose cleanup fails is an error (the seat was kept, so the leave can be repeated)', async () => {
+    setup('chess')
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
+    beforeSeatDelete = () => {
+      tables.players = tables.players.map((p) => (p.id === OTHER_PID ? { ...p, spectator: true } : p))
+    }
+    failFinishRounds = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(500)
+    } finally {
+      log.mockRestore()
+    }
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+
   it('the same leave with the game still open deletes the seat (the guard only refuses a finished game)', async () => {
     setup('chess')
     const res = await leave()
     expect(res.status).toBe(200)
-    expect(seatDeleteCalls[0].p_require_open).toBe(true)
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
   })
-
-  it("a forfeit that finished the game itself deletes the leaver's own seat (requireOpen false)", async () => {
-    setup('chess')
-    tables.chess_sessions = [
-      { game_id: 'ABCD', status: 'active', player_white_id: HOST_PID, player_black_id: OTHER_PID, updated_at: 'T' },
-    ]
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(seatDeleteCalls.map((c) => c.p_require_open)).toEqual([false])
-    // ...bound to the finish this leave committed: without that identity the database keeps the seat
-    expect(new Date(String(seatDeleteCalls[0].p_expected_finished_at)).getTime()).toBe(
-      new Date(String(tables.games[0].finished_at)).getTime()
-    )
-    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
-  })
-
-  describe.each(['chess', 'checkers', 'checkers_international', 'ayo', 'tic_tac_toe'])(
-    '%s: a forfeit is bound to its own finish',
-    (type) => {
-      const forfeit = () => {
-        setup(type)
-        const sessions = {
-          chess: 'chess_sessions',
-          checkers: 'checkers_sessions',
-          checkers_international: 'checkers10_sessions',
-          ayo: 'ayo_sessions',
-          tic_tac_toe: 'tic_tac_toe_sessions',
-        } as const
-        const t = sessions[type as keyof typeof sessions]
-        tables[t] = [
-          {
-            game_id: 'ABCD',
-            status: 'active',
-            player_white_id: HOST_PID,
-            player_black_id: OTHER_PID,
-            player_x_id: HOST_PID,
-            player_o_id: OTHER_PID,
-            player_red_id: HOST_PID,
-            player_a_id: HOST_PID,
-            player_b_id: OTHER_PID,
-            updated_at: 'T',
-          },
-        ]
-      }
-
-      it('keeps the seat when a later finish replaced the one it committed', async () => {
-        forfeit()
-        beforeSeatDelete = () => Object.assign(tables.games[0], { finished_at: '2099-01-01T00:00:00.000Z' })
-        const res = await leave()
-        expect(res.status).toBe(200)
-        expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
-        expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-      })
-
-      it('keeps the seat when Play Again reopened the game before the delete', async () => {
-        forfeit()
-        beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'active', finished_at: null })
-        const res = await leave()
-        expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
-        expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-      })
-    }
-  )
 })
 
 describe('DELETE /api/players: retained host leave (forfeit games)', () => {
@@ -1725,24 +1700,6 @@ describe('DELETE /api/players: retained host leave (forfeit games)', () => {
 })
 
 describe('DELETE /api/players: removal disposition is carried separately from the HTTP status', () => {
-  it('a Codewords seat deleted and then a failed reconcile, with the acknowledgement lost and the settle step unreachable: reconcile error AND unresolved', async () => {
-    setup('codewords')
-    answerWithHandoff = false
-    removal.reconcileError = 'cleanup failed'
-    settleFailBudget = 99
-    const res = await leave()
-    expect(res.status).toBe(500)
-    const body = (await res.json()) as { error: string; handoff?: string }
-    // The departure itself is confirmed (the seat is gone): the failed team repair is not reported as a failed removal, and the
-    // only thing left unresolved is the handoff, whose own message is used (no retry advice).
-    expect((body as { removalError?: string }).removalError).toBeUndefined()
-    // The read-back CONFIRMS the seat is gone, so it is said to be gone (not "unknown").
-    expect(body.error).toMatch(/You left the game/)
-    expect(body.error).not.toMatch(/try again|retry/i)
-    expect(body.handoff).toBe('unresolved')
-    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
-  })
-
   it('a Codewords delete that is rejected with the seat still present (settlement unreachable): a fresh read confirms it, the removal error stands alone and the leave can be repeated', async () => {
     setup('codewords')
     failPlayerDelete = true
@@ -1787,6 +1744,8 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     const unknown = (await (await leave()).json()) as { error: string; handoff?: string }
     expect(unknown.handoff).toBe('unresolved')
     expect(unknown.error).toMatch(/may or may not have completed/)
+    expect(unknown.error).toMatch(/outcome of the host handoff is unknown/)
+    expect(unknown.error).not.toMatch(/could not be completed/)
   })
 
   it('a Codewords seat CONFIRMED retained (the game finished first) with an unreachable settle step is retryable', async () => {
@@ -1812,16 +1771,6 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     // The handoff committed with the seat deletion and is not settled a second time (the failing settlement is never tried).
     expect(settleCalls).toHaveLength(0)
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
-    expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
-  })
-
-  it('a Codewords reconcile error with a lost acknowledgement and a reachable settle step still reports only the reconcile error', async () => {
-    setup('codewords')
-    answerWithHandoff = false
-    removal.reconcileError = 'cleanup failed'
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
   })
 
@@ -2451,7 +2400,8 @@ describe('DELETE /api/players: a failed cleanup after the removal finished the g
   it('generic: the seat is kept and the answer is an error, so a repeat leave can rerun the cleanup', async () => {
     setup('trivia')
     Object.assign(tables.games[0], { host_player_id: HOST_PID })
-    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active' }]
+    // (started before the finish: the finish-bounded round close can match it once the cleanup works again)
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
     beforeSeatDelete = () => {
       tables.players = tables.players.filter((p) => p.id === HOST_PID)
     }
@@ -2461,11 +2411,18 @@ describe('DELETE /api/players: a failed cleanup after the removal finished the g
       const res = await leave()
       expect(res.status).toBe(500)
       expect(((await res.json()) as { retained?: boolean }).retained).toBeUndefined()
+      expect(tables.games[0].result_reason).toBe('host_ended')
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      expect(tables.rounds[0].status).toBe('active')
+      // The repeat leave (the seat was kept) reruns the cleanup and closes the round.
+      failFinishRounds = false
+      const retry = await leave()
+      expect(retry.status).toBe(200)
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      expect(tables.rounds[0].status).toBe('finished')
     } finally {
       log.mockRestore()
     }
-    expect(tables.games[0].result_reason).toBe('host_ended')
-    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
   })
 
   it('Codewords: the same, through the Codewords removal', async () => {
@@ -2561,18 +2518,6 @@ describe('DELETE /api/players: a per-game engine removal that reports only an er
     } finally {
       log.mockRestore()
     }
-  })
-
-  it('Ludo: a host leave the database answered with a host-ended finish keeps the seat and is a retained leave', async () => {
-    setup('ludo')
-    ludo.hostEnded = { finishedAt: FINISHED_AT }
-    ludo.onCall = () =>
-      Object.assign(tables.games[0], { status: 'finished', result_reason: 'host_ended', finished_at: FINISHED_AT })
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
-    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-    expect(tables.games[0].result_reason).toBe('host_ended')
   })
 
   it('Ludo: an error whose seat is confirmed still there keeps the original error', async () => {

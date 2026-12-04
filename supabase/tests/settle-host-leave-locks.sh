@@ -47,6 +47,10 @@
 # that player that is in flight makes the leave WAIT, and the leave then sees nobody eligible and ends the game with the host's
 # seat intact (instead of deleting the seat and finishing without it afterwards).
 #
+# Case V (the same through the per-game engines' open-game seat delete, a LOBBY host leave): delete_seat_if_game_open locks the games row and
+# then the successor, so a spectate update of the only other player that is in flight makes it WAIT, and it then ends the room with
+# `host_ended` and the host's seat KEPT, instead of deleting the host seat from a room that the settlement would then finish without it.
+#
 # Case T (the HOST's seat removal in flight vs the NOMINEE's removal): the nominee's delete waits for the host's and, once it has
 # committed, decides against that: the nomination is not just cancelled (the host looked seated before the commit) but moves to the
 # next eligible player, so the game never ends up with no host and no nominee. (What this can and cannot show: PostgreSQL's own
@@ -91,9 +95,9 @@ worker() { # name, then psql arguments
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
 APP="shl-$RUN"
 GATE=$(( ((0x${RUN} * 131 + $$) % 2000000000) + 1 ))
-GT="SHT$RUN"; GU="SHU$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"; GX="SHX$RUN"; GM="SHM$RUN"; GN="SHN$RUN"; GH="SHH$RUN"
+GT="SHT$RUN"; GU="SHU$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"; GV="SHV$RUN"; GX="SHX$RUN"; GM="SHM$RUN"; GN="SHN$RUN"; GH="SHH$RUN"
 new_uuid() { psqlq -c "select gen_random_uuid()"; }
-HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; QSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"
+HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; QSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"; VHOST="$(new_uuid)"; VSUCC="$(new_uuid)"
 TH="$(new_uuid)"; TN="$(new_uuid)"; TZ="$(new_uuid)"; UH="$(new_uuid)"; UN="$(new_uuid)"; UZ="$(new_uuid)"; XH="$(new_uuid)"; XN="$(new_uuid)"; XZ="$(new_uuid)"
 MH="$(new_uuid)"; MN="$(new_uuid)"; MZ="$(new_uuid)"; NH="$(new_uuid)"; NN="$(new_uuid)"; NZ="$(new_uuid)"; CLAIMANT="$(new_uuid)"
 WORKERS=()
@@ -103,7 +107,7 @@ OUT_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GX', '$GM', '$GN', '$GH')" >/dev/null 2>&1 || true
+  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GX', '$GM', '$GN', '$GH')" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -187,9 +191,11 @@ wait_blocked "the nominee's DELETE waits for the nomination" del settle
 open_gate
 reap "$SETTLE_PID" "settle (case B): $(cat "$OUT_S")"
 reap "$DEL_PID" "nominee delete"
-# The nomination committed first; the delete then ran (the foreign key nulls the nominee reference).
+# The nomination committed first; the delete then ran (the foreign key nulls the nominee reference), and its trigger, finding nobody
+# else eligible, ended the room in the same transaction. That the nomination came first is what the settlement itself answered.
 [ "$(psqlq -c "select count(*) from public.players where id = '$OTHER'")" = "0" ] || fail "case B: the delete did not complete"
-[ "$(psqlq -c "select pending_host_nominated_at is not null from public.games where id = '$GB'")" = "t" ] || fail "case B: the nomination did not commit: $(cat "$OUT_S")"
+grep -q '"status": "nominated"' "$OUT_S" || fail "case B: the settlement did not nominate first: $(cat "$OUT_S")"
+[ "$(psqlq -c "select status || '/' || result_reason from public.games where id = '$GB'")" = "finished/host_ended" ] || fail "case B: the room was left live without a host and a nominee"
 
 # ---- Case C: a non-key update of the nominee vs the nomination -----------------------------------------------
 psqlq <<SQL
@@ -380,6 +386,31 @@ reap "$HL_PID" "host leave (case S)"
 [ "$(tr -d '[:space:]' <"$OUT_S")" = "host_ended" ] || fail "case S: expected host_ended (nobody eligible once the spectate committed), got '$(cat "$OUT_S")'"
 [ "$(psqlq -c "select count(*) from public.players where id = '$SHOST'")" = "1" ] || fail "case S: the host's seat was deleted"
 
+# ---- Case V: the lobby host leaves through delete_seat_if_game_open while the only other player sits out ----------------------
+psqlq <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('$GV', 'lock test V', 'tok-$RUN-v', 'chess', 'waiting');
+insert into public.players (id, game_id, name, joined_at) values ('$VHOST', '$GV', 'Host', now() - interval '2 minutes'), ('$VSUCC', '$GV', 'Succ', now() - interval '1 minute');
+update public.games set host_player_id = '$VHOST' where id = '$GV';
+SQL
+start_gate
+worker "vspec" -v ON_ERROR_STOP=1 -X -q -c "
+  begin;
+  update public.players set spectator = true where id = '$VSUCC';
+  select pg_advisory_xact_lock($GATE);
+  commit;" >/dev/null 2>&1 &
+VSPEC_PID=$!
+wait_for "the spectate holds its uncommitted update (case V)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-vspec' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_V="$OUT_DIR/out_v"
+worker "vleave" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.delete_seat_if_game_open('$GV', '$VHOST')->>'status'" >"$OUT_V" 2>&1 &
+VLEAVE_PID=$!
+wait_blocked "the lobby host's seat delete waits for the successor's spectate update (the successor lock)" vleave vspec
+open_gate
+reap "$VSPEC_PID" "spectate (case V)"
+reap "$VLEAVE_PID" "lobby host seat delete (case V)"
+[ "$(tr -d '[:space:]' <"$OUT_V")" = "host_ended" ] || fail "case V: expected host_ended (nobody eligible once the spectate committed), got '$(cat "$OUT_V")'"
+[ "$(psqlq -c "select count(*) from public.players where id = '$VHOST'")" = "1" ] || fail "case V: the host's seat was deleted"
+[ "$(psqlq -c "select status || '/' || result_reason from public.games where id = '$GV'")" = "finished/host_ended" ] || fail "case V: the room was not ended as host_ended"
+
 # ---- Case T / U: the host seat and the nominee seat are removed by two sessions (one lock decides both) ----------------------
 # Three seated players: the host, the nominated successor and a third eligible player.
 host_nominee_race() { # case letter, game id, host id, nominee id, third id, mode (host_first | nominee_first)
@@ -440,7 +471,7 @@ OUT_XH="$OUT_DIR/out_xh"; OUT_XN="$OUT_DIR/out_xn"
 worker "xleave" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GX', '$XH', p_host_leave => true, p_sessions_played => (select sessions_played from public.games where id = '$GX'))->>'status'" >"$OUT_XH" 2>&1 &
 XLEAVE_PID=$!
 wait_blocked "the host leave waits for the games row (case X)" xleave holdx
-worker "xdel" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.delete_seat_if_game_open('$GX', '$XN', true)->>'status'" >"$OUT_XN" 2>&1 &
+worker "xdel" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.delete_seat_if_game_open('$GX', '$XN')->>'status'" >"$OUT_XN" 2>&1 &
 XDEL_PID=$!
 wait_blocked "the nominee's seat delete queues behind the host leave on the games row, holding no seat lock (case X)" xdel xleave
 open_gate

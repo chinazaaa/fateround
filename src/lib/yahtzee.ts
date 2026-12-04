@@ -19,12 +19,6 @@ export {
 }
 import { unlockNow } from '@/lib/trophies/instant-unlock'
 import { internalErrorMessage } from '@/lib/api-errors'
-import {
-  deleteSeatIfGameOpen,
-  leaveSeatWithSession,
-  LEAVE_SESSION_ATTEMPTS,
-  type SeatLeaveResult,
-} from '@/lib/seat-removal'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import type { YahtzeeCategory, YahtzeeCategoryPoints, YahtzeePlayerScore, YahtzeeSession } from '@/types'
@@ -734,17 +728,15 @@ export function setYahtzeeHostMode(gameCode: string, mode: YahtzeeHostMode): voi
  * the turn order (fixing current_turn_index), delete their scores, end the game if
  * fewer than two players remain (highest scorer wins), then delete their player row.
  *
- * The session write, the finish of a forfeit and the seat deletion are decided in the database under the games row lock
- * (`leave_seat_with_session`): a finish that landed since the session was read is never overwritten. A session that changed since
- * it was read makes the removal re-read and decide again (bounded), so the removal still always lands rather than leaving a ghost.
+ * The session write is a plain (non-CAS) update on purpose: a removal must always
+ * land — a lost optimistic-concurrency race would otherwise leave the ghost behind.
  */
 export async function removeYahtzeePlayer(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  playerName?: string,
-  attempt = 0
-): Promise<SeatLeaveResult> {
+  playerName?: string
+): Promise<{ error: string | null }> {
   const { data: sessionRaw } = await supabase.from('yahtzee_sessions').select('*').eq('game_id', gameId).maybeSingle()
   const session = sessionRaw as YahtzeeSession | null
   const order = session ? [...(session.turn_order ?? [])] : []
@@ -803,33 +795,17 @@ export async function removeYahtzeePlayer(
       update.turn_deadline_at = yahtzeeTurnDeadline(timerSeconds)
     }
 
-    const committed = await leaveSeatWithSession(supabase, gameId, playerId, {
-      table: 'yahtzee_sessions',
-      expectedUpdatedAt: session.updated_at,
-      patch: update,
-      finishing,
-    })
-    if (committed.sessionChanged) {
-      if (attempt + 1 >= LEAVE_SESSION_ATTEMPTS) {
-        return { error: internalErrorMessage('yahtzee', new Error('the session kept changing during the leave')) }
-      }
-      return removeYahtzeePlayer(supabase, gameId, playerId, playerName, attempt + 1)
-    }
-    return committed
+    const { error: sessionError } = await supabase.from('yahtzee_sessions').update(update).eq('game_id', gameId)
+    if (sessionError) return { error: internalErrorMessage('yahtzee', sessionError) }
+
+    await supabase.from('yahtzee_player_scores').delete().eq('game_id', gameId).eq('player_id', playerId)
+    if (finishing) await markGameFinished(supabase, gameId)
+    const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
+    return { error: error ? internalErrorMessage('yahtzee', error) : null }
   }
 
   // Lobby, spectator, already-finished, or not in the turn order — just drop their scores + row.
-  const removal = await deleteSeatIfGameOpen(supabase, gameId, playerId, {
-    requireOpen: true,
-    sessionTable: 'yahtzee_sessions',
-  })
-  // A Start committed since the session was read and put the leaver in its turn order: decide again against the current session.
-  if (removal.sessionChanged) {
-    if (attempt + 1 >= LEAVE_SESSION_ATTEMPTS)
-      return { error: internalErrorMessage('yahtzee', new Error('the session kept changing during the leave')) }
-    return removeYahtzeePlayer(supabase, gameId, playerId, playerName, attempt + 1)
-  }
-  if (removal.error || removal.gameFinished) return removal
   await supabase.from('yahtzee_player_scores').delete().eq('game_id', gameId).eq('player_id', playerId)
-  return removal
+  const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
+  return { error: error ? internalErrorMessage('yahtzee', error) : null }
 }
