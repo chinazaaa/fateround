@@ -1856,6 +1856,9 @@ export async function PATCH(req: NextRequest) {
   })
 }
 
+/** What the removal tells the handler: the host handoff to settle, and the resume token that authorized a seat-owner leave. */
+type LeaveContext = { handoff: HostHandoff | null; resumeToken?: string | null }
+
 /**
  * DELETE is a removal followed by ONE database call that settles the host handoff.
  *
@@ -1875,7 +1878,7 @@ export async function PATCH(req: NextRequest) {
  * linkage and the leftovers.
  */
 export async function DELETE(req: NextRequest) {
-  const ctx: { handoff: HostHandoff | null } = { handoff: null }
+  const ctx: LeaveContext = { handoff: null }
   const res = await removePlayer(req, ctx)
   if (!ctx.handoff) return res
   const settled = await settleHostLeave(ctx.handoff, res.status < 400)
@@ -1950,7 +1953,19 @@ export async function DELETE(req: NextRequest) {
   // The removal reported success but the handoff did not settle. Whether the seat is still there (a finisher's retained
   // seat, which only a read can tell from a deleted one) decides what can be claimed: a "try again" is only honest while
   // the resume token still resolves. Re-check it now, since a reopened (Play Again) and re-left game may have deleted it.
-  const presence = await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId)
+  const presence = await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId, ctx.resumeToken)
+  if (presence === 'rekeyed') {
+    // The seat is still there, but under a newer credential (another device continued it): repeating with the token this
+    // request presented cannot succeed, so no retry is advised.
+    return NextResponse.json(
+      {
+        error:
+          'You are still in the game, but this device is no longer signed in to your seat (it was continued on another device), so it cannot leave it. Leave from the device that is now using it.',
+        handoff: 'unresolved',
+      },
+      { status: 409 }
+    )
+  }
   if (presence === 'present') {
     // The seat is KNOWN to still exist (a retained leave): the resume token still works, so this one really can be
     // repeated, and nothing is claimed about the handoff beyond that.
@@ -1978,15 +1993,23 @@ export async function DELETE(req: NextRequest) {
 }
 
 /** Whether a player's seat still exists (`unknown` when it cannot be read). */
-async function seatPresence(gameId: string, playerId: string): Promise<'present' | 'absent' | 'unknown'> {
+async function seatPresence(
+  gameId: string,
+  playerId: string,
+  // The credential the caller presented. With it, `present` means the seat exists AND that credential still resolves to it;
+  // a seat that exists under a different token (another device continued it and rotated the token) is `rekeyed`.
+  resumeToken?: string | null
+): Promise<'present' | 'absent' | 'unknown' | 'rekeyed'> {
   const { data, error } = await getSupabaseAdmin()
     .from('players')
-    .select('id')
+    .select('id, resume_token')
     .eq('id', playerId)
     .eq('game_id', gameId)
     .maybeSingle()
   if (error) return 'unknown'
-  return data ? 'present' : 'absent'
+  if (!data) return 'absent'
+  if (resumeToken && (data as { resume_token?: string | null }).resume_token !== resumeToken) return 'rekeyed'
+  return 'present'
 }
 
 /** The host linkage and session captured BEFORE the leave writes anything (the seat delete nulls host_player_id). */
@@ -2196,7 +2219,7 @@ async function retainedLeaveResponse(gameId: string, playerId: string) {
  * bookkeeping and the session-bound cleanup. A removal made without a host handoff (the host token) still owes them.
  */
 async function answerFinishedSeatRemoval(
-  ctx: { handoff: HostHandoff | null },
+  ctx: LeaveContext,
   removal: { hostEnded?: { finishedAt: string } },
   game: { gameId: string; gameType: string | undefined; playerId: string }
 ) {
@@ -2215,7 +2238,7 @@ async function answerFinishedSeatRemoval(
   return retainedLeaveResponse(game.gameId, game.playerId)
 }
 
-async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null }) {
+async function removePlayer(req: NextRequest, ctx: LeaveContext) {
   const { data: body, error: bodyError } = await parseJsonBody(req, deletePlayerSchema)
   if (bodyError) return bodyError
 
@@ -2282,6 +2305,7 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
     const owner = await assertPlayer(getSupabaseAdmin(), gameCode, resumeToken)
     if (owner.error) return NextResponse.json({ error: owner.error }, { status: owner.status })
     if (owner.player.id !== playerId) return NextResponse.json({ error: 'Unauthorized' }, { status: 403 })
+    ctx.resumeToken = (owner.player as { resume_token?: string | null }).resume_token ?? null
     game = session.game
     id = session.id
   }
@@ -2656,6 +2680,13 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
     if (hostToken) return NextResponse.json({ error: HOST_SEAT_VIA_TOKEN_MESSAGE }, { status: 400 })
     return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
   }
+  // The seat was renamed while it was being removed: a definite refusal, decided before any write, so no read-back is needed
+  // (and one that fails must not turn it into an unknown outcome). The roster change made for the removal is undone; a new
+  // request reads the new name.
+  if (removal.seatRenamed) {
+    await undoRosterChange()
+    return NextResponse.json({ error: removal.error }, { status: 409 })
+  }
   // The handoff committed in the transaction that deleted the seat (and answered with its result): not settled a second time.
   if (removal.handoffSettled) ctx.handoff = null
   const hostEndedError =
@@ -2687,8 +2718,6 @@ async function removePlayer(req: NextRequest, ctx: { handoff: HostHandoff | null
     if (seat === 'unknown') {
       return NextResponse.json({ error: 'Could not confirm that you left the game' }, { status: 500 })
     }
-    // The seat was renamed while it was being removed: a definite refusal before any write; a new request reads the new name.
-    if (removal.seatRenamed) return NextResponse.json({ error: removal.error }, { status: 409 })
     if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
     if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
     return retainedLeaveResponse(id, playerId)

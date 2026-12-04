@@ -400,11 +400,13 @@ export async function getCompetitiveStandings(
 /**
  * Award a finished room game's points to its members.
  *
+ * The awards are applied by `award_room_game_points_fenced`, one transaction that locks the game row, stamps
+ * `points_awarded_at` together with the increments and returns early when it is already stamped, so the points are
+ * added exactly once however many requests observe the same finish.
+ *
  * `leaseOwner` is the post-finish bookkeeping lease token (`games.finish_bookkeeping.owner`). With it the write is
- * lease-fenced: the awards are applied by `award_room_game_points_fenced`, one transaction that locks the game row,
- * checks the caller still owns the lease and stamps `points_awarded_at` together with the increments. A runner that
- * stalled past its lease and woke up after another took over is therefore rejected (`'lost_lease'`) instead of
- * adding the points a second time. Without it (untracked finishes) the legacy best-effort path runs unchanged.
+ * also fenced: a runner that stalled past its lease and woke up after another took over is rejected (`'lost_lease'`).
+ * Without it (untracked finishes) only the owner check is skipped.
  */
 export async function awardRoomGamePoints(
   supabase: SupabaseClient,
@@ -474,33 +476,17 @@ export async function awardRoomGamePoints(
     }
   }
 
-  if (leaseOwner) {
-    const { data, error } = await supabase.rpc('award_room_game_points_fenced', {
-      p_game_id: id,
-      p_owner: leaseOwner,
-      p_awards: [...awards].map(([member_id, points]) => ({ member_id, points })),
-    })
-    // Thrown so a tracked finish counts the step as failed and retries it.
-    if (error) throw new Error(`room_points: fenced award failed: ${error.message}`)
-    return data === 'not_owner' ? 'lost_lease' : 'done'
+  // One transaction locks the room_games row, applies the increments in SQL and stamps `points_awarded_at`, so
+  // concurrent callers (two requests that both observed the same finish) award exactly once. Tracked finishes
+  // also pass their lease token; untracked ones pass null, which skips only the owner check.
+  const { data, error } = await supabase.rpc('award_room_game_points_fenced', {
+    p_game_id: id,
+    p_owner: leaseOwner ?? null,
+    p_awards: [...awards].map(([member_id, points]) => ({ member_id, points })),
+  })
+  if (error) {
+    // Thrown so a tracked finish counts the step as failed and retries it; untracked callers treat it as best-effort.
+    throw new Error(`room_points: award failed: ${error.message}`)
   }
-
-  for (const [memberId, points] of awards) {
-    const { data: member } = await supabase
-      .from('room_members')
-      .select('room_points, games_played')
-      .eq('id', memberId)
-      .single()
-
-    await supabase
-      .from('room_members')
-      .update({
-        room_points: (member?.room_points ?? 0) + points,
-        games_played: (member?.games_played ?? 0) + 1,
-      })
-      .eq('id', memberId)
-  }
-
-  await supabase.from('room_games').update({ points_awarded_at: new Date().toISOString() }).eq('id', roomGame.id)
-  return 'done'
+  return data === 'not_owner' ? 'lost_lease' : 'done'
 }

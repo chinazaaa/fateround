@@ -2055,6 +2055,21 @@ describe('DELETE /api/players: a known-retained seat is never reported as an unr
     expect(retry.status).toBe(200)
   })
 
+  it('a retained seat whose resume token was rotated by another device is not offered a retry that cannot work', async () => {
+    setup('uno', { status: 'finished', result_reason: 'admin_ended', finished_at: 'F' })
+    settleFailBudget = 99
+    // Another device continues the seat after this leave authorized the old token.
+    onSettleFail = () => {
+      tables.players.find((p) => p.id === HOST_PID)!.resume_token = 'ROTATED1'
+    }
+    const res = await leave()
+    expect(res.status).toBe(409)
+    const body = (await res.json()) as { error: string; handoff?: string }
+    expect(body.handoff).toBe('unresolved')
+    expect(body.error).not.toMatch(/try again|retry/i)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+
   it('a SEAT THAT WAS DELETED with an unreachable settle step is still reported as unresolved, never as retryable', async () => {
     setup('uno')
     settleFailBudget = 99

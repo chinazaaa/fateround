@@ -17,6 +17,7 @@ let GAME: Record<string, unknown> = {}
 const SEAT_ERROR = { message: 'game_finished: the host ended this game' }
 let participantDeleteError: { message: string } | null = null
 const participantDeletes: unknown[] = []
+const participantInserts: Array<Record<string, unknown>> = []
 
 function makeClient() {
   return {
@@ -37,12 +38,17 @@ function makeClient() {
         },
         maybeSingle: async () => ({ data: table === 'games' ? GAME : null, error: null }),
         single: async () => ({ data: null, error: null }),
-        insert: () => ({
-          select: () => ({
-            single: async () =>
-              table === 'participants' ? { data: { id: 'part-new' }, error: null } : { data: null, error: SEAT_ERROR },
-          }),
-        }),
+        insert: (payload: Record<string, unknown>) => {
+          if (table === 'participants') participantInserts.push(payload)
+          return {
+            select: () => ({
+              single: async () =>
+                table === 'participants'
+                  ? { data: { id: 'part-new' }, error: null }
+                  : { data: null, error: SEAT_ERROR },
+            }),
+          }
+        },
         then: (resolve: (v: unknown) => unknown) =>
           resolve({ data: [], count: 0, error: deleting && table === 'participants' ? participantDeleteError : null }),
       }
@@ -73,16 +79,19 @@ beforeAll(async () => {
 beforeEach(() => {
   participantDeleteError = null
   participantDeletes.length = 0
+  participantInserts.length = 0
   vi.spyOn(console, 'error').mockImplementation(() => {})
 })
 afterEach(() => vi.restoreAllMocks())
 
 const base = { id: 'ABCD', status: 'waiting', game_type: 'smash_marry_kill', participant_mode: 'joiners' }
 
+// The names-only branch stores every participant as 'female'; the gender-based branch stores the joiner's own gender.
+// Asserting the stored value is what tells the two POST branches apart (both fixtures otherwise look alike).
 describe.each([
-  ['names-only joiners', { ...base, gender_based: false }],
-  ['gender-based joiners poll', { ...base, gender_based: true }],
-])('POST /api/players: %s whose seat insert is refused', (_name, game) => {
+  ['names-only joiners', { ...base, gender_based: false }, 'female'],
+  ['gender-based joiners poll', { ...base, gender_based: true }, 'male'],
+])('POST /api/players: %s whose seat insert is refused', (_name, game, insertedGender) => {
   beforeEach(() => {
     GAME = game
   })
@@ -90,6 +99,8 @@ describe.each([
   it('removes the new participant and answers the clean rejection', async () => {
     const res = await join()
     expect(res.status).toBe(409)
+    expect(participantInserts).toHaveLength(1)
+    expect(participantInserts[0]).toMatchObject({ gender: insertedGender })
     expect(participantDeletes).toEqual([['id', 'part-new']])
   })
 
@@ -97,6 +108,8 @@ describe.each([
     participantDeleteError = { message: 'delete failed' }
     const res = await join()
     expect(res.status).toBe(500)
+    expect(participantInserts).toHaveLength(1)
+    expect(participantInserts[0]).toMatchObject({ gender: insertedGender })
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('part-new'), expect.anything())
   })
 })

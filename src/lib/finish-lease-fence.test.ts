@@ -172,10 +172,11 @@ describe('room points are lease-fenced', () => {
     expect(db.t.room_members[0]).toMatchObject({ room_points: 0, games_played: 0 })
   })
 
-  it('without a lease owner the legacy untracked path is unchanged (no RPC)', async () => {
+  it('without a lease owner (untracked finish) the award is still claimed exactly once by concurrent requests', async () => {
     const db = makeDb()
-    expect(await awardRoomGamePoints(db.client, 'GAME')).toBe('done')
-    expect(db.rpcLog).toEqual([])
+    const [a, b] = await Promise.all([awardRoomGamePoints(db.client, 'GAME'), awardRoomGamePoints(db.client, 'GAME')])
+    expect([a, b]).toEqual(['done', 'done'])
+    expect(db.rpcLog).toEqual(['award_room_game_points_fenced', 'award_room_game_points_fenced'])
     expect(db.t.room_members[0]).toMatchObject({ room_points: 25, games_played: 1 })
   })
 })

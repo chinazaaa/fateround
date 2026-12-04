@@ -62,7 +62,14 @@ const deleteCalls = (() => {
             )
               return true
             e = e.expression
-          } else if (ts.isPropertyAccessExpression(e)) e = e.expression
+          } else if (
+            ts.isPropertyAccessExpression(e) ||
+            ts.isParenthesizedExpression(e) ||
+            ts.isNonNullExpression(e) ||
+            ts.isAsExpression(e)
+          )
+            // `(admin.from('players')).delete()` is the same direct delete as the plain chain.
+            e = e.expression
           else return false
         }
       }),

@@ -178,11 +178,13 @@ insert into public.players (id, game_id, name, joined_at) values ('$OTHER', '$GB
 SQL
 start_gate
 OUT_S="$OUT_DIR/out_s"
-worker "settle" -v ON_ERROR_STOP=1 -X -q -c "
-  begin;
-  select public.settle_host_leave('$GB', '$GONE', null, null, 1, false);
-  select pg_advisory_xact_lock($GATE);
-  commit;" >"$OUT_S" 2>&1 &
+# One -c per statement: before PostgreSQL 15 psql prints only the LAST statement's result of a multi-statement -c string,
+# so the settlement's answer would be lost; repeated -c options run in order on one connection (the transaction spans them).
+worker "settle" -v ON_ERROR_STOP=1 -X -q \
+  -c "begin" \
+  -c "select public.settle_host_leave('$GB', '$GONE', null, null, 1, false)" \
+  -c "select pg_advisory_xact_lock($GATE)" \
+  -c "commit" >"$OUT_S" 2>&1 &
 SETTLE_PID=$!
 wait_for "settle holds its locks" "select exists (select 1 from pg_stat_activity where application_name = '$APP-settle' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 worker "del" -v ON_ERROR_STOP=1 -X -q -c "delete from public.players where id = '$OTHER'" >/dev/null 2>&1 &
@@ -204,11 +206,13 @@ insert into public.players (id, game_id, name, joined_at) values ('$OTHER2', '$G
 SQL
 start_gate
 OUT_S2="$OUT_DIR/out_s2"
-worker "settle2" -v ON_ERROR_STOP=1 -X -q -c "
-  begin;
-  select public.settle_host_leave('$GC', '$GONE', null, null, 1, false);
-  select pg_advisory_xact_lock($GATE);
-  commit;" >"$OUT_S2" 2>&1 &
+# One -c per statement: before PostgreSQL 15 psql prints only the LAST statement's result of a multi-statement -c string,
+# so the settlement's answer would be lost; repeated -c options run in order on one connection (the transaction spans them).
+worker "settle2" -v ON_ERROR_STOP=1 -X -q \
+  -c "begin" \
+  -c "select public.settle_host_leave('$GC', '$GONE', null, null, 1, false)" \
+  -c "select pg_advisory_xact_lock($GATE)" \
+  -c "commit" >"$OUT_S2" 2>&1 &
 SETTLE2_PID=$!
 wait_for "settle holds its locks (case C)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-settle2' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 worker "flag" -v ON_ERROR_STOP=1 -X -q -c "update public.players set spectator = true where id = '$OTHER2'" >/dev/null 2>&1 &
@@ -255,11 +259,11 @@ update public.games set pending_host_player_id = '$NOMINEE' where id = '$GE';
 SQL
 start_gate
 OUT_E="$OUT_DIR/out_e"
-worker "settle3" -v ON_ERROR_STOP=1 -X -q -t -A -c "
-  begin;
-  select public.settle_host_leave('$GE', '$GONE', null, null, 1, false)->>'status';
-  select pg_advisory_xact_lock($GATE);
-  commit;" >"$OUT_E" 2>&1 &
+worker "settle3" -v ON_ERROR_STOP=1 -X -q -t -A \
+  -c "begin" \
+  -c "select public.settle_host_leave('$GE', '$GONE', null, null, 1, false)->>'status'" \
+  -c "select pg_advisory_xact_lock($GATE)" \
+  -c "commit" >"$OUT_E" 2>&1 &
 SETTLE3_PID=$!
 wait_for "settle holds its locks (case E)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-settle3' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 worker "flag2" -v ON_ERROR_STOP=1 -X -q -c "update public.players set spectator = true where id = '$NOMINEE'" >/dev/null 2>&1 &
@@ -546,11 +550,11 @@ update public.games set pending_host_player_id = '$CLAIMANT', pending_host_nomin
 SQL
 start_gate
 OUT_H="$OUT_DIR/out_h"
-worker "claim" -v ON_ERROR_STOP=1 -X -q -t -A -c "
-  begin;
-  select public.claim_host_transfer('$GH', '$CLAIMANT', 'tok-new-$RUN', 60)->>'status';
-  select pg_advisory_xact_lock($GATE);
-  commit;" >"$OUT_H" 2>&1 &
+worker "claim" -v ON_ERROR_STOP=1 -X -q -t -A \
+  -c "begin" \
+  -c "select public.claim_host_transfer('$GH', '$CLAIMANT', 'tok-new-$RUN', 60)->>'status'" \
+  -c "select pg_advisory_xact_lock($GATE)" \
+  -c "commit" >"$OUT_H" 2>&1 &
 CLAIM_PID=$!
 wait_for "the claim holds its locks (case H)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-claim' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 worker "spectate" -v ON_ERROR_STOP=1 -X -q -c "update public.players set spectator = true where id = '$CLAIMANT'" >/dev/null 2>&1 &

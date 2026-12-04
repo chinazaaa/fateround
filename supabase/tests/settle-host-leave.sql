@@ -647,6 +647,7 @@ update public.players set spectator = true where id = pg_temp.late('STK');
 create temp table st29 as select public.delete_seat_if_game_open('STK', pg_temp.early('STK')) as r;
 select pg_temp.assert_eq('29 lobby host with nobody eligible: host_ended', (select r->>'status' from st29), 'host_ended');
 select pg_temp.assert_eq('29 ...the game is finished with its reason', (select status || '/' || result_reason from public.games where id = 'STK'), 'finished/host_ended');
+select pg_temp.assert_eq('29 ...the game stores a finish timestamp', (pg_temp.g('STK')).finished_at is not null, true);
 select pg_temp.assert_eq('29 ...the answer carries the finish identity', (pg_temp.g('STK')).finished_at, (select (r->>'finished_at')::timestamptz from st29));
 select pg_temp.assert_eq('29 ...the host seat is KEPT', (select count(*) from public.players where id = pg_temp.early('STK')), 1::bigint);
 select pg_temp.assert_eq('29 ...and the host still names it', (pg_temp.g('STK')).host_player_id, pg_temp.early('STK'));
