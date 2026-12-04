@@ -65,9 +65,13 @@ describe('callFinishRpc', () => {
     expect(await call({ data: { status: 'invalid', reason: 'session_missing' } })).toEqual({ won: false })
   })
 
-  it('every other rejection (waiting game, malformed payload) and every rpc error is the generic internal error', async () => {
+  it('a reopened lobby (Play Again left the session in place) is a lost claim too', async () => {
+    expect(await call({ data: { status: 'invalid', reason: 'game_waiting' } })).toEqual({ won: false })
+    expect(recover).not.toHaveBeenCalled()
+  })
+
+  it('every other rejection (malformed payload) and every rpc error is the generic internal error', async () => {
     const internal = { won: false, error: INTERNAL_ERROR_MESSAGE }
-    expect(await call({ data: { status: 'invalid', reason: 'game_waiting' } })).toEqual(internal)
     expect(await call({ data: { status: 'invalid', reason: 'x' } })).toEqual(internal)
     expect(await call({ error: { message: 'boom' } })).toEqual(internal)
     expect(await call({ data: null })).toEqual(internal)

@@ -61,8 +61,10 @@ export async function callFinishRpc(
   // `round`: the finish was decided about another round (a rematch); distinct from a stale version.
   if (outcome.status === 'lost')
     return outcome.reason === 'round' ? { won: false, roundMismatch: true } : { won: false }
-  // the session that supplied the version is gone (the round was reset): a lost claim, not a server error
-  if (outcome.status === 'invalid' && outcome.reason === 'session_missing') return { won: false }
+  // the session that supplied the version is gone (Play Again cleared it) or Play Again reopened the lobby (`waiting`) under
+  // a session it left in place: the round was reset, a lost claim (as in persistSession), not a server error
+  if (outcome.status === 'invalid' && (outcome.reason === 'session_missing' || outcome.reason === 'game_waiting'))
+    return { won: false }
   if (outcome.status !== 'finished' && outcome.status !== 'already_finished') {
     return {
       won: false,

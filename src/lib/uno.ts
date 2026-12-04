@@ -1040,7 +1040,7 @@ async function finishByLowestHand(
   return finishUnoRound(supabase, gameId, session, {
     patch: { ...extra?.patch, winner_player_id: winnerId, status_message: statusMessage },
     hands: (extra?.handWrites ?? []).map((w) => ({ player_id: w.playerId, cards: w.cards })),
-    series: seriesAward(winnerId, hands, eliminatedIds.length, session),
+    award: { winnerId, hands, eliminatedCount: eliminatedIds.length },
     round: extra?.round,
   })
 }
@@ -1051,17 +1051,27 @@ type UnoFinish = {
   patch: Record<string, unknown>
   /** Final hand rows / stats, by player. */
   hands?: UnoHandWrite[]
-  /** The round's series award; the function adds it only while scoring is on and no series winner exists. */
-  series?: { winner_id: string; points: number } | null
+  /**
+   * The round's series award, decided HERE from the final seating (the session with `patch` applied, so the finish
+   * order includes the seat that just went out). The function adds it only while scoring is on and no series winner exists.
+   */
+  award?: { winnerId: string | null; hands: UnoPlayerHand[]; eliminatedCount: number }
   spectatorIds?: string[]
   /** The round an expiry was decided about; the function answers `lost` for another round. */
   round?: FinishRound
 }
 
+type UnoFinishSeating = {
+  updated_at: string
+  turn_order?: string[] | null
+  left_player_ids?: string[] | null
+  finish_order?: string[] | null
+}
+
 async function finishUnoRound(
   supabase: SupabaseClient,
   gameId: string,
-  session: { updated_at: string },
+  session: UnoFinishSeating,
   o: UnoFinish
 ): Promise<FinishResult> {
   const { phase: _phase, updated_at: _updatedAt, turn_deadline_at: _deadline, ...patch } = o.patch
@@ -1076,7 +1086,9 @@ async function finishUnoRound(
       p_expected_updated_at: session.updated_at,
       p_session_patch: patch,
       p_hand_writes: mergeHandWrites(o.hands ?? []),
-      p_series: o.series ?? null,
+      p_series: o.award
+        ? seriesAward(o.award.winnerId, o.award.hands, o.award.eliminatedCount, { ...session, ...o.patch })
+        : null,
       p_spectator_ids: o.spectatorIds?.length ? o.spectatorIds : null,
       p_round: roundPayload(o.round),
     },
@@ -1623,7 +1635,11 @@ async function finishMoveWithKnockouts(
       status_message: end.statusMessage,
     },
     hands: writes,
-    series: seriesAward(end.winnerId, withHandWrites(hands, writes), plan.nextEliminated.length, session),
+    award: {
+      winnerId: end.winnerId,
+      hands: withHandWrites(hands, writes),
+      eliminatedCount: plan.nextEliminated.length,
+    },
     spectatorIds: knockedIds,
   })
   return finishOutcome(ended)
@@ -2080,12 +2096,11 @@ export async function processUnoPlay(
     const finished = await finishUnoRound(supabase, gameId, session, {
       patch,
       hands: handWrites,
-      series: seriesAward(
+      award: {
         winnerId,
-        withHandWrites(hands, handWrites),
-        (session.eliminated_player_ids ?? []).length,
-        session
-      ),
+        hands: withHandWrites(hands, handWrites),
+        eliminatedCount: (session.eliminated_player_ids ?? []).length,
+      },
       spectatorIds: [playerId],
     })
     return finishOutcome(finished)
@@ -2359,12 +2374,11 @@ export async function processUnoPlayMulti(
     const finished = await finishUnoRound(supabase, gameId, session, {
       patch,
       hands: mergeHandWrites(handWrites),
-      series: seriesAward(
+      award: {
         winnerId,
-        withHandWrites(hands, handWrites),
-        (session.eliminated_player_ids ?? []).length,
-        session
-      ),
+        hands: withHandWrites(hands, handWrites),
+        eliminatedCount: (session.eliminated_player_ids ?? []).length,
+      },
       spectatorIds: [playerId],
     })
     return finishOutcome(finished)
@@ -2708,12 +2722,11 @@ export async function processUnoDraw(
           status_message: end.statusMessage,
         },
         hands: writes,
-        series: seriesAward(
-          end.winnerId,
-          withHandWrites(handsAfter, [{ player_id: playerId, cards: [] }]),
-          outcome.nextEliminated.length,
-          session
-        ),
+        award: {
+          winnerId: end.winnerId,
+          hands: withHandWrites(handsAfter, [{ player_id: playerId, cards: [] }]),
+          eliminatedCount: outcome.nextEliminated.length,
+        },
         spectatorIds: [playerId],
       })
       return finishOutcome(ended)
@@ -3210,12 +3223,11 @@ async function processUnoColorRouletteReveal(
           status_message: end.statusMessage,
         },
         hands: writes,
-        series: seriesAward(
-          end.winnerId,
-          withHandWrites(hands, [{ player_id: playerId, cards: [] }]),
-          outcome.nextEliminated.length,
-          session
-        ),
+        award: {
+          winnerId: end.winnerId,
+          hands: withHandWrites(hands, [{ player_id: playerId, cards: [] }]),
+          eliminatedCount: outcome.nextEliminated.length,
+        },
         spectatorIds: [playerId],
       })
       return finishOutcome(ended)
@@ -3654,8 +3666,24 @@ async function expireUnoTurn(
   ): Promise<{ error?: string; skipped?: boolean; idle?: boolean }> => {
     const result = await pending
     if (result.error === UNO_TIMES_UP_ERROR) return {}
-    // the turn that was due has been replaced (a move landed after the due check): nothing is due, nothing was written
-    if (result.already || result.stale) return { skipped: true, idle: true }
+    if (result.already) return { skipped: true, idle: true }
+    if (result.stale) {
+      // The version moved after the due check. A move, handoff or deadline restart replaced the turn (nothing is due); but a
+      // deadline-preserving write (an UNO call keeps the deadline and does not need the turn) changes the version and leaves
+      // the SAME turn overdue: that is not idle. The turn is the same while the seat and its deadline are unchanged.
+      const { data: now, error: nowError } = await supabase
+        .from('uno_sessions')
+        .select('phase, current_turn_index, turn_deadline_at')
+        .eq('game_id', gameId)
+        .maybeSingle()
+      if (nowError) return { error: internalErrorMessage('uno', nowError) }
+      if (!now || now.phase === 'finished') return { skipped: true, idle: true }
+      const sameTurn =
+        now.current_turn_index === session.current_turn_index && now.turn_deadline_at === session.turn_deadline_at
+      // still overdue: a conflict (skipped without idle) the timer answers with 409 and retries against the new version
+      if (sameTurn && new Date(now.turn_deadline_at as string) <= new Date()) return { skipped: true }
+      return { skipped: true, idle: true }
+    }
     // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200
     if (result.error && result.error !== INTERNAL_ERROR_MESSAGE) {
       const { data: now, error: phaseError } = await supabase

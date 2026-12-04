@@ -718,6 +718,8 @@ describe('every Uno finish site is one finish_uno_session call', () => {
 
     it('a knockout that does NOT end the round is ONE apply_uno_move call with the draw (no finish call, no separate write)', async () => {
       const t = duel({ uno_no_mercy_win: 'first_out' })
+      const pileBefore = (t.uno_sessions[0].draw_pile as { id: string }[]).map((c) => c.id)
+      const knockedHandBefore = (t.uno_player_hands[0].cards as { id: string }[]).map((c) => c.id)
       const db = makeDb(t)
       const rec = recordWrites(db)
       expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
@@ -736,8 +738,10 @@ describe('every Uno finish site is one finish_uno_session call', () => {
       expect(t.players[0].spectator).toBe(true)
       expect(t.uno_sessions[0].phase).not.toBe('finished')
       expect(t.games[0].status).toBe('active')
-      // every card is in exactly one place: the drawn ones went back with the knocked-out hand
-      expect(((t.uno_sessions[0].draw_pile as unknown[]) ?? []).length).toBe(3 - 2 + 26)
+      // every card is in exactly one place: the final pile is the original pile plus the knocked-out player's original hand
+      // (the penalty cards they drew went back with it), each id once, whatever the shuffle order
+      const pileAfter = ((t.uno_sessions[0].draw_pile as { id: string }[]) ?? []).map((c) => c.id)
+      expect([...pileAfter].sort()).toEqual([...pileBefore, ...knockedHandBefore].sort())
     })
 
     it('a lost or failed move leaves the knockout unapplied (nothing half-done: the drawer retries the whole draw)', async () => {
@@ -945,6 +949,29 @@ describe('the game timer', () => {
     expect(t.games[0].status).toBe('finished')
     // individual ranking: the lowest single hand (C, 4 points) wins
     expect(t.uno_sessions[0].winner_player_id).toBe('C')
+  })
+
+  it('the last finisher takes the series award when the first finisher already left (the award reads the FINAL finish order)', async () => {
+    const t = going()
+    Object.assign(t.uno_sessions[0], {
+      turn_order: ['A', 'B'],
+      current_turn_index: 0,
+      // C went out first and then left: no hand row, a placement but no seat
+      finish_order: ['C'],
+      left_player_ids: ['C'],
+      winner_player_id: null,
+    })
+    t.players = t.players.filter((p) => p.id === 'A' || p.id === 'B')
+    t.uno_player_hands = t.uno_player_hands.filter((h) => h.player_id === 'A' || h.player_id === 'B')
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({})
+    const [call] = finishCalls(rec)
+    expect(t.uno_sessions[0].finish_order).toEqual(['C', 'A'])
+    // A's own placement is the heir: B's hand (9) is the award, and the finish was accepted
+    expect(call.args.p_series).toEqual({ winner_id: 'A', points: 9 })
+    expect(t.games[0].uno_series_scores).toEqual({ A: 9 })
+    expect(t.games[0].status).toBe('finished')
   })
 
   it('a timed finish where every seat was knocked out has NO winner and awards no series points', async () => {
@@ -1469,6 +1496,22 @@ describe('review round fixes (6178630509): a delegated timer action acts only on
       expect(rec.rpcs).toEqual([])
       // nothing was written: the tables are exactly what the manual move left
       expect(t).toEqual(expected)
+    })
+
+    it(`${c.name}: a deadline-preserving write (an UNO call) between the due check and the action leaves the turn overdue: a conflict, never idle`, async () => {
+      const t = dueTurn()
+      let reads = 0
+      const db = makeDb(t, {
+        afterSessionRead: (table) => {
+          if (table !== 'uno_sessions' || ++reads !== 1) return
+          // the call changes the version but keeps the seat and the (past) deadline
+          t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+        },
+      })
+      const rec = recordWrites(db)
+      expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true, conflict: true })
+      expect(rec.mutations).toEqual([])
+      expect(rec.rpcs).toEqual([])
     })
 
     it(`${c.name}: with no move in between the same expiry does act (the guard is not a blanket refusal)`, async () => {

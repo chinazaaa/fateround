@@ -4,6 +4,9 @@
 #
 #   DB=postgresql://postgres:postgres@127.0.0.1:54322/postgres supabase/tests/finish-session-locks.sh
 #
+# Needs GNU `timeout` on PATH, or `gtimeout` (macOS: `brew install coreutils` provides gtimeout); the script uses whichever it
+# finds and stops with an installation message, before it creates or cleans up anything, when neither exists.
+#
 # Case A (Uno double finish): session F1 runs finish_uno_session() and keeps its transaction open (the lock held).
 # Session F2 runs the SAME finish (an identical payload, with series points) at the SAME expected version. The test
 # asserts F2 is observed WAITING on F1, and that once F1 commits F2 answers `already_finished` (not a second
@@ -39,18 +42,53 @@ case "$DB" in
     exit 1
     ;;
 esac
+# Every call below is bounded by an external deadline: GNU timeout, or gtimeout (macOS coreutils without the gnubin PATH).
+# Resolved before anything is created or cleaned up.
+TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
+if [ -z "$TIMEOUT_BIN" ]; then
+  echo "FAIL: neither 'timeout' nor 'gtimeout' is on PATH (install GNU coreutils: apt-get install coreutils / brew install coreutils)" >&2
+  exit 1
+fi
 # Every run gets its OWN application names, advisory-lock gate, fixture game ids and player ids, and its cleanup only
 # touches those: a second run against the same database never terminates the first run's sessions or deletes its rows.
-RUN="$(printf '%04x' $((RANDOM % 65536)))"
+# The per-run namespace (RUN) is RESERVED in the database before anything is cleaned up: a background session takes the advisory
+# lock (1179796556, RUN as an integer) and holds it for the whole run. A RUN that another live run already owns is never used (a
+# new one is drawn; the holder's application name 'finns-RUN' is outside the 'fin-RUN-%' cleanup pattern), so the startup cleanup can never terminate that run's workers or delete its fixtures.
+NS_PID=""
+NS_OUT=""
+trap '[ -n "$NS_PID" ] && kill "$NS_PID" 2>/dev/null; [ -n "$NS_OUT" ] && rm -f "$NS_OUT"; true' EXIT
+NS_OUT="$(mktemp)"
+for _ in $(seq 1 30); do
+  RUN="$(printf '%04x' $((RANDOM % 65536)))"
+  : >"$NS_OUT"
+  # the holder lives as long as the run (its own, longer deadline); it answers `reserved` or `taken` and exits at once when taken
+  printf 'select pg_try_advisory_lock(1179796556, %s) as got \\gset\n\\if :got\n\\echo reserved\nselect pg_sleep(3000);\n\\else\n\\echo taken\n\\endif\n' "$((16#$RUN))" |
+    PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=3100000 -c lock_timeout=30000" "$TIMEOUT_BIN" -k 5 3200 psql "$DB" -X -q -t -A -c "set application_name = 'finns-$RUN'" -f - >"$NS_OUT" 2>&1 &
+  NS_PID=$!
+  for _ in $(seq 1 100); do
+    grep -qE '^(reserved|taken)$' "$NS_OUT" && break
+    kill -0 "$NS_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  grep -q '^reserved$' "$NS_OUT" && break
+  if ! grep -q '^taken$' "$NS_OUT"; then
+    echo "FAIL: could not reserve a run namespace in the database: $(cat "$NS_OUT")" >&2
+    exit 1
+  fi
+  wait "$NS_PID" 2>/dev/null || true
+  NS_PID=""
+  RUN=""
+done
+[ -n "$RUN" ] || { echo "FAIL: could not reserve a free run namespace (30 draws were all owned by other runs)" >&2; exit 1; }
 S="$(printf '%s' "$RUN" | tr 'a-f' 'A-F')" # game ids are upper-cased by the functions: the per-run suffix must already be upper case
 TMPD=""
-GATE=$((100000 + RANDOM))
+GATE=$((100000 + 16#$RUN)) # unique per reserved RUN
 # Every database call is bounded: finite connect, statement and lock timeouts, so a conflicting lock held by some other
 # transaction (on startup, on exit, or in a poll) fails the call instead of hanging CI. (The gate worker and the case
 # workers are separate psql processes by design: their waits are exactly what the cases observe.)
-# EVERY psql call also has an EXTERNAL deadline (timeout): a connection string that carries its own options (keyword / value form,
+# EVERY psql call also has an EXTERNAL deadline ($TIMEOUT_BIN): a connection string that carries its own options (keyword / value form,
 # percent-encoded names) could disable the server-side timeouts, but it can never make a client wait forever.
-psqlq() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_timeout=30000" timeout -k 5 60 psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
+psqlq() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_timeout=30000" "$TIMEOUT_BIN" -k 5 60 psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
 # The background clients (the gate and the case workers) are separate psql processes by design, but they are bounded too:
 # a finite connect deadline, a statement / lock deadline long enough for the intended gate wait (the gate itself sleeps at
 # most 120s), and their LOCAL pids are tracked so the exit handler can stop and reap them even when no backend of theirs
@@ -58,7 +96,7 @@ psqlq() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_tim
 WORKERS=()
 # The worker name is set IN the session (before the case SQL): an `application_name` carried by the connection URI in $DB would
 # otherwise win over PGAPPNAME and the polls could never find the worker.
-psqlw() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=150000 -c lock_timeout=150000" exec timeout -k 5 200 psql "$DB" -X -q -c "set application_name = '${PGAPPNAME:-psqlw}'" "$@"; }
+psqlw() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=150000 -c lock_timeout=150000" exec "$TIMEOUT_BIN" -k 5 200 psql "$DB" -X -q -c "set application_name = '${PGAPPNAME:-psqlw}'" "$@"; }
 track() { WORKERS+=("$1"); }
 
 cleanup() {
@@ -69,6 +107,9 @@ cleanup() {
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
   psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
+  # the namespace is released LAST: until the fixtures are gone no other run can draw this RUN
+  [ -n "$NS_PID" ] && { kill "$NS_PID" 2>/dev/null || true; wait "$NS_PID" 2>/dev/null || true; }
+  [ -n "$NS_OUT" ] && rm -f "$NS_OUT"
   return 0
 }
 trap cleanup EXIT
@@ -210,7 +251,9 @@ W1=$!
 track $W1
 wait_for "the rematch holds the games lock" "select exists (select 1 from pg_stat_activity where application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_B="$TMPD/out_B"
-PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_uno_session('FINLB$S', '$VER', '{\"status_message\":\"expired\"}'::jsonb, '[]'::jsonb, null, null, '{\"sessions_played\":1,\"session_started_at\":\"2026-01-01T00:00:00Z\"}'::jsonb)->>'status' || '/' || coalesce(public.finish_uno_session('FINLB$S', '$VER', '{}'::jsonb, '[]'::jsonb, null, null, '{\"sessions_played\":1}'::jsonb)->>'reason', '')" >"$OUT_B" 2>&1 &
+# ONE finish call: status and reason are read from the SAME racing result (two calls could pass on `lost` without a reason plus a
+# second call that answers `round`)
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "with r as materialized (select public.finish_uno_session('FINLB$S', '$VER', '{\"status_message\":\"expired\"}'::jsonb, '[]'::jsonb, null, null, '{\"sessions_played\":1,\"session_started_at\":\"2026-01-01T00:00:00Z\"}'::jsonb) as j) select (j->>'status') || '/' || coalesce(j->>'reason', '') from r" >"$OUT_B" 2>&1 &
 W_B=$!
 track $W_B
 wait_for "the expiry waits on the rematch" "select exists (select 1 from pg_stat_activity w where w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
