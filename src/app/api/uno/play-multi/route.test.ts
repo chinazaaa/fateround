@@ -27,7 +27,7 @@ const call = () =>
     new NextRequest('https://x.test/api/uno/play-multi', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ gameId: 'abcd', resumeToken: 'ABCD1234', cardIds: ['c1','c2'] }),
+      body: JSON.stringify({ gameId: 'abcd', resumeToken: 'ABCD1234', cardIds: ['c1', 'c2'] }),
     })
   )
 
