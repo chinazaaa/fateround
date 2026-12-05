@@ -81,7 +81,9 @@ language sql
 immutable
 set search_path = public, pg_temp
 as $fn$
-  select case
+  -- a missing key makes its jsonb_typeof / ->> comparison NULL (not false), which the `and` chain would carry out as NULL and
+  -- `if not` would let through: coalesce so a missing required field is rejected
+  select coalesce(case
     when jsonb_typeof(p_move) is distinct from 'object' then false
     else
       jsonb_typeof(p_move->'player_id') = 'string'
@@ -97,7 +99,7 @@ as $fn$
                 or jsonb_typeof(t->'row') is distinct from 'number' or not public.scrabble_is_int4(t->>'row')
                 or jsonb_typeof(t->'col') is distinct from 'number' or not public.scrabble_is_int4(t->>'col'))
            else false end
-  end
+  end, false)
 $fn$;
 
 revoke execute on function public.scrabble_last_move_ok(jsonb) from public, anon, authenticated;

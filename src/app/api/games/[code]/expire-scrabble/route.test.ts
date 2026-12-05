@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { NextRequest } from 'next/server'
+import { DB_UPDATING_MESSAGE } from '@/lib/api-errors'
 
 vi.mock('server-only', () => ({}))
 const state = vi.hoisted(() => ({
@@ -65,5 +66,12 @@ describe('POST /api/games/[code]/expire-scrabble', () => {
   it('a real failure is a 500', async () => {
     state.result = { finished: false, error: 'x' }
     expect((await call()).status).toBe(500)
+  })
+
+  it('a missing finish function (database behind the app) is the retryable 503 with the updating line', async () => {
+    state.result = { finished: false, error: DB_UPDATING_MESSAGE }
+    const res = await call()
+    expect(res.status).toBe(503)
+    expect(await res.json()).toEqual({ error: DB_UPDATING_MESSAGE })
   })
 })

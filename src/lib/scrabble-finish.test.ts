@@ -93,8 +93,11 @@ describe('a non-finishing move is ONE apply_scrabble_move call', () => {
   it('an exchange commits the new bag and the new rack together and conserves the tiles', async () => {
     const db = setup({ session: { bag: ['X', 'Y', 'Z', 'Q', 'J', 'V', 'W', 'B'] } })
     const before = totalTiles(db.session, db.states)
+    // random = 0 makes the shuffle deterministic: [bag..., returned A T E] becomes Y Z Q J V W B A T E X, so the three drawn tiles are Y Z Q
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0)
 
     const result = await processScrabbleExchange(db.supabase, 'G', 'A', [0, 1, 2])
+    random.mockRestore()
 
     expect(result).toEqual({})
     expect(db.rpcCalls.map((c) => c.name)).toEqual(['apply_scrabble_move'])
@@ -102,7 +105,9 @@ describe('a non-finishing move is ONE apply_scrabble_move call', () => {
     expect(db.session.consecutive_passes).toBe(1)
     expect(db.session.current_turn_index).toBe(1)
     expect(totalTiles(db.session, db.states)).toBe(before)
-    expect(db.states[0].rack).toHaveLength(7)
+    // both tile changes were stored: the kept tiles plus the three drawn, and the bag with the returned tiles shuffled in
+    expect(db.states[0].rack).toEqual(['S', 'R', 'N', 'O', 'Y', 'Z', 'Q'])
+    expect(db.session.bag).toEqual(['J', 'V', 'W', 'B', 'A', 'T', 'E', 'X'])
   })
 
   it('a pass advances the turn and counts the pass', async () => {
@@ -311,7 +316,10 @@ describe('every way a round ends is ONE finish_scrabble_session call', () => {
   it('the tiles of the round are the same before and after a finish', async () => {
     const db = setup({ session: { bag: [], consecutive_passes: 3 }, racks: [['A', 'B'], ['Q']] })
     const before = totalTiles(db.session, db.states)
-    await processScrabblePass(db.supabase, 'G', 'A')
+    expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({})
+    // the round really finished (not a no-op that trivially keeps the total)
+    expect(db.session.phase).toBe('finished')
+    expect(db.game.status).toBe('finished')
     expect(totalTiles(db.session, db.states)).toBe(before)
   })
 
