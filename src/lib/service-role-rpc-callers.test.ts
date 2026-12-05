@@ -1,0 +1,150 @@
+// @vitest-environment node
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, relative, sep } from 'node:path'
+import ts from 'typescript'
+import { describe, expect, it } from 'vitest'
+
+/**
+ * These database functions are granted to service_role ONLY (their migrations revoke them from public, anon and
+ * authenticated): a call through the anon client fails at runtime, and does so only on the rarely-taken path that
+ * reaches it (an expired room, a lost finish race). So every call site is pinned here: a new one must be added to
+ * the list, which is the moment to check it runs on a service-role client. The inventory counts the literal call
+ * expressions per file (a second call in an audited file is as unreviewed as a call in a new file).
+ */
+const ALLOWED: Record<string, Record<string, number>> = {
+  settle_host_leave: { 'src/app/api/players/route.ts': 1 },
+  end_game_if_host_alone: { 'src/app/api/players/route.ts': 1 },
+  remove_player_if_game_open: { 'src/lib/codewords.ts': 1 },
+  claim_host_transfer: { 'src/app/api/games/[code]/claim-host/route.ts': 1 },
+}
+
+/**
+ * The number of `<expr>.rpc('fn', …)` call expressions per function name in `source`, found with the TypeScript parser, so formatting
+ * does not matter (a comment or line break between the parts of the call is still one call; the text of a comment or a string that
+ * merely contains `.rpc('fn')` is not a call) and an escaped literal (`'remove_player_if_game_\u006fpen'`) counts under its DECODED
+ * name. Every file is parsed (no text prefilter: an escape hides the name from a text search), with the grammar its extension
+ * selects (a `.ts` file must not be read as TSX: `<T>x` is a type assertion there). The name must be a string literal (a template
+ * without substitutions counts).
+ */
+/** The expression inside any parentheses, non-null assertion or type assertion: `(client.rpc)('f')`, `client.rpc!('f')` and `(client.rpc as T)('f')` call the same method as `client.rpc('f')`. */
+const unwrap = (node: ts.Expression): ts.Expression => {
+  let n = node
+  while (
+    ts.isParenthesizedExpression(n) ||
+    ts.isNonNullExpression(n) ||
+    ts.isAsExpression(n) ||
+    ts.isTypeAssertionExpression(n) ||
+    ts.isSatisfiesExpression(n) ||
+    // An instantiation expression (TS 4.7): `(client.rpc<T>)('f')` calls rpc with the literal name too.
+    ts.isExpressionWithTypeArguments(n)
+  )
+    n = n.expression
+  return n
+}
+
+function rpcCallCounts(source: string, fileName = 'x.ts'): Record<string, number> {
+  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true)
+  const counts: Record<string, number> = {}
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression)
+      const isRpc =
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === 'rpc') ||
+        (ts.isElementAccessExpression(callee) &&
+          ts.isStringLiteralLike(unwrap(callee.argumentExpression)) &&
+          (unwrap(callee.argumentExpression) as ts.StringLiteralLike).text === 'rpc')
+      const first = node.arguments[0] && unwrap(node.arguments[0])
+      if (isRpc && first && ts.isStringLiteralLike(first)) counts[first.text] = (counts[first.text] ?? 0) + 1
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return counts
+}
+
+const countRpcCalls = (source: string, fn: string, fileName = 'x.ts'): number =>
+  rpcCallCounts(source, fileName)[fn] ?? 0
+
+// Not source: dependencies and build output (a mobile or package install can carry thousands of files).
+const SKIPPED_DIRS = new Set(['node_modules', 'dist', 'build', '.next', '.expo', 'ios', 'android', 'coverage'])
+
+function sourceFiles(dir: string, out: string[] = []): string[] {
+  for (const name of readdirSync(dir)) {
+    if (SKIPPED_DIRS.has(name)) continue
+    const full = join(dir, name)
+    if (statSync(full).isDirectory()) sourceFiles(full, out)
+    else if (/\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name)) out.push(full)
+  }
+  return out
+}
+
+describe('the RPC call matcher', () => {
+  it.each([
+    `c.rpc('f', {})`,
+    `c.rpc ('f', {})`,
+    `c.rpc(\n 'f',`,
+    `c.rpc\n(\n"f")`,
+    'c.rpc(`f`)',
+    `c.rpc /* why */ ('f', {})`,
+    `c.rpc(/* why */ 'f', {})`,
+    `c?.rpc('f')`,
+    `c['rpc']('f')`,
+    `(c.rpc)('f', {})`,
+    `((c.rpc))('f')`,
+    `c.rpc(('f'), {})`,
+    `(c.rpc)(('f'))`,
+    `(c?.rpc)('f')`,
+    `(c.rpc<Args>)('f', {})`,
+    `(c.rpc<Args, Res>)?.('f')`,
+    `((c.rpc<Args>))('f')`,
+    `c[('rpc')]('f')`,
+  ])('counts %j as a call of f', (src) => {
+    expect(countRpcCalls(src, 'f')).toBe(1)
+  })
+  it.each([
+    `// c.rpc('f', {})`,
+    `/* c.rpc('f', {}) */ g()`,
+    `const s = "c.rpc('f')"`,
+    `c.rpc('fg', {})`,
+    `c.rpc(name)`,
+    `c.other('f')`,
+  ])('does not count %j', (src) => {
+    expect(countRpcCalls(src, 'f')).toBe(0)
+  })
+  it('counts an escaped literal under its decoded name', () => {
+    expect(countRpcCalls(`client.rpc('remove_player_if_game_\\u006fpen', args)`, 'remove_player_if_game_open')).toBe(1)
+  })
+  it('reads a .ts file as TypeScript, not TSX (a type assertion does not swallow the next call)', () => {
+    const src = `const typed = <Client>client\ntyped.rpc('f')`
+    expect(countRpcCalls(src, 'f', 'x.ts')).toBe(1)
+  })
+  it('counts a call through a non-null assertion or a type assertion', () => {
+    expect(countRpcCalls(`client.rpc!('f', args)`, 'f')).toBe(1)
+    expect(countRpcCalls(`(client.rpc as Fn)('f', args)`, 'f')).toBe(1)
+    expect(countRpcCalls(`client['rpc']!('f', args)`, 'f')).toBe(1)
+  })
+  it('counts every call', () => {
+    expect(countRpcCalls(`a.rpc('f'); b.rpc('f'); c.rpc('g')`, 'f')).toBe(2)
+  })
+})
+
+describe('service-role-only database functions', () => {
+  // The web app AND every other client of the same database (the mobile app, the shared packages): a mobile module that calls one of
+  // these would meet the permission error only when it runs that path, so it is part of the inventory, not exempt from it.
+  const files = ['src', 'apps/mobile', 'packages'].flatMap((root) => {
+    const dir = join(process.cwd(), root)
+    return statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? sourceFiles(dir) : []
+  })
+
+  // Each file is parsed once; the counts are looked up per audited function below.
+  const parsed = files.map((f) => ({
+    path: relative(process.cwd(), f).split(sep).join('/'),
+    counts: rpcCallCounts(readFileSync(f, 'utf8'), f),
+  }))
+
+  it.each(Object.entries(ALLOWED))('%s is called only from the audited call sites', (fn, allowed) => {
+    const callers: Record<string, number> = {}
+    for (const { path, counts } of parsed) if ((counts[fn] ?? 0) > 0) callers[path] = counts[fn]
+    expect(callers).toEqual(allowed)
+  })
+})

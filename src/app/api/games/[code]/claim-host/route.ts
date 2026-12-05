@@ -30,60 +30,31 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   const playerId = auth.player.id
   const isBot = (auth.player as { is_bot?: boolean }).is_bot === true
   const isSpectator = (auth.player as { spectator?: boolean }).spectator === true
-  const newHostUserId = (auth.player as { user_id?: string | null }).user_id ?? null
-
   const newHostToken = generateToken()
 
-  // Try the named-nominee swap first. Succeeds while this player is still the pending
-  // nominee — atomic on the row, so a second racing claim of the same shape gets 409.
-  const { data: namedUpdate, error: namedError } = await supabase
-    .from('games')
-    .update({
-      host_token: newHostToken,
-      pending_host_player_id: null,
-      pending_host_nominated_at: null,
-      host_player_id: playerId,
-      host_user_id: newHostUserId,
-    })
-    .eq('id', gameId)
-    .eq('pending_host_player_id', playerId)
-    .select('id')
-    .maybeSingle()
-
-  if (namedError) {
-    return NextResponse.json({ error: 'Failed to claim host transfer' }, { status: 500 })
-  }
-  if (namedUpdate) {
-    return NextResponse.json({ ok: true, hostToken: newHostToken }, { status: 200 })
-  }
-
-  // Not the named nominee. Fall through to the open-claim path: any remaining
-  // non-bot, non-spectator player may claim if the nomination has been stale
-  // for OPEN_CLAIM_AFTER_SECONDS. Prevents a nominee ignoring the banner from
-  // stalling the game for the idle-reaper window.
-  const OPEN_CLAIM_AFTER_SECONDS = 60
+  // Fast rejection from the snapshot above. The nomination is a HINT, re-validated under the lock where it is used (below).
   if (isBot || isSpectator) {
     return NextResponse.json({ error: 'No pending host transfer for you' }, { status: 409 })
   }
-  const cutoff = new Date(Date.now() - OPEN_CLAIM_AFTER_SECONDS * 1000).toISOString()
-  const { data: openUpdate, error: openError } = await supabase
-    .from('games')
-    .update({
-      host_token: newHostToken,
-      pending_host_player_id: null,
-      pending_host_nominated_at: null,
-      host_player_id: playerId,
-      host_user_id: newHostUserId,
-    })
-    .eq('id', gameId)
-    .not('pending_host_player_id', 'is', null)
-    .lt('pending_host_nominated_at', cutoff)
-    .select('id')
-    .maybeSingle()
-  if (openError) {
+
+  // The swap is ONE database call (claim_host_transfer): under the games row lock, with the claimant's own seat locked, it
+  // re-validates the claimant (seated, not a bot, not a spectator, not a recorded Word Rush leaver) and then swaps the token and
+  // the host linkage, for the named nominee, or for any eligible player once the nomination has been stale for
+  // OPEN_CLAIM_AFTER_SECONDS (so a nominee ignoring the banner cannot stall the game for the idle-reaper window). The checks above
+  // are only a fast rejection from a snapshot: a nominee who starts spectating after it (an update that takes no games lock and
+  // does not touch the nomination) cannot receive the host token, because the locked row decides. Two racing claims serialise on
+  // the games row, so the second gets 409.
+  const OPEN_CLAIM_AFTER_SECONDS = 60
+  const { data, error } = await supabase.rpc('claim_host_transfer', {
+    p_game_id: gameId,
+    p_player_id: playerId,
+    p_new_host_token: newHostToken,
+    p_open_after_seconds: OPEN_CLAIM_AFTER_SECONDS,
+  })
+  if (error) {
     return NextResponse.json({ error: 'Failed to claim host transfer' }, { status: 500 })
   }
-  if (!openUpdate) {
+  if ((data as { status?: string } | null)?.status !== 'claimed') {
     return NextResponse.json({ error: 'No pending host transfer for you' }, { status: 409 })
   }
   return NextResponse.json({ ok: true, hostToken: newHostToken }, { status: 200 })

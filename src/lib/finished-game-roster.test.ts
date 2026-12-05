@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import ts from 'typescript'
 
 /**
  * Guard: a finished game's roster is immutable.
@@ -28,12 +29,121 @@ const deleteHandler = (() => {
   return ROUTE.slice(start)
 })()
 
+/**
+ * The call expressions of the two functions that make up the leave (the `DELETE` handler and `removePlayer`), found with the TypeScript
+ * parser, so a comment or a string that merely contains a call's text is not a call, the quote style of a literal does not matter, and a
+ * helper declared elsewhere in the file (never called by the leave) does not count.
+ */
+const deleteCalls = (() => {
+  const file = ts.createSourceFile('route.ts', ROUTE, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const declaration = (name: string) => {
+    const found = file.statements.find(
+      (st): st is ts.FunctionDeclaration => ts.isFunctionDeclaration(st) && st.name?.text === name
+    )
+    expect(found?.body, `${name} declaration not found`).toBeDefined()
+    return found!.body!
+  }
+  const bodies = { DELETE: declaration('DELETE'), removePlayer: declaration('removePlayer') }
+  /**
+   * `skipNestedFunctions`: the calls that the leave itself makes. A call inside a function declared in the body (an arrow function or a
+   * local function) is not one of them unless that function is invoked, which this search cannot tell: it is left out, so a guarded
+   * removal moved into an uncalled local function fails the positive assertions. The negative one (a direct seat delete) keeps every call.
+   */
+  const callsIn = (bodyNodes: ts.Node[], skipNestedFunctions = false) => {
+    const calls: ts.CallExpression[] = []
+    const visit = (node: ts.Node) => {
+      if (skipNestedFunctions && ts.isFunctionLike(node)) return
+      if (ts.isCallExpression(node)) calls.push(node)
+      ts.forEachChild(node, visit)
+    }
+    bodyNodes.forEach((n) => ts.forEachChild(n, visit))
+    return calls
+  }
+  const removePlayerCalls = callsIn([bodies.removePlayer], true)
+  const allCalls = callsIn([bodies.DELETE, bodies.removePlayer])
+  /** `<expr>.status === 'finished'` (any parentheses / casts around the receiver). */
+  const isFinishedStatusCheck = (e: ts.Expression): boolean =>
+    ts.isBinaryExpression(e) &&
+    e.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+    ts.isStringLiteralLike(e.right) &&
+    e.right.text === 'finished' &&
+    ts.isPropertyAccessExpression(e.left) &&
+    e.left.name.text === 'status'
+  // The statements of `removePlayer` itself (not of a nested function): the guard is the `if` whose condition is the finished check, and
+  // the per-game branches are the `if (isXGame(gameType))` statements.
+  const statements = bodies.removePlayer.statements
+  const guard = statements.find(
+    (st): st is ts.IfStatement => ts.isIfStatement(st) && isFinishedStatusCheck(st.expression)
+  )
+  // A compound condition (`isChessGame(gameType) && flag`) is a per-game branch too: the game-type check is looked for anywhere in it.
+  const isGameTypeCheck = (n: ts.Node): boolean => {
+    if (
+      ts.isCallExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      /^is[A-Z]\w*Game$/.test(n.expression.text) &&
+      n.arguments.length === 1 &&
+      ts.isIdentifier(n.arguments[0]) &&
+      (n.arguments[0] as ts.Identifier).text === 'gameType'
+    )
+      return true
+    return ts.forEachChild(n, (child) => (isGameTypeCheck(child) ? true : undefined)) ?? false
+  }
+  const branchStarts = statements
+    .filter((st): st is ts.IfStatement => ts.isIfStatement(st) && isGameTypeCheck(st.expression))
+    .map((st) => st.getStart(file))
+  return {
+    /** Start offset (in the route file) of the finished-roster guard statement of `removePlayer`; -1 when there is none. */
+    guardAt: guard ? guard.getStart(file) : -1,
+    /** The guard statement's own source text. */
+    guardText: guard ? guard.getText(file) : '',
+    /** Start offsets of the `if (isXGame(gameType))` branches of `removePlayer`. */
+    branchStarts,
+    /** Start offsets of calls to the plain function `name(...)` in the executable body of `removePlayer`. */
+    named: (name: string) =>
+      removePlayerCalls
+        .filter((c) => ts.isIdentifier(c.expression) && c.expression.text === name)
+        .map((c) => c.getStart(file)),
+    /** Whether some chain `<...>.from('players')<...>.delete()` is called in `DELETE` or `removePlayer` (a direct, unguarded seat delete). */
+    directPlayersDelete: () =>
+      allCalls.some((c) => {
+        if (!ts.isPropertyAccessExpression(c.expression) || c.expression.name.text !== 'delete') return false
+        let e: ts.Expression = c.expression.expression
+        for (;;) {
+          if (ts.isCallExpression(e)) {
+            if (
+              ts.isPropertyAccessExpression(e.expression) &&
+              e.expression.name.text === 'from' &&
+              e.arguments[0] &&
+              ts.isStringLiteralLike(e.arguments[0]) &&
+              e.arguments[0].text === 'players'
+            )
+              return true
+            e = e.expression
+          } else if (
+            ts.isPropertyAccessExpression(e) ||
+            ts.isParenthesizedExpression(e) ||
+            ts.isNonNullExpression(e) ||
+            ts.isAsExpression(e)
+          )
+            // `(admin.from('players')).delete()` is the same direct delete as the plain chain.
+            e = e.expression
+          else return false
+        }
+      }),
+  }
+})()
+
 describe('removal from a finished game', () => {
   it('is a no-op rather than a delete', () => {
     // The guard, and the fact it returns the retained shape — not that they are adjacent.
     // There is an unsubscribe step between them (see below).
-    expect(deleteHandler).toMatch(/if \(\(game as \{ status\?: string \}\)\.status === 'finished'\) \{/)
+    expect(deleteCalls.guardAt, 'the finished-roster guard statement of removePlayer').toBeGreaterThan(-1)
     expect(deleteHandler).toMatch(/return NextResponse\.json\(\{ success: true, retained: true \}\)/)
+    // ...and that the guard itself RETURNS it (the helper's declaration alone proves nothing: a finished seat would fall through to the
+    // engine's bare delete if the guard stopped returning it).
+    expect(deleteCalls.guardText, 'the finished branch returns the retained response').toMatch(
+      /return\s+retainedLeaveResponse\(/
+    )
   })
 
   it('answers 200, because the client navigates away either way', () => {
@@ -45,20 +155,25 @@ describe('removal from a finished game', () => {
   it('runs BEFORE the per-game removal branches', () => {
     // The load-bearing property. Every `isXGame(gameType)` branch calls its own removal helper
     // and returns, so a guard below even one of them silently misses that game.
-    const guardAt = deleteHandler.search(/status === 'finished'\) \{/)
+    const guardAt = deleteCalls.guardAt
     expect(guardAt).toBeGreaterThan(-1)
 
-    const branches = [...deleteHandler.matchAll(/\bif \(is[A-Z]\w*Game\(gameType\)\)/g)]
+    const branches = deleteCalls.branchStarts
     expect(branches.length, 'expected the per-game removal branches').toBeGreaterThanOrEqual(10)
-    for (const branch of branches) {
-      expect(branch.index!, `guard must precede ${branch[0]}`).toBeGreaterThan(guardAt)
+    for (const at of branches) {
+      expect(at, `guard must precede the branch at offset ${at}`).toBeGreaterThan(guardAt)
     }
   })
 
   it('runs before the generic delete too', () => {
-    const guardAt = deleteHandler.search(/status === 'finished'/)
-    const genericDelete = deleteHandler.search(/from\('players'\)\s*\.delete\(\)/)
-    expect(genericDelete).toBeGreaterThan(guardAt)
+    const guardAt = deleteCalls.guardAt
+    expect(guardAt).toBeGreaterThan(-1)
+    // The generic removal is the conditional `remove_player_if_game_open` (it re-checks the status under a lock): a real call, after
+    // the finish check, and never a direct delete of the seat (whatever the quote style of the table name).
+    const guarded = deleteCalls.named('removePlayerIfGameOpen')
+    expect(guarded.length, 'expected a removePlayerIfGameOpen call in removePlayer').toBeGreaterThan(0)
+    for (const at of guarded) expect(at).toBeGreaterThan(guardAt)
+    expect(deleteCalls.directPlayersDelete()).toBe(false)
   })
 
   it("unsubscribes the leaver from this game's pushes", () => {

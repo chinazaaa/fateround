@@ -1773,6 +1773,11 @@ export interface WordRushSession {
   status: 'active' | 'finished'
   status_message: string | null
   round_finalize?: WordRushRoundFinalize | null
+  /**
+   * Players who left whose seat deletion is still owed. Empty until the Word Rush leave records them; the host-handoff election
+   * functions already exclude them. Publicly readable like the rest of the row (no column grant narrows it).
+   */
+  leavers?: string[] | null
   created_at: string
   updated_at: string
 }
