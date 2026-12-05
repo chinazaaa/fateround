@@ -1,5 +1,4 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { keepFinishBookkeepingOwed } from '@/lib/finish-bookkeeping-policy'
 import { awardRoomGamePoints } from '@/lib/room-points'
 import { resolveHeadToHeadMatch } from '@/lib/tournament-h2h'
 import { resolveSchoolMatch } from '@/lib/tournament-school'
@@ -139,7 +138,6 @@ export const FINISH_BOOKKEEPING_LEASE_SECONDS = 300
  * replay forever (the record survives Play Again and later finishes of the same game id).
  */
 export const FINISH_BOOKKEEPING_MAX_ATTEMPTS = 5
-const POSTGRES_INT_MAX = 2147483647
 
 /**
  * `none`/`done`: nothing is owed any more (safe to delete the game's source rows).
@@ -159,11 +157,7 @@ export type FinishBookkeepingState = 'none' | 'done' | 'held' | 'retry' | 'error
  */
 export async function recoverFinishBookkeeping(
   supabase: SupabaseClient,
-  gameId: string,
-  // `keepOwed`: never give up at the attempt cap. For games whose Play Again deletes the rows the bookkeeping reads
-  // (UNO), dropping the marker would release that gate and lose the points silently; the attempts are still counted
-  // (the cap only escalates the logging) and the step stays owed until it succeeds.
-  options: { keepOwed?: boolean } = {}
+  gameId: string
 ): Promise<{ state: FinishBookkeepingState; error?: string }> {
   const owner = crypto.randomUUID()
   const { data: claim, error: claimError } = await supabase.rpc('claim_finish_bookkeeping', {
@@ -181,7 +175,6 @@ export async function recoverFinishBookkeeping(
   // owner any more (a takeover after a long stall) so we stop instead of reading rows a replay may delete.
   let lostLease = false
   let renewalFailed = false
-  let renewalMessage = 'bookkeeping lease renewal failed'
   const heartbeat = async () => {
     const { data, error } = await supabase.rpc('renew_finish_bookkeeping', {
       p_game_id: gameId,
@@ -193,10 +186,7 @@ export async function recoverFinishBookkeeping(
     // lease is lost; a renewal error means we cannot prove we still own it, so we stop and retry later instead
     // of starting a step against rows that may belong to a replay.
     if (!error && (data === 'not_owner' || data === 'none')) lostLease = true
-    if (error) {
-      renewalFailed = true
-      renewalMessage = error.message
-    }
+    if (error) renewalFailed = true
     return !error && data === 'renewed'
   }
 
@@ -218,9 +208,7 @@ export async function recoverFinishBookkeeping(
     // No bookkeeping step failed: we just could not prove ownership. Hand the lease back WITHOUT counting an
     // attempt, so transient renewal errors can never reach the attempt cap and drop the marker unrun.
     const { error } = await supabase.rpc('release_finish_bookkeeping', { p_game_id: gameId, p_owner: owner })
-    // The lease is handed back either way, but the renewal failure is a DATABASE error: it is reported (callers answer 500 and
-    // log it), never hidden behind a retryable state that would end up as a "try again in a moment" conflict.
-    return { state: 'error', error: error ? error.message : renewalMessage }
+    return error ? { state: 'error', error: error.message } : { state: 'retry' }
   }
 
   if (ok) {
@@ -232,7 +220,7 @@ export async function recoverFinishBookkeeping(
   const { data, error } = await supabase.rpc('fail_finish_bookkeeping', {
     p_game_id: gameId,
     p_owner: owner,
-    p_max_attempts: options.keepOwed ? POSTGRES_INT_MAX : FINISH_BOOKKEEPING_MAX_ATTEMPTS,
+    p_max_attempts: FINISH_BOOKKEEPING_MAX_ATTEMPTS,
   })
   if (error) return { state: 'error', error: error.message }
   if (data === 'gave_up') {
@@ -240,14 +228,9 @@ export async function recoverFinishBookkeeping(
     console.error(
       `finish bookkeeping for game ${gameId} gave up after ${FINISH_BOOKKEEPING_MAX_ATTEMPTS} attempts; recorded in finish_bookkeeping_failures`
     )
-    // the attempt, the failure record and the marker cleanup stand; a renewal DATABASE error that also happened is still surfaced
-    return renewalFailed ? { state: 'error', error: renewalMessage } : { state: 'done' }
+    return { state: 'done' }
   }
-  // Taken over: the new owner completes the work, but a renewal DATABASE error from this run is still reported.
-  if (data === 'not_owner') return renewalFailed ? { state: 'error', error: renewalMessage } : { state: 'held' }
-  // the failed step is recorded (the attempt is charged); a renewal DATABASE error that also happened is surfaced, not hidden
-  // behind a retryable state
-  return renewalFailed ? { state: 'error', error: renewalMessage } : { state: 'retry' }
+  return { state: data === 'not_owner' ? 'held' : 'retry' }
 }
 
 /** Run the sweep over games whose bookkeeping is still owed (the cron tick). */
@@ -257,20 +240,16 @@ export async function recoverAllFinishBookkeeping(
 ): Promise<{ recovered: number; pending: number; failed: number }> {
   const { data, error } = await supabase
     .from('games')
-    .select('id, game_type')
+    .select('id')
     .not('finish_bookkeeping', 'is', null)
-    // Fair rotation: least-attempted first (a failed attempt charges the marker, see fail_finish_bookkeeping), oldest
-    // first among equals. Games that keep failing (UNO never gives up) sink behind fresh ones instead of occupying
-    // every batch, so newer rounds are always reached; the failing ones still get the spare capacity.
-    .order('finish_bookkeeping->attempts', { ascending: true, nullsFirst: true })
     .order('finished_at', { ascending: true })
     .limit(limit)
   if (error || !data) return { recovered: 0, pending: 0, failed: error ? 1 : 0 }
   let recovered = 0
   let pending = 0
   let failed = 0
-  for (const row of data as Array<{ id: string; game_type?: string | null }>) {
-    const res = await recoverFinishBookkeeping(supabase, row.id, { keepOwed: keepFinishBookkeepingOwed(row.game_type) })
+  for (const row of data as Array<{ id: string }>) {
+    const res = await recoverFinishBookkeeping(supabase, row.id)
     if (res.state === 'done' || res.state === 'none') recovered += 1
     else if (res.state === 'error') failed += 1
     else pending += 1

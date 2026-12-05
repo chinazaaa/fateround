@@ -1,7 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { internalErrorMessage } from '@/lib/api-errors'
 import { recoverFinishBookkeeping } from '@/lib/game-finish'
-import { keepFinishBookkeepingOwed } from '@/lib/finish-bookkeeping-policy'
 
 /**
  * Outcome of finishing a round through its transactional database function (`finish_uno_session`).
@@ -73,11 +72,7 @@ export async function callFinishRpc(
     }
   }
   if (outcome.games_flipped) {
-    // UNO's bookkeeping is never given up (Play Again deletes its inputs), on the finishing request too: concurrent
-    // Play Again attempts can already have charged the marker up to the default cap.
-    const bookkeeping = await recoverFinishBookkeeping(supabase, gameId, {
-      keepOwed: keepFinishBookkeepingOwed(context),
-    })
+    const bookkeeping = await recoverFinishBookkeeping(supabase, gameId)
     // internalErrorMessage LOGS (console.error) and returns the generic line; the finish itself stays a success and the retained
     // marker is retried by the sweep, so the log is the only trace of a failed attempt: name the game in it.
     if (bookkeeping.error)

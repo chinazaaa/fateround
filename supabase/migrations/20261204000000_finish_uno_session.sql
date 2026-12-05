@@ -469,6 +469,11 @@ begin
      or exists (select 1 from unnest(v_next.turn_order) t where t is null) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_index');
   end if;
+  -- the direction column only holds 1 or -1 (uno_sessions_direction_check): a patch naming anything else is rejected here, before
+  -- any hand is written, instead of raising from the session update (an omitted direction keeps the current value)
+  if v_next.direction is null or v_next.direction not in (1, -1) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'direction');
+  end if;
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
   end if;

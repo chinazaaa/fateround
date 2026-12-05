@@ -26,8 +26,6 @@ describe('callFinishRpc', () => {
   it('finished: won, and the bookkeeping owed by that flip runs', async () => {
     expect(await call({ data: { status: 'finished', games_flipped: true } })).toEqual({ won: true })
     expect(recover).toHaveBeenCalledTimes(1)
-    // UNO never gives up its bookkeeping, on the finishing request too (the default cap could drop the marker)
-    expect(recover).toHaveBeenCalledWith(expect.anything(), 'G', { keepOwed: true })
   })
 
   it('finished without a flip (game already ended otherwise): no bookkeeping run', async () => {

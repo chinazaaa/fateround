@@ -75,4 +75,16 @@ describe('POST /api/games/[code]/finish-game — Word Rush bookkeeping', () => {
     await post()
     expect(resultReasonUpdates).toEqual([{ result_reason: 'host_ended' }])
   })
+
+  it('a UNO host finish is a compare-and-set on the active round (never replaces a published finish)', async () => {
+    game = gameRow({ status: 'active', game_type: 'uno' })
+    await post()
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: false, onlyIfActive: true })
+  })
+
+  it('a UNO lobby keeps the plain host finish', async () => {
+    game = gameRow({ status: 'waiting', game_type: 'uno' })
+    await post()
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: false })
+  })
 })

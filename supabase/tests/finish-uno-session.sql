@@ -690,9 +690,13 @@ begin
   perform pg_temp.assert_eq('6ap the call applies during the pause', v_out->>'status', 'applied');
   perform pg_temp.assert_eq('6ap the call landed and the deadline is unchanged',
     ((pg_temp.sess('GXP1')).uno_called, (pg_temp.sess('GXP1')).turn_deadline_at = v_dl)::text, '(t,t)');
-  -- a patch that moves the turn onto a seat without cards is still refused
+  -- a patch that moves the turn (and ONLY the turn: the phase stays `playing`) onto a different seat without cards is still refused,
+  -- so this exercises the index-only branch of the guard; the seat is emptied for the assertion and restored after it
+  update public.uno_player_hands set cards = '[]'::jsonb where game_id = 'GXP1' and player_id = pg_temp.pid(962);
   perform pg_temp.assert_eq('6ap a turn change onto a handless seat', public.apply_uno_move('GXP1', (pg_temp.sess('GXP1')).updated_at,
-    '{"current_turn_index":0,"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'reason', 'turn_seat_without_hand');
+    '{"current_turn_index":1}'::jsonb, '[]'::jsonb)->>'reason', 'turn_seat_without_hand');
+  perform pg_temp.assert_eq('6ap the refused turn change left the turn', (pg_temp.sess('GXP1')).current_turn_index, 0);
+  update public.uno_player_hands set cards = '[{"id":"b1"}]'::jsonb where game_id = 'GXP1' and player_id = pg_temp.pid(962);
   perform pg_temp.assert_eq('6ap a phase change while the turn seat is handless', public.apply_uno_move('GXP1', (pg_temp.sess('GXP1')).updated_at,
     '{"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'reason', 'turn_seat_without_hand');
   -- a write that touches the on-turn seat's cards is judged on the resulting hand (here: still empty)
@@ -745,6 +749,11 @@ begin
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(911), 'cards', '[{"id":"z"}]'::jsonb), jsonb_build_object('player_id', pg_temp.pid(912), 'cards', '[]'::jsonb)))->>'status', 'applied');
   perform pg_temp.assert_eq('6vm move: negative index', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"current_turn_index":-1}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
   perform pg_temp.assert_eq('6vm move: index past the rotation', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"current_turn_index":3}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
+  perform pg_temp.assert_eq('6vm move: direction 0', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"direction":0}'::jsonb, '[]'::jsonb)->>'reason', 'direction');
+  perform pg_temp.assert_eq('6vm move: direction 2', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"direction":2}'::jsonb, '[]'::jsonb)->>'reason', 'direction');
+  perform pg_temp.assert_eq('6vm move: direction -1 and an omitted direction are valid', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"direction":-1}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6vm move: omitted direction keeps the value', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"status_message":"x"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6vm direction kept', (pg_temp.sess('GXV9')).direction, (-1)::smallint);
 end $$;
 
 -- 6wm. The next turn's deadline starts under the locks at the moment the move publishes (not from a caller-computed time),
