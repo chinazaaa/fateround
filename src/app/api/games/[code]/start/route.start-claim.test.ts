@@ -17,21 +17,29 @@ vi.mock('server-only', () => ({}))
 
 let claimRows: Array<{ id: string }> = []
 let playersRead = 0
+let gameType = 'trivia'
+let roster: Array<Record<string, unknown>> = []
+let flipRows: unknown = [{ id: 'ABCD' }]
+const flips: Array<Record<string, unknown>> = []
 const claimUpdates: Array<Record<string, unknown>> = []
 
 const supabase = makeSupabaseStub({
-  games: ({ op, payload }) => {
+  games: ({ op, payload, filters }) => {
+    if (op === 'update' && (payload as Record<string, unknown>).status === 'active') {
+      flips.push(filters)
+      return { data: flipRows, error: null }
+    }
     if (op === 'update') {
       claimUpdates.push(payload as Record<string, unknown>)
       const p = payload as Record<string, unknown>
       // The claim answers with the rows it won; the release only needs to not fail.
       return { data: p.start_claimed_at ? claimRows : [{ id: 'ABCD' }], error: null }
     }
-    return { data: gameRow({ status: 'waiting', game_type: 'trivia' }), error: null }
+    return { data: gameRow({ status: 'waiting', game_type: gameType }), error: null }
   },
   players: () => {
     playersRead += 1
-    return { data: [], error: null }
+    return { data: roster, error: null }
   },
 })
 
@@ -47,6 +55,10 @@ beforeAll(async () => {
 beforeEach(() => {
   claimRows = [{ id: 'ABCD' }]
   playersRead = 0
+  gameType = 'trivia'
+  roster = []
+  flipRows = [{ id: 'ABCD' }]
+  flips.length = 0
   claimUpdates.length = 0
 })
 
@@ -70,6 +82,31 @@ describe('POST /api/games/[code]/start — overlapping starts', () => {
     expect(res.status).toBe(400)
     expect(playersRead).toBe(1)
     expect(claimUpdates).toHaveLength(2)
-    expect(claimUpdates[1]).toEqual({ start_claimed_at: null })
+    expect(claimUpdates[1]).toEqual({ start_claimed_at: null, start_claimed_by: null })
+  })
+
+  it('activates the game only while it still owns the claim', async () => {
+    gameType = 'anonymous_messages'
+    roster = [
+      { id: 'a', name: 'a', spectator: false, gender: 'both' },
+      { id: 'b', name: 'b', spectator: false, gender: 'both' },
+    ]
+    const res = await start()
+    expect(res.status).toBe(200)
+    expect(flips).toHaveLength(1)
+    // The flip is fenced on the owner token the claim stamped.
+    expect(flips[0].start_claimed_by).toEqual(expect.any(String))
+  })
+
+  it('answers 409 when a later start took over the claim before this one activated', async () => {
+    gameType = 'anonymous_messages'
+    roster = [
+      { id: 'a', name: 'a', spectator: false, gender: 'both' },
+      { id: 'b', name: 'b', spectator: false, gender: 'both' },
+    ]
+    flipRows = [] // the conditional update matched no row: another start owns the game now
+    const res = await start()
+    expect(res.status).toBe(409)
+    await expect(res.json()).resolves.toEqual({ error: 'Game already started' })
   })
 })
