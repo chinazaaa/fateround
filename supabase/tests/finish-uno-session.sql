@@ -774,4 +774,65 @@ begin
     '{"current_turn_index":2}'::jsonb, '[]'::jsonb)->>'status', 'applied');
 end $$;
 
+-- 6xf. Validation precedes EVERY write: an `invalid` answer from any late check (hand write, duplicate hand write, series,
+--      spectators, departures) leaves the session row byte-identical (version, phase, turn fields, patched columns) and the game
+--      unflipped, even though the call carries a valid session patch (the plpgsql function does not roll back on a return).
+--      A successful finish is exactly ONE uno_sessions row version carrying phase 'finished' and the cleared deadline.
+create table public.t_uno_finish_updates (phase text, deadline timestamptz);
+create function public.t_log_uno_finish_update() returns trigger language plpgsql as $$
+begin
+  insert into public.t_uno_finish_updates values (new.phase, new.turn_deadline_at);
+  return new;
+end $$;
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXZ1', 94, true);
+  v_before text;
+  v_patch jsonb := '{"status_message":"partial","current_turn_index":1}'::jsonb;
+  v_ok_hand jsonb := jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(941), 'cards', '[]'::jsonb));
+  v_out jsonb;
+begin
+  v_before := (pg_temp.sess('GXZ1'))::text;
+  v_out := public.finish_uno_session('GXZ1', v_v, v_patch, '[{"player_id":"00000000-0000-0000-0000-000000000941","owner":"x"}]'::jsonb);
+  perform pg_temp.assert_eq('6xf hand_write', v_out->>'reason', 'hand_write');
+  perform pg_temp.assert_eq('6xf hand_write: session untouched', (pg_temp.sess('GXZ1'))::text, v_before);
+  perform pg_temp.assert_eq('6xf hand_write: game unflipped', (pg_temp.g('GXZ1')).status, 'active');
+
+  v_out := public.finish_uno_session('GXZ1', v_v, v_patch, v_ok_hand || v_ok_hand);
+  perform pg_temp.assert_eq('6xf hand_write_duplicate', v_out->>'reason', 'hand_write_duplicate');
+  perform pg_temp.assert_eq('6xf hand_write_duplicate: session untouched', (pg_temp.sess('GXZ1'))::text, v_before);
+  perform pg_temp.assert_eq('6xf hand_write_duplicate: game unflipped', (pg_temp.g('GXZ1')).status, 'active');
+  perform pg_temp.assert_eq('6xf hand_write_duplicate: hand untouched', pg_temp.hand('GXZ1', 94, 1), '[{"id":"a1"}]'::jsonb);
+
+  v_out := public.finish_uno_session('GXZ1', v_v, v_patch, v_ok_hand, '{"winner_id":"00000000-0000-0000-0000-00000000dead","points":5}'::jsonb);
+  perform pg_temp.assert_eq('6xf series', v_out->>'reason', 'series');
+  perform pg_temp.assert_eq('6xf series: session untouched', (pg_temp.sess('GXZ1'))::text, v_before);
+  perform pg_temp.assert_eq('6xf series: game unflipped', (pg_temp.g('GXZ1')).status, 'active');
+  perform pg_temp.assert_eq('6xf series: hand untouched', pg_temp.hand('GXZ1', 94, 1), '[{"id":"a1"}]'::jsonb);
+
+  v_out := public.finish_uno_session('GXZ1', v_v, v_patch, v_ok_hand, null, array['00000000-0000-0000-0000-00000000dead'::uuid]);
+  perform pg_temp.assert_eq('6xf spectators', v_out->>'reason', 'spectators');
+  perform pg_temp.assert_eq('6xf spectators: session untouched', (pg_temp.sess('GXZ1'))::text, v_before);
+  perform pg_temp.assert_eq('6xf spectators: game unflipped', (pg_temp.g('GXZ1')).status, 'active');
+  perform pg_temp.assert_eq('6xf spectators: hand untouched', pg_temp.hand('GXZ1', 94, 1), '[{"id":"a1"}]'::jsonb);
+
+  v_out := public.finish_uno_session('GXZ1', v_v, v_patch || jsonb_build_object('left_player_ids', jsonb_build_array(pg_temp.pid(942)::text)), v_ok_hand);
+  perform pg_temp.assert_eq('6xf departures_changed', v_out->>'reason', 'departures_changed');
+  perform pg_temp.assert_eq('6xf departures_changed: session untouched', (pg_temp.sess('GXZ1'))::text, v_before);
+  perform pg_temp.assert_eq('6xf departures_changed: game unflipped', (pg_temp.g('GXZ1')).status, 'active');
+  perform pg_temp.assert_eq('6xf departures_changed: hand untouched', pg_temp.hand('GXZ1', 94, 1), '[{"id":"a1"}]'::jsonb);
+end $$;
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXZ2', 95, false);
+begin
+  execute 'create trigger t_log_uno_finish_update after update on public.uno_sessions for each row when (new.game_id = ''GXZ2'') execute function public.t_log_uno_finish_update()';
+  perform pg_temp.assert_eq('6xf successful finish', public.finish_uno_session('GXZ2', v_v,
+    '{"status_message":"done","current_turn_index":1}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(951), 'cards', '[]'::jsonb)))->>'status', 'finished');
+  perform pg_temp.assert_eq('6xf exactly one session row version', (select count(*)::int from public.t_uno_finish_updates), 1);
+  perform pg_temp.assert_eq('6xf that version is already finished with the deadline cleared',
+    (select phase = 'finished' and deadline is null from public.t_uno_finish_updates), true);
+end $$;
+
 rollback;
