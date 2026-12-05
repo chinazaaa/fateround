@@ -114,6 +114,10 @@ begin
   perform pg_temp.assert_eq('3 game finished', (pg_temp.g('GU3')).status, 'finished');
   perform pg_temp.assert_eq('3 no points awarded on already_finished', (pg_temp.g('GU3')).uno_series_scores, '{}'::jsonb);
   perform pg_temp.assert_eq('3 marker written', (pg_temp.g('GU3')).finish_bookkeeping is not null, true);
+  -- the caller binds its bookkeeping to the finish it committed: the answer names that finish's instant
+  perform pg_temp.assert_eq('3 the answer names the committed finish',
+    ((v_out->>'finished_at')::timestamptz = (pg_temp.g('GU3')).finished_at,
+     (v_out->>'finished_at')::timestamptz = ((pg_temp.g('GU3')).finish_bookkeeping->>'finished_at')::timestamptz)::text, '(t,t)');
   -- and a repeat flips nothing
   perform pg_temp.assert_eq('3 repeat', public.finish_uno_session('GU3', v_v, '{}'::jsonb, '[]'::jsonb)->>'games_flipped', 'false');
 end $$;
@@ -675,8 +679,26 @@ begin
   drop trigger boom on public.uno_player_hands;
 end $$;
 
--- 6ap. A UNO call during a Team-Up leave pause: the turn index stays on a leaver's seat whose hand is deleted. A write that keeps
--- the turn, the phase and the on-turn hand must still apply (deadline untouched); moves that change the turn or that hand are still judged.
+-- 6ap. A UNO call during a Team-Up leave pause (phase team_leave_decision, no deadline: the shape removeUnoPlayer leaves): the turn
+-- index stays on a leaver's seat whose hand is deleted. A write that keeps the turn, the phase and the on-turn hand must still apply
+-- and leave the pause (phase, null deadline) as it was; moves that change the turn or that hand are judged on a `playing` fixture.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXP2', 99, false);
+  v_out jsonb;
+begin
+  delete from public.uno_player_hands where game_id = 'GXP2' and player_id = pg_temp.pid(991);
+  update public.uno_sessions set phase = 'team_leave_decision', turn_deadline_at = null where game_id = 'GXP2';
+  -- the pause write bumped the version: read the new one before calling
+  v_v := (pg_temp.sess('GXP2')).updated_at;
+  v_out := public.apply_uno_move('GXP2', v_v, '{"uno_called":true,"status_message":"called"}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(992), 'stats', '{"k":1}'::jsonb)), null, false, true);
+  perform pg_temp.assert_eq('6ap the call applies during the leave pause', v_out->>'status', 'applied');
+  perform pg_temp.assert_eq('6ap the call landed, the pause stays paused with no deadline',
+    ((pg_temp.sess('GXP2')).uno_called, (pg_temp.sess('GXP2')).phase, (pg_temp.sess('GXP2')).turn_deadline_at is null)::text,
+    '(t,team_leave_decision,t)');
+end $$;
+
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXP1', 96, false);
@@ -687,7 +709,7 @@ begin
   v_dl := (pg_temp.sess('GXP1')).turn_deadline_at;
   v_out := public.apply_uno_move('GXP1', v_v, '{"uno_called":true,"status_message":"called"}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(962), 'stats', '{"k":1}'::jsonb)), null, false, true);
-  perform pg_temp.assert_eq('6ap the call applies during the pause', v_out->>'status', 'applied');
+  perform pg_temp.assert_eq('6ap the call applies on a handless seat of a playing round', v_out->>'status', 'applied');
   perform pg_temp.assert_eq('6ap the call landed and the deadline is unchanged',
     ((pg_temp.sess('GXP1')).uno_called, (pg_temp.sess('GXP1')).turn_deadline_at = v_dl)::text, '(t,t)');
   -- a patch that moves the turn (and ONLY the turn: the phase stays `playing`) onto a different seat without cards is still refused,

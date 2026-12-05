@@ -48,14 +48,15 @@ describe('processUnoExpireTurn: a replacement turn that becomes overdue while th
   })
   afterEach(() => vi.useRealTimers())
 
-  const run = () =>
+  const run = (third?: unknown, afterStale: Array<() => unknown> = []) =>
     processUnoExpireTurn(
       makeSupabase({
         // read 1: the overdue turn; read 2: the delegated action's reload (another version = stale); read 3: the replacement
         uno_sessions: [
           () => ({ data: session({}), error: null }),
           () => ({ data: session({ updated_at: 'v2', turn_deadline_at: iso(5000) }), error: null }),
-          () => ({ data: { phase: 'choose_color', turn_deadline_at: iso(5000) }, error: null }),
+          () => third ?? { data: { phase: 'choose_color', turn_deadline_at: iso(5000) }, error: null },
+          ...afterStale,
         ],
         uno_player_hands: [
           () => ({
@@ -80,5 +81,19 @@ describe('processUnoExpireTurn: a replacement turn that becomes overdue while th
 
   it('is a conflict (the timer retries), not idle', async () => {
     expect(await run()).toEqual({ skipped: true, conflict: true })
+  })
+
+  // The pause of a Team-Up leave decision carries no deadline: the decider resuming play during the games read sets one, and
+  // it can already be overdue when the answer is given. The answer re-reads the row; the earlier snapshot is not enough.
+  const paused = { data: { phase: 'team_leave_decision', turn_deadline_at: null }, error: null }
+
+  it('a Team-Up pause resumed with an already overdue deadline during the games read is a conflict, not idle', async () => {
+    const resumed = { data: { phase: 'choose_color', turn_deadline_at: iso(-1) }, error: null }
+    expect(await run(paused, [() => resumed])).toEqual({ skipped: true, conflict: true })
+  })
+
+  it('stays idle while the Team-Up pause is still running, and a session cleared meanwhile is a conflict', async () => {
+    expect(await run(paused, [() => paused])).toEqual({ skipped: true })
+    expect(await run(paused, [() => ({ data: null, error: null })])).toEqual({ skipped: true, conflict: true })
   })
 })

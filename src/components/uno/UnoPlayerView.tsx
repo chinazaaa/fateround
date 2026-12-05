@@ -17,6 +17,7 @@ import {
   isDrawPileDepleted,
   parseMultiPlayMode,
   unoTeammateId,
+  unoTeamModeEnabled,
   unoPlayerSharesWin,
   UNO_MIN_PLAYERS,
   UNO_TEAM_PLAYERS,
@@ -181,9 +182,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // either our own or our teammate's redacted row, re-fetch through the authorized route
       // instead of applying the payload.
       const teammateId =
-        game?.uno_team_mode === true && myPlayerId
-          ? unoTeammateId(sessionRef.current?.turn_order ?? [], myPlayerId)
-          : null
+        unoTeamModeEnabled(game) && myPlayerId ? unoTeammateId(sessionRef.current?.turn_order ?? [], myPlayerId) : null
       const isSelfOrTeammate = next.player_id === myPlayerId || next.player_id === teammateId
       if (isSelfOrTeammate && myPlayerId && !Array.isArray(next.cards)) {
         void fetchUnoHands(gameCode, {
@@ -201,7 +200,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // is disabled while realtime is connected), so "UNO!" would never show.
       return pushedCardCount(next) !== null
     },
-    [gameCode, myPlayerId, game?.uno_team_mode]
+    [gameCode, myPlayerId, game?.uno_team_mode, game?.uno_mode]
   )
 
   const connected = useGameTableSync(
@@ -353,7 +352,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
 
   // Team-Up: your teammate's hand is visible to you (read-only), never to opponents.
   const partner = useMemo(() => {
-    if (game?.uno_team_mode !== true || !session || !myPlayerId || isWatching) return null
+    if (!unoTeamModeEnabled(game) || !session || !myPlayerId || isWatching) return null
     const mateId = unoTeammateId(session.turn_order ?? [], myPlayerId)
     if (!mateId) return null
     // A teammate who left mid-round is no longer a partner (their seat stays for parity).
@@ -361,7 +360,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     const mateCards = hands.find((h) => h.player_id === mateId)?.cards ?? []
     const mateName = players.find((p) => p.id === mateId)?.name ?? 'Partner'
     return { id: mateId, name: mateName, cards: mateCards }
-  }, [game?.uno_team_mode, session, myPlayerId, isWatching, hands, players])
+  }, [game?.uno_team_mode, game?.uno_mode, session, myPlayerId, isWatching, hands, players])
 
   // Team-Up quick messages — a partner-private "emote" channel (colours / values /
   // actions). Ephemeral broadcast, only active while a live partner exists.
@@ -466,7 +465,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
                 ? 'Game in progress — join as a viewer (read-only).'
                 : game?.uno_mode === 'no_mercy'
                   ? 'High Stakes · 168-card deck, +6/+10, hand-size knockouts'
-                  : game?.uno_team_mode
+                  : unoTeamModeEnabled(game)
                     ? 'Team-Up · 4 players in 2 teams of 2'
                     : '2–10 players · match colour or number'
             }
@@ -504,7 +503,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
             players={players}
             meId={myPlayerId}
             isHost={false}
-            minPlayers={game?.uno_team_mode ? UNO_TEAM_PLAYERS : UNO_MIN_PLAYERS}
+            minPlayers={unoTeamModeEnabled(game) ? UNO_TEAM_PLAYERS : UNO_MIN_PLAYERS}
             capacityGame={game}
             onToggleReady={(ready) => void toggleReplayReady(ready)}
             onStart={() => {}}
@@ -571,7 +570,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
             session?.turn_order ?? [],
             session?.winner_player_id,
             myPlayerId,
-            game?.uno_team_mode === true
+            unoTeamModeEnabled(game)
           ) && (
             <PostWinToCommunity
               gameType="uno"

@@ -190,7 +190,8 @@ begin
           finish_bookkeeping = jsonb_build_object('finished_at', v_now, 'attempts', 0)
       where id = v_id and status = 'active';
     v_flipped := found;
-    return jsonb_build_object('status', 'already_finished', 'games_flipped', v_flipped);
+    return jsonb_build_object('status', 'already_finished', 'games_flipped', v_flipped,
+      'finished_at', case when v_flipped then v_now else null end);
   end if;
 
   if v_session.updated_at <> p_expected_updated_at then

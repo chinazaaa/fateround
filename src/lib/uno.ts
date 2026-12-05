@@ -3750,9 +3750,19 @@ async function expireUnoTurn(
       if (gameError) return { error: internalErrorMessage('uno', gameError) }
       if (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds))
         return { skipped: true }
-      // The replacement turn's deadline can have passed during the games read above: re-check it at the moment of answering,
-      // or the timer reads idle ("nothing to do") and the overdue turn stays unexpired until another poke.
-      if (now.turn_deadline_at && new Date(now.turn_deadline_at as string) <= new Date()) return { skipped: true }
+      // The turn can have changed during the games read above (a Team-Up decider resuming play from the leave-decision pause
+      // sets a fresh deadline that can already be overdue): read the row again at the moment of answering, or the timer reads
+      // idle ("nothing to do") from the earlier snapshot and the overdue turn stays unexpired until another poke.
+      const { data: latest, error: latestError } = await supabase
+        .from('uno_sessions')
+        .select('phase, turn_deadline_at')
+        .eq('game_id', gameId)
+        .maybeSingle()
+      if (latestError) return { error: internalErrorMessage('uno', latestError) }
+      // a session cleared meanwhile is a lost claim, never idle
+      if (!latest) return { skipped: true }
+      if (latest.phase === 'finished') return { skipped: true, idle: true }
+      if (latest.turn_deadline_at && new Date(latest.turn_deadline_at as string) <= new Date()) return { skipped: true }
       return { skipped: true, idle: true }
     }
     // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200

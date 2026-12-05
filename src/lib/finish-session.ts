@@ -41,7 +41,26 @@ export function roundPayload(round?: FinishRound): Record<string, unknown> | nul
   }
 }
 
-type FinishRpcOutcome = { status?: string; games_flipped?: boolean; reason?: string }
+type FinishRpcOutcome = { status?: string; games_flipped?: boolean; reason?: string; finished_at?: string }
+
+function sameInstant(a: string, b: string): boolean {
+  const micros = (v: string) => (/\.(\d+)/.exec(v)?.[1] ?? '').padEnd(6, '0').slice(3, 6)
+  return !Number.isNaN(Date.parse(a)) && Date.parse(a) === Date.parse(b) && micros(a) === micros(b)
+}
+
+/**
+ * False only when the game is provably no longer the finished round this call committed (a rematch reopened or
+ * re-finished it): a delayed retry must not read the NEW round's live rows and write them under the old round's
+ * `finished_at`; the newer round owns its own bookkeeping. Fail-safe: no finish instant to compare, or a failed
+ * read, keeps the run (dev behaviour). Residual window: a replay landing between this check and the fenced write is
+ * an accepted limit, closed by the H2 lease / F1 round-generation slices.
+ */
+async function stillFinishedAt(supabase: SupabaseClient, gameId: string, finishedAt?: string): Promise<boolean> {
+  if (!finishedAt) return true
+  const { data, error } = await supabase.from('games').select('status, finished_at').eq('id', gameId).maybeSingle()
+  if (error || !data) return true
+  return data.status === 'finished' && !!data.finished_at && sameInstant(finishedAt, data.finished_at)
+}
 
 /**
  * Call a finish function and map its jsonb outcome. When the call flipped the games row, the durable
@@ -71,7 +90,7 @@ export async function callFinishRpc(
       error: internalErrorMessage(context, `${rpc} rejected the call: ${outcome.reason ?? outcome.status}`),
     }
   }
-  if (outcome.games_flipped) {
+  if (outcome.games_flipped && (await stillFinishedAt(supabase, gameId, outcome.finished_at))) {
     const bookkeeping = await recoverFinishBookkeeping(supabase, gameId)
     // internalErrorMessage LOGS (console.error) and returns the generic line; the finish itself stays a success and the retained
     // marker is retried by the sweep, so the log is the only trace of a failed attempt: name the game in it.

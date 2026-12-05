@@ -113,7 +113,23 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     )
     if (moveBad) return { status: 'invalid', reason: `patch_column: ${moveBad}` }
     if ((args.p_session_patch as Row).phase === 'finished') return { status: 'invalid', reason: 'phase_finished' }
-    Object.assign(sess, args.p_session_patch as Row)
+    // apply_uno_move's next-seat rule, judged on the RESULTING state: unless the move touches neither the turn, the phase nor the
+    // cards of the seat on turn (a stats-only UNO call), the seat on turn must still hold cards after the hand writes.
+    const patch = args.p_session_patch as Row
+    const writes = args.p_hand_writes as Row[]
+    const order = ((patch.turn_order ?? sess.turn_order) as string[]) ?? []
+    const nextSeat = order[Number(patch.current_turn_index ?? sess.current_turn_index)]
+    const seatWrite = writes.find((w) => w.player_id === nextSeat && 'cards' in w)
+    const touchesTurn =
+      (patch.current_turn_index !== undefined && patch.current_turn_index !== sess.current_turn_index) ||
+      (patch.phase !== undefined && patch.phase !== sess.phase) ||
+      !!seatWrite
+    if (touchesTurn) {
+      const stored = tables.uno_player_hands.find((r) => r.game_id === sess.game_id && r.player_id === nextSeat)
+      const cards = (seatWrite ? seatWrite.cards : stored?.cards) as unknown[] | undefined
+      if (!cards || cards.length === 0) return { status: 'invalid', reason: 'turn_seat_without_hand' }
+    }
+    Object.assign(sess, patch)
     stampTurnClock(tables, moveId, sess, args)
     sess.updated_at = `${String(args.p_expected_updated_at)}+move`
     for (const w of args.p_hand_writes as Row[]) {
@@ -2424,5 +2440,34 @@ describe('review round fixes (6189954766): a knockout that does not end the roun
     expect(call.args.p_series).toEqual({ winner_id: 'B', points: 13 })
     expect(t.uno_sessions[0].phase).toBe('finished')
     expect(t.games[0].uno_series_scores).toEqual({ B: 13 })
+  })
+})
+
+describe('the apply_uno_move fake mirrors the next-seat-has-hand rule', () => {
+  const move = (t: Tables, patch: Record<string, unknown>, writes: Record<string, unknown>[]) =>
+    makeDb(t).supabase.rpc('apply_uno_move', {
+      p_game_id: 'G',
+      p_expected_updated_at: t.uno_sessions[0].updated_at,
+      p_session_patch: patch,
+      p_hand_writes: writes,
+      p_spectator_ids: null,
+    })
+
+  it('rejects a handoff to a seat the same move empties, and writes nothing', async () => {
+    const t = going()
+    const before = JSON.stringify(t)
+    const { data } = await move(t, { current_turn_index: 1 }, [{ player_id: 'B', cards: [] }])
+    expect(data).toEqual({ status: 'invalid', reason: 'turn_seat_without_hand' })
+    expect(JSON.stringify(t)).toBe(before)
+  })
+
+  it('applies a handoff to a seat that holds cards, and a stats-only call that leaves the turn alone', async () => {
+    const t = going()
+    expect((await move(t, { current_turn_index: 1 }, [{ player_id: 'A', cards: [] }])).data).toEqual({
+      status: 'applied',
+    })
+    const u = going()
+    u.uno_player_hands[0].cards = []
+    expect((await move(u, { uno_called: true }, [{ player_id: 'A', stats: {} }])).data).toEqual({ status: 'applied' })
   })
 })

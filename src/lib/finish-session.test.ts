@@ -7,10 +7,15 @@ vi.mock('@/lib/game-finish', () => ({ recoverFinishBookkeeping: recover }))
 import { INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
 import { callFinishRpc, roundPayload } from './finish-session'
 
-const call = (rpcResult: { data?: unknown; error?: unknown }) =>
+const call = (rpcResult: { data?: unknown; error?: unknown }, gameRow?: { data?: unknown; error?: unknown }) =>
   callFinishRpc(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    { rpc: async () => rpcResult } as any,
+    {
+      rpc: async () => rpcResult,
+      from: () => ({
+        select: () => ({ eq: () => ({ maybeSingle: async () => gameRow ?? { data: null, error: null } }) }),
+      }),
+    } as any,
     'finish_uno_session',
     {},
     'uno',
@@ -75,6 +80,35 @@ describe('callFinishRpc', () => {
     expect(await call({ error: { message: 'boom' } })).toEqual(internal)
     expect(await call({ data: null })).toEqual(internal)
     expect(recover).not.toHaveBeenCalled()
+  })
+
+  describe('the delayed bookkeeping belongs to the finish this call committed', () => {
+    const finished = {
+      data: { status: 'finished', games_flipped: true, finished_at: '2026-12-04T10:00:00.123456+00:00' },
+    }
+    const game = (over: Record<string, unknown>) => ({
+      data: { status: 'finished', finished_at: '2026-12-04T10:00:00.123456+00:00', ...over },
+    })
+
+    it('runs while the game is still that finished round (the instant may be spelled differently)', async () => {
+      expect(await call(finished, game({ finished_at: '2026-12-04T10:00:00.123456Z' }))).toEqual({ won: true })
+      expect(recover).toHaveBeenCalledTimes(1)
+    })
+
+    it('is skipped when a rematch reopened the game or finished another round since', async () => {
+      expect(await call(finished, game({ status: 'waiting', finished_at: null }))).toEqual({ won: true })
+      expect(await call(finished, game({ status: 'active' }))).toEqual({ won: true })
+      expect(await call(finished, game({ finished_at: '2026-12-04T10:05:00.000000+00:00' }))).toEqual({ won: true })
+      expect(await call(finished, game({ finished_at: '2026-12-04T10:00:00.123457+00:00' }))).toEqual({ won: true })
+      expect(recover).not.toHaveBeenCalled()
+    })
+
+    it('fails safe: a failed or empty re-read, or no finish instant to compare, keeps the run', async () => {
+      await call(finished, { error: { message: 'x' } })
+      await call(finished, { data: null })
+      await call({ data: { status: 'finished', games_flipped: true } }, game({ status: 'waiting' }))
+      expect(recover).toHaveBeenCalledTimes(3)
+    })
   })
 
   it('a bookkeeping failure does not turn a landed finish into a failure', async () => {
