@@ -49,6 +49,8 @@ const addSchema = z.object({
 // The next available "Bot N" name that isn't already taken in this game.
 // Kept dead simple — no anthropomorphic names, no cute puns. The 🤖 avatar
 // is the visual anchor; the name is just an identifier.
+const BOT_NAME_ATTEMPTS = 3
+
 function pickBotName(existing: Set<string>): string {
   for (let n = 1; n < 100; n += 1) {
     const candidate = `Bot ${n}`
@@ -84,14 +86,15 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   // understands.
   const limits = await fetchGamePlayerLimits(supabase)
   const maxPlayers = lobbyMaxPlayersFromGame(gameType as Parameters<typeof lobbyMaxPlayersFromGame>[0], game, limits)
-  const { data: seated, error: seatedErr } = await supabase
-    .from('players')
-    .select('id, name, is_bot, spectator, monopoly_token')
-    .eq('game_id', code)
-    .eq('spectator', false)
+  // The roster read includes spectators: they hold no seat, but the players_enforce_join_rules trigger
+  // refuses a name any player in the game already uses, so the bot name must avoid theirs too.
+  const readRoster = () =>
+    supabase.from('players').select('id, name, is_bot, spectator, monopoly_token').eq('game_id', code)
+  const { data: roster, error: seatedErr } = await readRoster()
   if (seatedErr) return NextResponse.json({ error: internalErrorMessage('bots', seatedErr) }, { status: 500 })
+  const seated = (roster ?? []).filter((p) => !p.spectator)
 
-  const currentCount = seated?.length ?? 0
+  const currentCount = seated.length
   if (currentCount >= maxPlayers) {
     return NextResponse.json({ error: 'Room is already full — remove a player first' }, { status: 400 })
   }
@@ -99,20 +102,19 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   // It'd be weird to have 1 human + N bots, so enforce a soft "at least one
   // bot-less seat" rule: at most (max - 1) bots. A host who wants to play alone
   // has /play-solo/<game> for exactly that.
-  const currentBots = (seated ?? []).filter((p) => p.is_bot).length
+  const currentBots = seated.filter((p) => p.is_bot).length
   if (currentBots >= maxPlayers - 1) {
     return NextResponse.json({ error: 'At least one seat must be reserved for a human' }, { status: 400 })
   }
 
-  const existingNames = new Set((seated ?? []).map((p) => p.name.toLowerCase()))
-  const botName = pickBotName(existingNames)
+  let botName = pickBotName(new Set((roster ?? []).map((p) => p.name.toLowerCase())))
 
   // Monopoly requires each seated player to carry a token (car/hat/dog/…) so
   // the board can render their piece. Human joiners pick one in the join form;
   // for bots we auto-pick the first unused token. If somehow the game already
   // has all 10 tokens taken (impossible given max 6 players), we fall through
   // to null — the engine tolerates it and the UI falls back to an ordinal glyph.
-  const monopolyToken = parseGameType(game.game_type) === 'monopoly' ? firstAvailableMonopolyToken(seated ?? []) : null
+  const monopolyToken = parseGameType(game.game_type) === 'monopoly' ? firstAvailableMonopolyToken(seated) : null
 
   // Phase 3 coin gate: first bot free, every subsequent bot costs
   // EXTRA_BOT_COST per bot per room (plan §"Inline (contextual)" and
@@ -133,15 +135,29 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
     return NextResponse.json({ error: 'Save your profile to buy extra bots' }, { status: 401 })
   }
 
-  const { data: rpcResult, error: rpcErr } = await supabase.rpc('add_extra_bot', {
-    p_game_id: code,
-    p_profile_id: profileId,
-    p_name: botName,
-    p_monopoly_token: monopolyToken,
-    p_expected_price: body.expectedPriceCoins ?? 0,
-    p_max_players: maxPlayers,
-    p_extra_bot_cost: EXTRA_BOT_COST,
-  })
+  // A join that committed between the roster read and the RPC's insert can take the name just picked
+  // (PJ002). The RPC rolls back whole (no charge), so re-read the roster and pick again rather than
+  // leaving the host at a dead end.
+  let rpcResult: unknown
+  let rpcErr: { code?: string; message: string } | null = null
+  for (let attempt = 0; attempt < BOT_NAME_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) {
+      const { data: fresh } = await readRoster()
+      botName = pickBotName(new Set((fresh ?? roster ?? []).map((p) => p.name.toLowerCase())))
+    }
+    const res = await supabase.rpc('add_extra_bot', {
+      p_game_id: code,
+      p_profile_id: profileId,
+      p_name: botName,
+      p_monopoly_token: monopolyToken,
+      p_expected_price: body.expectedPriceCoins ?? 0,
+      p_max_players: maxPlayers,
+      p_extra_bot_cost: EXTRA_BOT_COST,
+    })
+    rpcResult = res.data
+    rpcErr = res.error
+    if (playerJoinRejection(rpcErr) !== 'name_taken') break
+  }
   if (rpcErr) {
     // The players_enforce_join_rules trigger is the authority on seats and names: a human join that
     // committed between this route's reads and the RPC's insert surfaces here, not as a 500.

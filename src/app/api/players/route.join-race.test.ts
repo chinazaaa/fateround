@@ -124,6 +124,19 @@ describe('POST /api/players — a join the database trigger refuses', () => {
     await expect(res.json()).resolves.toEqual({ error: taken })
   })
 
+  it('active codewords: a race loser gets the plain full 400 (a watch retry would be rejected)', async () => {
+    game('codewords', { status: 'active' })
+    const res = await join({ joinAsViewer: false })
+    expect(res.status).toBe(400)
+    await expect(res.json()).resolves.toEqual({ error: 'This game is full' })
+  })
+
+  it('waiting codewords: a race loser still gets the watch-instead flag', async () => {
+    game('codewords')
+    const res = await join()
+    await expect(res.json()).resolves.toEqual({ error: 'This game is full', full: true })
+  })
+
   it('omits the watch-instead flag when the game does not allow viewers (plain full error)', async () => {
     game('uno', { allow_viewers: false })
     const res = await join()

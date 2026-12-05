@@ -250,6 +250,11 @@ function joinInsertFailure(error: unknown, context: string, game: Game, messages
   const rejection = playerJoinRejection(error)
   if (rejection === 'name_taken') return NextResponse.json({ error: messages.nameTaken }, { status: 400 })
   if (rejection === 'lobby_full') {
+    // An active Codewords game rejects a full late join outright, spectator retries included, so a loser
+    // there gets the plain full error a sequential joiner gets -- no "watch instead" it could not complete.
+    if (game.status === 'active' && isCodewordsGame(parseGameType(game.game_type))) {
+      return NextResponse.json({ error: messages.full }, { status: 400 })
+    }
     // `undefined` viewer choice: the response is the plain full error, plus `full: true` where the game
     // offers "watch instead" — exactly what seatFullGate returns for a pre-check that finds no seat.
     return (
