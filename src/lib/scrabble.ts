@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { internalErrorMessage } from '@/lib/api-errors'
+import { DB_UPDATING_MESSAGE, internalErrorMessage, isMissingDbFunction } from '@/lib/api-errors'
 import { callFinishRpc, roundPayload, type FinishResult, type FinishRound } from '@/lib/finish-session'
 import { markGameFinished } from '@/lib/game-finish'
 import { SCRABBLE_RACK_SIZE } from '@/lib/scrabble-constants'
@@ -477,7 +477,14 @@ async function persistSession(
     p_state_writes: stateWrites ?? [],
     p_start_turn_clock: split.startTurnClock,
   })
-  if (error) return { won: false, error: internalErrorMessage('scrabble', error) }
+  if (error) {
+    // The image went live before migration 20261204200000: a retryable "updating" answer, not an internal error.
+    if (isMissingDbFunction(error)) {
+      internalErrorMessage('scrabble', `apply_scrabble_move is not installed yet: ${error.message}`)
+      return { won: false, error: DB_UPDATING_MESSAGE }
+    }
+    return { won: false, error: internalErrorMessage('scrabble', error) }
+  }
   const outcome = data as { status?: string; reason?: string } | null
   const status = outcome?.status
   if (status === 'applied') return { won: true }

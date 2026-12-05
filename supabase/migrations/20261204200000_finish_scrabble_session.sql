@@ -72,6 +72,37 @@ $fn$;
 revoke execute on function public.scrabble_patch_nulls_required_column(jsonb) from public, anon, authenticated;
 grant execute on function public.scrabble_patch_nulls_required_column(jsonb) to service_role;
 
+-- The `last_move` the clients read (ScrabbleLastMove): {player_id: string, kind: play|exchange|pass, words: string[], score: integer,
+-- tiles: [{row: integer, col: integer}]}. The board does `last_move?.tiles.some(...)`, so an object without `tiles` (or with a
+-- mistyped field) crashes every client that renders the table. Every field is required; an unknown extra key is tolerated.
+create or replace function public.scrabble_last_move_ok(p_move jsonb)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $fn$
+  select case
+    when jsonb_typeof(p_move) is distinct from 'object' then false
+    else
+      jsonb_typeof(p_move->'player_id') = 'string'
+      and p_move->>'kind' in ('play', 'exchange', 'pass') and jsonb_typeof(p_move->'kind') = 'string'
+      and case when jsonb_typeof(p_move->'words') = 'array'
+           then not exists (select 1 from jsonb_array_elements(p_move->'words') w where jsonb_typeof(w) is distinct from 'string')
+           else false end
+      and jsonb_typeof(p_move->'score') = 'number' and public.scrabble_is_int4(p_move->>'score')
+      and case when jsonb_typeof(p_move->'tiles') = 'array'
+           then not exists (
+             select 1 from jsonb_array_elements(p_move->'tiles') t
+             where jsonb_typeof(t) is distinct from 'object'
+                or jsonb_typeof(t->'row') is distinct from 'number' or not public.scrabble_is_int4(t->>'row')
+                or jsonb_typeof(t->'col') is distinct from 'number' or not public.scrabble_is_int4(t->>'col'))
+           else false end
+  end
+$fn$;
+
+revoke execute on function public.scrabble_last_move_ok(jsonb) from public, anon, authenticated;
+grant execute on function public.scrabble_last_move_ok(jsonb) to service_role;
+
 -- A jsonb column holds ONE shape (an array of tiles, a 15 x 15 grid): a number or a string stored there converts fine and only breaks
 -- the next move that reads it. The functions reject a mistyped value as `invalid` before writing.
 create or replace function public.scrabble_patch_shapes_ok(p_payload jsonb)
@@ -99,7 +130,8 @@ as $fn$
             where jsonb_typeof(cell) is distinct from 'null'
               and (jsonb_typeof(cell) is distinct from 'object' or jsonb_typeof(cell->'letter') is distinct from 'string'))
         else false end)
-    and (not (p_payload ? 'last_move') or jsonb_typeof(p_payload->'last_move') in ('object', 'null'))
+    -- omitted and an explicit null are valid; an object must carry every field the clients read
+    and (not (p_payload ? 'last_move') or jsonb_typeof(p_payload->'last_move') = 'null' or public.scrabble_last_move_ok(p_payload->'last_move'))
   end
 $fn$;
 
@@ -261,6 +293,47 @@ begin
     end if;
   end if;
 
+  -- ---- structural validation of the payload (nothing is written until all of it passes) ----
+  -- It runs BEFORE the already-finished repair below: a malformed request (an array instead of a patch object, an unknown column)
+  -- must never flip the games row or leave a bookkeeping marker. A valid retry of a finish passes it unchanged and still takes the
+  -- repair path (its scores are not re-applied and its tile delta is not checked against the finished board).
+  if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_state_writes) is distinct from 'array' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape', 'games_flipped', false);
+  end if;
+
+  -- the phase and the turn timing are set by the finish itself; a patch may not name them (or any identity column)
+  select string_agg(k, ',') into v_bad
+    from jsonb_object_keys(p_session_patch) as k
+    where k in ('id', 'game_id', 'created_at', 'updated_at', 'phase', 'turn_deadline_at', 'turn_started_at')
+       or not exists (
+         select 1 from information_schema.columns c
+         where c.table_schema = 'public' and c.table_name = 'scrabble_sessions' and c.column_name = k
+           and c.is_generated = 'NEVER'
+       );
+  if v_bad is not null then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad, 'games_flipped', false);
+  end if;
+  if public.scrabble_patch_nulls_required_column(p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column', 'games_flipped', false);
+  end if;
+  if not public.scrabble_patch_shapes_ok(p_session_patch) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape', 'games_flipped', false);
+  end if;
+  -- a clock mode the session constraint would reject is `invalid`, never a raised error
+  if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end if;
+  -- every state write is a well-formed object and no player appears twice (their existence in THIS game is checked below, against
+  -- the locked rows)
+  for v_elem in select * from jsonb_array_elements(p_state_writes) loop
+    if public.scrabble_state_write_malformed(v_elem) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
+    end if;
+  end loop;
+  if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_state_writes) e) <> jsonb_array_length(p_state_writes) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'state_write_duplicate', 'games_flipped', false);
+  end if;
+
   -- Already finished: never re-tally / rewrite. Only complete the flip of a game that is still ACTIVE (a replayed game is back to
   -- `waiting` and keeps this finished session row until it is re-dealt: a stale request must not finish it again).
   if v_session.phase = 'finished' then
@@ -291,33 +364,7 @@ begin
     return jsonb_build_object('status', 'lost', 'reason', 'game_ended', 'games_flipped', false);
   end if;
 
-  -- ---- validation (nothing is written until all of it passes) ----
-  if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_state_writes) is distinct from 'array' then
-    return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape', 'games_flipped', false);
-  end if;
-
-  -- the phase and the turn timing are set by the finish itself; a patch may not name them (or any identity column)
-  select string_agg(k, ',') into v_bad
-    from jsonb_object_keys(p_session_patch) as k
-    where k in ('id', 'game_id', 'created_at', 'updated_at', 'phase', 'turn_deadline_at', 'turn_started_at')
-       or not exists (
-         select 1 from information_schema.columns c
-         where c.table_schema = 'public' and c.table_name = 'scrabble_sessions' and c.column_name = k
-           and c.is_generated = 'NEVER'
-       );
-  if v_bad is not null then
-    return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad, 'games_flipped', false);
-  end if;
-  if public.scrabble_patch_nulls_required_column(p_session_patch) then
-    return jsonb_build_object('status', 'invalid', 'reason', 'null_required_column', 'games_flipped', false);
-  end if;
-  if not public.scrabble_patch_shapes_ok(p_session_patch) then
-    return jsonb_build_object('status', 'invalid', 'reason', 'json_shape', 'games_flipped', false);
-  end if;
-  -- a clock mode the session constraint would reject is `invalid`, never a raised error
-  if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
-    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
-  end if;
+  -- ---- validation continues (nothing is written until all of it passes) ----
   -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
   begin
     v_next := jsonb_populate_record(v_session, p_session_patch);
@@ -353,9 +400,6 @@ begin
       return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
     end if;
   end loop;
-  if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_state_writes) e) <> jsonb_array_length(p_state_writes) then
-    return jsonb_build_object('status', 'invalid', 'reason', 'state_write_duplicate', 'games_flipped', false);
-  end if;
   -- the tiles of the round are conserved (bag + board + racks): a payload that creates or drops a tile is a bug, never a finish
   if not public.scrabble_tiles_conserved(v_id, v_session, v_next, p_state_writes) then
     return jsonb_build_object('status', 'invalid', 'reason', 'tiles', 'games_flipped', false);

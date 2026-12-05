@@ -7,7 +7,7 @@ import {
   processScrabblePass,
   processScrabblePlay,
 } from './scrabble'
-import { INTERNAL_ERROR_MESSAGE } from './api-errors'
+import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from './api-errors'
 import { makeScrabbleDb, scrabbleSession, scrabbleState, totalTiles, type Row } from '@/test-support/scrabble-db'
 
 vi.mock('server-only', () => ({}))
@@ -136,6 +136,28 @@ describe('a non-finishing move is ONE apply_scrabble_move call', () => {
     const result = await processScrabblePass(db.supabase, 'G', 'A')
     spy.mockRestore()
     expect(result).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+  })
+
+  it.each(['PGRST202', '42883'])(
+    'a move whose function is not installed yet (%s) is the retryable "updating" answer, not an internal error',
+    async (code) => {
+      const db = setup()
+      db.hooks.rpcError = 'Could not find the function public.apply_scrabble_move'
+      db.hooks.rpcErrorCode = code
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({ error: DB_UPDATING_MESSAGE })
+      spy.mockRestore()
+    }
+  )
+
+  it('a finish whose function is not installed yet is the retryable "updating" answer too', async () => {
+    const db = setup({ session: { turn_deadline_at: null } })
+    db.hooks.rpcError = 'Could not find the function public.finish_scrabble_session'
+    db.hooks.rpcErrorCode = 'PGRST202'
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const result = await finishScrabbleGameEarly(db.supabase, 'G')
+    spy.mockRestore()
+    expect(result).toEqual({ error: DB_UPDATING_MESSAGE })
   })
 
   it('a payload the database rejects is an internal error, not a lost claim', async () => {

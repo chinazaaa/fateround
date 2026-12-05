@@ -135,6 +135,28 @@ begin
   perform pg_temp.assert_eq('3 scores untouched', (pg_temp.st('GS3', 3, 1)).score, 10);
 end $$;
 
+-- 3b. A MALFORMED request against a finished session whose games row is still active repairs nothing: the structural validation runs
+--     before the repair branch (no games flip, no bookkeeping marker). The valid retry afterwards still repairs.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GS3B', 33);
+  v_out jsonb;
+begin
+  update public.scrabble_sessions set phase = 'finished' where game_id = 'GS3B';
+  perform pg_temp.assert_eq('3b patch as an array', public.finish_scrabble_session('GS3B', v_v, '[]'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('3b state writes as an object', public.finish_scrabble_session('GS3B', v_v, '{}'::jsonb, '{}'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('3b an unknown patch column', pg_temp.finish('GS3B', v_v, '{"nope":1}', '[]'), 'invalid');
+  perform pg_temp.assert_eq('3b a protected patch column', pg_temp.finish('GS3B', v_v, '{"phase":"playing"}', '[]'), 'invalid');
+  perform pg_temp.assert_eq('3b a mistyped bag', pg_temp.finish('GS3B', v_v, '{"bag":"ABC"}', '[]'), 'invalid');
+  perform pg_temp.assert_eq('3b a malformed state write', pg_temp.finish('GS3B', v_v, '{}', '[{"player_id":"nope"}]'), 'invalid');
+  perform pg_temp.assert_eq('3b a duplicated state write', pg_temp.finish('GS3B', v_v, '{}', jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(331), 'score', 1), jsonb_build_object('player_id', pg_temp.pid(331), 'score', 2))), 'invalid');
+  perform pg_temp.assert_eq('3b the game was not flipped', (pg_temp.g('GS3B')).status, 'active');
+  perform pg_temp.assert_eq('3b no marker was left', (pg_temp.g('GS3B')).finish_bookkeeping is null, true);
+  v_out := public.finish_scrabble_session('GS3B', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('3b the valid retry still repairs', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,true');
+end $$;
+
 -- 4. Stale version: lost, nothing written.
 do $$
 declare
@@ -404,20 +426,43 @@ declare
 begin
   perform pg_temp.assert_eq('13 bag as a string', pg_temp.move('GJ1', v_v, '{"bag":"ABC"}', '[]'), 'invalid');
   perform pg_temp.assert_eq('13 bag as an object', pg_temp.move('GJ1', v_v, '{"bag":{}}', '[]'), 'invalid');
-  perform pg_temp.assert_eq('13 a null tile in the bag', pg_temp.move('GJ1', v_v, '{"bag":["A",null]}', '[]'), 'invalid');
-  perform pg_temp.assert_eq('13 a numeric tile in the bag', pg_temp.move('GJ1', v_v, '{"bag":["A",1]}', '[]'), 'invalid');
+  -- The bag-element cases keep the tile COUNT: the bag holds two tiles, and the payload replaces them with two entries (one of the
+  -- wrong type). Only the element-type check can reject them -- a payload that changed the count would also fail the tile
+  -- conservation check and prove nothing about the element types.
+  update public.scrabble_sessions set bag = '["P","Q"]'::jsonb where game_id = 'GJ1';
+  v_v := (pg_temp.sess('GJ1')).updated_at;
+  perform pg_temp.assert_eq('13 a null tile in the bag (same count)', public.apply_scrabble_move('GJ1', v_v, '{"bag":["P",null]}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a numeric tile in the bag (same count)', public.apply_scrabble_move('GJ1', v_v, '{"bag":["P",1]}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 an object tile in the bag (same count)', public.apply_scrabble_move('GJ1', v_v, '{"bag":["P",{}]}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 finish: a null tile in the bag (same count)', public.finish_scrabble_session('GJ1', v_v, '{"bag":["P",null]}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 finish: a numeric tile in the bag (same count)', public.finish_scrabble_session('GJ1', v_v, '{"bag":["P",1]}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a reordered string bag of the same count is valid', pg_temp.move('GJ1', v_v, '{"bag":["Q","P"]}', '[]'), 'applied');
+  v_v := (pg_temp.sess('GJ1')).updated_at;
   perform pg_temp.assert_eq('13 board as a string', pg_temp.move('GJ1', v_v, '{"board":"x"}', '[]'), 'invalid');
   perform pg_temp.assert_eq('13 an empty board', pg_temp.move('GJ1', v_v, '{"board":[]}', '[]'), 'invalid');
   perform pg_temp.assert_eq('13 a ragged board', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0}', '[null]')), '[]'), 'invalid');
   perform pg_temp.assert_eq('13 a numeric cell', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '5')), '[]'), 'invalid');
   perform pg_temp.assert_eq('13 a cell without a string letter', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":1}')), '[]'), 'invalid');
   perform pg_temp.assert_eq('13 last_move as a number', pg_temp.move('GJ1', v_v, '{"last_move":5}', '[]'), 'invalid');
+  -- last_move is validated against ScrabbleLastMove (the board reads last_move.tiles): an object missing a field or with a mistyped one
+  -- is rejected; omitted and an explicit null stay valid.
+  perform pg_temp.assert_eq('13 last_move as an empty object', public.apply_scrabble_move('GJ1', v_v, '{"last_move":{}}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 last_move without tiles', public.apply_scrabble_move('GJ1', v_v, '{"last_move":{"player_id":"A","kind":"pass","words":[],"score":0}}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 last_move with tiles as an object', public.apply_scrabble_move('GJ1', v_v, '{"last_move":{"player_id":"A","kind":"pass","words":[],"score":0,"tiles":{}}}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 last_move with a tile without a column', public.apply_scrabble_move('GJ1', v_v, '{"last_move":{"player_id":"A","kind":"play","words":["A"],"score":1,"tiles":[{"row":1}]}}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 last_move with an unknown kind', public.apply_scrabble_move('GJ1', v_v, '{"last_move":{"player_id":"A","kind":"dance","words":[],"score":0,"tiles":[]}}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 last_move with a numeric word', public.apply_scrabble_move('GJ1', v_v, '{"last_move":{"player_id":"A","kind":"play","words":[1],"score":0,"tiles":[]}}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 last_move with a string score', public.apply_scrabble_move('GJ1', v_v, '{"last_move":{"player_id":"A","kind":"pass","words":[],"score":"0","tiles":[]}}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 finish: last_move as an empty object', public.finish_scrabble_session('GJ1', v_v, '{"last_move":{}}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a full last_move is valid', pg_temp.move('GJ1', v_v,
+    '{"last_move":{"player_id":"A","kind":"play","words":["AB"],"score":4,"tiles":[{"row":7,"col":7},{"row":7,"col":8}]}}', '[]'), 'applied');
+  v_v := (pg_temp.sess('GJ1')).updated_at;
   perform pg_temp.assert_eq('13 finish: bag as a string', pg_temp.finish('GJ1', v_v, '{"bag":"ABC"}', '[]'), 'invalid');
   perform pg_temp.assert_eq('13 finish: board as a string', pg_temp.finish('GJ1', v_v, '{"board":"x"}', '[]'), 'invalid');
   perform pg_temp.assert_eq('13 finish: last_move as a number', pg_temp.finish('GJ1', v_v, '{"last_move":5}', '[]'), 'invalid');
   perform pg_temp.assert_eq('13 nothing written', (pg_temp.sess('GJ1')).updated_at, v_v);
-  perform pg_temp.assert_eq('13 empty bag, null last_move and a full empty board are valid', pg_temp.move('GJ1', v_v,
-    jsonb_build_object('bag', '[]'::jsonb, 'last_move', null, 'board', pg_temp.grid()), '[]'), 'applied');
+  perform pg_temp.assert_eq('13 a same-count bag, null last_move and a full empty board are valid', pg_temp.move('GJ1', v_v,
+    jsonb_build_object('bag', '["P","Q"]'::jsonb, 'last_move', null, 'board', pg_temp.grid()), '[]'), 'applied');
 end $$;
 
 -- 14. The next turn's clock starts under the locks at the moment the move publishes (standard deadline / chess turn start),
@@ -468,6 +513,16 @@ begin
   v_b := (pg_temp.sess('GV1')).updated_at;
   perform pg_temp.assert_eq('15 first update advances', v_a > v_v, true);
   perform pg_temp.assert_eq('15 a writer that restores the old stamp still advances', v_b > v_a, true);
+  -- A stored version AHEAD of the wall clock (the case clock_timestamp() alone cannot satisfy): the next update must still land
+  -- strictly past it, by exactly one microsecond when the writer supplies an older value.
+  alter table public.scrabble_sessions disable trigger scrabble_sessions_bump_version;
+  update public.scrabble_sessions set updated_at = clock_timestamp() + interval '1 hour' where game_id = 'GV1';
+  alter table public.scrabble_sessions enable trigger scrabble_sessions_bump_version;
+  v_a := (pg_temp.sess('GV1')).updated_at;
+  update public.scrabble_sessions set status_message = 'three', updated_at = v_v where game_id = 'GV1';
+  v_b := (pg_temp.sess('GV1')).updated_at;
+  perform pg_temp.assert_eq('15 a stored future version advances past it', v_b > v_a, true);
+  perform pg_temp.assert_eq('15 by one microsecond over a future version', v_b - v_a, interval '1 microsecond');
 end $$;
 
 -- 16. NULL arguments raise.

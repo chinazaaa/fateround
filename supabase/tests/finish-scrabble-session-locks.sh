@@ -10,7 +10,7 @@
 # Case B (a move racing a finish): the move waits on the finish, then answers `lost`; the published score stays.
 # Case C (two moves claiming one version): the second waits on the first, then answers `lost`; the first move's write stands.
 # Case D (a finish racing a move that claimed the version first): the finish waits on the move, then answers `lost`: the round is
-# still running, nothing is published, and the move's rack / score / next turn are all visible together.
+# still running, nothing is published, and the move's rack (paired with its conserving bag change) / score / next turn are all visible together.
 # Case E (Admin End racing a move): the games row lock is taken first by every function, so the move waits behind the games write
 # and then answers `lost` (the game is no longer active): its write is not applied over the published result.
 #
@@ -226,13 +226,13 @@ psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('SLKD$S', 'lock test D', 'tok-slkd$S', 'scrabble', 'waiting');
 insert into public.players (id, game_id, name) values ('$P7', 'SLKD$S', 'A'), ('$P8', 'SLKD$S', 'B');
 update public.games set status = 'active' where id = 'SLKD$S';
-insert into public.scrabble_sessions (game_id, turn_order, phase) values ('SLKD$S', array['$P7'::uuid, '$P8'::uuid], 'playing');
+insert into public.scrabble_sessions (game_id, turn_order, phase, bag) values ('SLKD$S', array['$P7'::uuid, '$P8'::uuid], 'playing', '["Z"]');
 insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('SLKD$S', '$P7', '["A"]', 10, 0), ('SLKD$S', '$P8', '[]', 20, 1);
 SQL
 VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKD$S'")
 start_gate
 # each statement is its own -c, so the status is PRINTED (the first line of the output) and judged after the worker is reaped
-PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.apply_scrabble_move('SLKD$S', '$VER', '{\"current_turn_index\":1}'::jsonb, '[{\"player_id\":\"$P7\",\"score\":31}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
+PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.apply_scrabble_move('SLKD$S', '$VER', '{\"current_turn_index\":1,\"bag\":[\"A\"]}'::jsonb, '[{\"player_id\":\"$P7\",\"score\":31,\"rack\":[\"Z\"]}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
 wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
@@ -247,7 +247,7 @@ reap "$W2" "case D second"
 reap "$W1" "case D first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "applied" ] || fail "case $CASE: the FIRST session must answer 'applied', got '$(head -n1 "$TMPD/first_$CASE")'"
 [ "$(cat "$OUT")" = "lost" ] || fail "case $CASE: expected the second session to answer 'lost', got '$(cat "$OUT")'"
-[ "$(psqlq -c "select (select score from public.scrabble_player_state where game_id = 'SLKD$S' and player_id = '$P7') || '/' || (select current_turn_index from public.scrabble_sessions where game_id = 'SLKD$S') || '/' || (select phase from public.scrabble_sessions where game_id = 'SLKD$S') || '/' || (select status from public.games where id = 'SLKD$S')")" = "31/1/playing/active" ] || fail "case D: the move and its state are not visible together, or the lost finish published something"
+[ "$(psqlq -c "select (select score from public.scrabble_player_state where game_id = 'SLKD$S' and player_id = '$P7') || '/' || (select current_turn_index from public.scrabble_sessions where game_id = 'SLKD$S') || '/' || (select phase from public.scrabble_sessions where game_id = 'SLKD$S') || '/' || (select status from public.games where id = 'SLKD$S') || '/' || (select rack::text from public.scrabble_player_state where game_id = 'SLKD$S' and player_id = '$P7') || '/' || (select bag::text from public.scrabble_sessions where game_id = 'SLKD$S')")" = '31/1/playing/active/["Z"]/["A"]' ] || fail "case D: the move (score, turn, its rack write and its bag) is not visible together, or the lost finish published something"
 # ---- Case F: a finish racing a session-only writer ----------------------------------------------------------------------------------
 CASE=F
 psqlq <<SQL

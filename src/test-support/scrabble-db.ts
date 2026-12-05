@@ -61,7 +61,12 @@ export function makeScrabbleDb(init: {
   let version = 0
   const rpcCalls: { name: string; args: Row }[] = []
   const directWrites: string[] = []
-  const hooks: { beforeRpc?: (name: string, args: Row) => void; rpcError?: string; rpcResult?: Row } = {}
+  const hooks: {
+    beforeRpc?: (name: string, args: Row) => void
+    rpcError?: string
+    rpcErrorCode?: string
+    rpcResult?: Row
+  } = {}
 
   const bump = () => {
     version += 1
@@ -107,10 +112,10 @@ export function makeScrabbleDb(init: {
     return null
   }
 
-  function rpc(name: string, args: Row): { data: unknown; error: { message: string } | null } {
+  function rpc(name: string, args: Row): { data: unknown; error: { message: string; code?: string } | null } {
     rpcCalls.push({ name, args })
     hooks.beforeRpc?.(name, args)
-    if (hooks.rpcError) return { data: null, error: { message: hooks.rpcError } }
+    if (hooks.rpcError) return { data: null, error: { message: hooks.rpcError, code: hooks.rpcErrorCode } }
     if (hooks.rpcResult) return { data: hooks.rpcResult, error: null }
     if (name === 'apply_scrabble_move') {
       if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)

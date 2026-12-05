@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { internalErrorMessage } from '@/lib/api-errors'
+import { DB_UPDATING_MESSAGE, internalErrorMessage, isMissingDbFunction } from '@/lib/api-errors'
 import { recoverFinishBookkeeping } from '@/lib/game-finish'
 
 /**
@@ -56,7 +56,13 @@ export async function callFinishRpc(
   gameId: string
 ): Promise<FinishResult> {
   const { data, error } = await supabase.rpc(rpc, args)
-  if (error) return { won: false, error: internalErrorMessage(context, error) }
+  if (error) {
+    if (isMissingDbFunction(error)) {
+      internalErrorMessage(context, `${rpc} is not installed yet: ${error.message}`)
+      return { won: false, error: DB_UPDATING_MESSAGE }
+    }
+    return { won: false, error: internalErrorMessage(context, error) }
+  }
   const outcome = (data ?? {}) as FinishRpcOutcome
   // `round`: the finish was decided about another round (a rematch); distinct from a stale version.
   if (outcome.status === 'lost')

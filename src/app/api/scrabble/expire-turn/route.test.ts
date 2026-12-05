@@ -20,7 +20,7 @@ vi.mock('@/lib/supabase-admin', () => ({
   }),
 }))
 
-import { INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
+import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
 import { POST } from './route'
 
 const call = () =>
@@ -37,10 +37,17 @@ describe('POST /api/scrabble/expire-turn', () => {
     state.notified = 0
   })
 
-  it('answers a lost CAS with 409 and sends no turn notification', async () => {
+  it('answers a lost CAS with the 200 installed clients reload on (plus skipped: true) and sends no turn notification', async () => {
     state.result = { skipped: true }
     const res = await call()
-    expect(res.status).toBe(409)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, skipped: true })
+    expect(state.notified).toBe(0)
+  })
+
+  it('answers a database that is behind the app with a retryable 503', async () => {
+    state.result = { error: DB_UPDATING_MESSAGE }
+    expect((await call()).status).toBe(503)
     expect(state.notified).toBe(0)
   })
 

@@ -146,6 +146,16 @@ jobs:
           secrets: |
             sentry_auth_token=${{ secrets.SENTRY_AUTH_TOKEN }}
 
+      - name: Wait for the database migrations this image needs
+        # Deploy-order gate. The DB Migrate job (ci.yml) runs in a separate workflow, so without this the redeploy below can
+        # activate an image whose database functions are not installed yet (Word Tiles moves fail in that gap). Polls until
+        # every function listed in scripts/wait-for-db-functions.mjs exists on the target project; a migration that fails or
+        # never applies fails this step, so the old image keeps serving.
+        env:
+          SUPABASE_URL: ${{ env.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ env.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
+        run: node scripts/wait-for-db-functions.mjs --timeout-seconds 1200
+
       - name: Redeploy on the instance (SSM)
         # Auto-redeploy on every build: a push to dev deploys the dev box; a
         # workflow_dispatch deploys the chosen environment. The dev-project flip is
