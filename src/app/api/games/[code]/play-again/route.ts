@@ -85,6 +85,7 @@ import { parseJsonBody } from '@/lib/parse-body'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { GameType } from '@/types'
 import { assertHostAny } from '@/lib/game-admin'
+import { recoverFinishBookkeeping } from '@/lib/game-finish'
 
 const supabase = getSupabaseAnon()
 
@@ -248,6 +249,23 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     (isTrollRunGame(gameType) && game.status === 'active')
   if (!canReturnToLobby) {
     return NextResponse.json({ error: 'Game must be finished before playing again' }, { status: 400 })
+  }
+
+  // Word Tiles' finish records `games.finish_bookkeeping` with the flip (room points / round facts read the round's
+  // player states and scores, which the next round's re-deal replaces). While it is owed, run it first; if it cannot be
+  // seen through now (a live runner holds it, or the attempt failed and stays owed) refuse with a retryable 409 instead
+  // of letting the next round overwrite the results it needs. Nothing is deleted or retired here.
+  if (isScrabbleGame(gameType) && game.finish_bookkeeping != null) {
+    const bookkeeping = await recoverFinishBookkeeping(getSupabaseAdmin(), gameId)
+    if (bookkeeping.state !== 'none' && bookkeeping.state !== 'done') {
+      console.error(
+        `Word Tiles finish bookkeeping for game ${gameId} is still owed (${bookkeeping.state}${bookkeeping.error ? `: ${bookkeeping.error}` : ''}); Play Again refused so the round's results are kept`
+      )
+      return NextResponse.json(
+        { error: 'The last round is still being finalized. Try again in a moment.' },
+        { status: 409 }
+      )
+    }
   }
 
   // Exiting the ready-up ring back to the normal lobby ("Return to lobby" while the ring
