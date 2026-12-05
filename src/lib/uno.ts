@@ -1726,6 +1726,37 @@ function withKnockouts(
   return { patch, hands: writes, spectatorIds }
 }
 
+/** What a Roulette reveal's status says about the hunt that goes on (a reveal that missed and left the target alive). */
+const rouletteHuntNote = (colorLabel: string) => ` — still hunting ${colorLabel}`
+
+/**
+ * A closed Colour Roulette keeps no instruction for the reveal it can no longer make: the three texts that tell the target
+ * what to do (the cast's pick prompt, the pick's "click Draw", a reveal's "still hunting") are dropped, the rest of the
+ * message (the reveal, the knockout) stays.
+ */
+function withoutRouletteInstruction(message: string): string {
+  return message
+    .replace(/ — [^·—]*? picks a colour and draws until they hit it/g, '')
+    .replace(/ — click Draw until you hit it/g, '')
+    .replace(/ — still hunting [^·—]+/g, '')
+}
+
+/** A turn handed on from a knocked-out seat no longer announces that seat's turn (nor the colour it was to match). */
+function withoutTurnAnnouncement(message: string, name: string): string {
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = '(?:(?: —|,) match [^·]*)?(?: \\(draw pile empty\\))?'
+  return message
+    .split(' · ')
+    .map((part) =>
+      part
+        .replace(new RegExp(`^${n}'s turn${match}$`), '')
+        .replace(new RegExp(` — ${n}'s turn${match}$`), '')
+        .replace(new RegExp(`^${n}'s turn — `), '')
+    )
+    .filter(Boolean)
+    .join(' · ')
+}
+
 /**
  * The turn of a move whose knockouts did NOT end the round must land on a living seat. The move chose its next seat from
  * the hands as they were BEFORE the knockouts, so that seat (a 0 rotation or a 7 swap handing it 25+ cards, a voluntary draw
@@ -1761,19 +1792,21 @@ function settleTurnAfterKnockouts(
   const nextId = order[nextIndex]
   // nobody living to hand the turn to: the caller's finish rules decide (a knockout that empties the table ends the round)
   if (dead(nextId)) return patch
+  let message = patch.status_message ?? after.status_message ?? ''
   if (rouletteTargetOut) {
     patch.pending_wild = null
     patch.color_roulette_player_id = null
     patch.color_roulette_reveals = null
     patch.phase = 'playing'
+    // the target is out: the reveal and the knockout stay in the message, the instruction to keep revealing goes
+    message = withoutRouletteInstruction(message)
   }
+  // the seat the move chose is out: its turn is announced no more, the living seat's is
+  const outId = order[after.current_turn_index]
+  if (outId && dead(outId)) message = withoutTurnAnnouncement(message, playerName(playerNames, outId))
   patch.current_turn_index = nextIndex
   patch.drawn_card_id = null
-  patch.status_message =
-    `${patch.status_message ?? after.status_message ?? ''} · ${playerName(playerNames, nextId)}'s turn`.replace(
-      /^ · /,
-      ''
-    )
+  patch.status_message = `${message} · ${playerName(playerNames, nextId)}'s turn`.replace(/^ · /, '')
   return patch
 }
 
@@ -3177,7 +3210,7 @@ async function processUnoColorRouletteReveal(
       draw_pile: pile,
       discard_pile: discard,
       color_roulette_reveals: revealCount,
-      status_message: `${playerName(playerNames, playerId)} revealed a ${cardLabel(card)} — still hunting ${UNO_COLOR_LABELS[color]}`,
+      status_message: `${playerName(playerNames, playerId)} revealed a ${cardLabel(card)}${rouletteHuntNote(UNO_COLOR_LABELS[color])}`,
     }
   } else {
     // Match: resolve the roulette. Card lands in hand, required_color persists (the next
@@ -3677,18 +3710,19 @@ async function expireUnoTurn(
     if (result.stale) {
       // The version moved after the due check. A move, handoff or deadline restart replaced the turn (nothing is due); but a
       // deadline-preserving write (an UNO call keeps the deadline and does not need the turn) changes the version and leaves
-      // the SAME turn overdue: that is not idle. The turn is the same while the seat and its deadline are unchanged.
+      // the SAME turn overdue, and a replacement turn can already be overdue itself: neither is idle.
       const { data: now, error: nowError } = await supabase
         .from('uno_sessions')
-        .select('phase, current_turn_index, turn_deadline_at')
+        .select('phase, turn_deadline_at')
         .eq('game_id', gameId)
         .maybeSingle()
       if (nowError) return { error: internalErrorMessage('uno', nowError) }
       if (!now || now.phase === 'finished') return { skipped: true, idle: true }
-      const sameTurn =
-        now.current_turn_index === session.current_turn_index && now.turn_deadline_at === session.turn_deadline_at
-      // still overdue: a conflict (skipped without idle) the timer answers with 409 and retries against the new version
-      if (sameTurn && new Date(now.turn_deadline_at as string) <= new Date()) return { skipped: true }
+      // The turn now in play decides, whichever seat holds it and whatever deadline it carries: one that is already overdue
+      // (the same turn kept by an UNO call, or a replacement whose deadline passed meanwhile) is a conflict (skipped without
+      // idle) the timer answers with 409 and retries against the new version; a turn that is not yet due (or has no
+      // deadline) leaves nothing to do.
+      if (now.turn_deadline_at && new Date(now.turn_deadline_at as string) <= new Date()) return { skipped: true }
       return { skipped: true, idle: true }
     }
     // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200

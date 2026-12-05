@@ -878,6 +878,27 @@ describe('every Uno finish site is one finish_uno_session call', () => {
       expect(t.uno_sessions[0].phase).toBe('playing')
       expect(t.games[0].status).toBe('active')
     })
+
+    it('a non-matching reveal that knocks the target out closes the Roulette without its hunt instruction', async () => {
+      const t = roulette(miss, { uno_no_mercy_win: 'first_out' })
+      expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+      const s = t.uno_sessions[0]
+      expect(s.phase).toBe('playing')
+      expect(s.color_roulette_player_id).toBeNull()
+      const msg = s.status_message as string
+      expect(msg).not.toMatch(/hunt/i)
+      expect(msg).toMatch(/revealed/)
+      expect(msg).toMatch(/knocked out/)
+      expect(msg).toMatch(/B's turn$/)
+    })
+
+    it('a non-matching reveal that leaves the target alive keeps its hunt instruction', async () => {
+      const t = roulette(miss, { uno_no_mercy_win: 'first_out' })
+      t.uno_player_hands[0].cards = Array.from({ length: 10 }, (_, i) => num(`a${i}`, 'blue', 1))
+      expect(await processUnoDraw(makeDb(t).supabase, 'G', 'A')).toEqual({})
+      expect(t.uno_sessions[0].phase).toBe('color_roulette')
+      expect(t.uno_sessions[0].status_message).toMatch(/still hunting/)
+    })
   })
 
   it('a 7-swap that knocks a seat out and ends the round also finishes in one call', async () => {
@@ -1522,6 +1543,37 @@ describe('review round fixes (6178630509): a delegated timer action acts only on
       expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true, conflict: true })
       expect(rec.mutations).toEqual([])
       expect(rec.rpcs).toEqual([])
+    })
+
+    it(`${c.name}: a replacement turn on another seat whose deadline is already overdue is a conflict the timer retries, never idle`, async () => {
+      const t = dueTurn()
+      let reads = 0
+      const db = makeDb(t, {
+        afterSessionRead: (table) => {
+          if (table !== 'uno_sessions' || ++reads !== 1) return
+          t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+          t.uno_sessions[0].current_turn_index = 1
+          t.uno_sessions[0].turn_deadline_at = '2020-06-01T00:00:00.000Z'
+        },
+      })
+      const rec = recordWrites(db)
+      expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true, conflict: true })
+      expect(rec.mutations).toEqual([])
+      expect(rec.rpcs).toEqual([])
+    })
+
+    it(`${c.name}: a replacement turn on another seat that is not yet due stays idle`, async () => {
+      const t = dueTurn()
+      let reads = 0
+      const db = makeDb(t, {
+        afterSessionRead: (table) => {
+          if (table !== 'uno_sessions' || ++reads !== 1) return
+          t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+          t.uno_sessions[0].current_turn_index = 1
+          t.uno_sessions[0].turn_deadline_at = '2999-01-01T00:00:00.000Z'
+        },
+      })
+      expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true })
     })
 
     it(`${c.name}: with no move in between the same expiry does act (the guard is not a blanket refusal)`, async () => {
@@ -2172,6 +2224,29 @@ describe('review round fixes (6189954766): a knockout that does not end the roun
     expect(await processUnoPlay(makeDb(t).supabase, 'G', 'A', 'zero')).toEqual({})
     expect(expectLiveTurn(t, ['B'])).toBe('C')
     expect(allIds(t)).toEqual(before)
+  })
+
+  it("a 0 whose rotation knocks out the next seat announces only the living seat's turn", async () => {
+    const t = base({ uno_zero_seven: true })
+    t.uno_player_hands[0].cards = [num('zero', 'red', 0), ...many('a', 25)]
+    expect(await processUnoPlay(makeDb(t).supabase, 'G', 'A', 'zero')).toEqual({})
+    const msg = t.uno_sessions[0].status_message as string
+    expect(msg).toContain('knocked out')
+    expect(msg).not.toMatch(/\bB's turn/)
+    expect(msg).toMatch(/C's turn$/)
+    expect(msg.match(/'s turn/g)).toHaveLength(1)
+  })
+
+  it("a 7 swap whose knockout moves the turn announces only the living seat's turn", async () => {
+    const t = base({ uno_zero_seven: true })
+    Object.assign(t.uno_sessions[0], { phase: 'swap_target', last_play_player_id: 'A' })
+    t.uno_player_hands[0].cards = many('a', 25)
+    t.uno_player_hands[1].cards = [num('B1', 'blue', 9)]
+    expect(await processUnoSwap(makeDb(t).supabase, 'G', 'A', 'B')).toEqual({})
+    const msg = t.uno_sessions[0].status_message as string
+    expect(msg).not.toMatch(/\bB's turn/)
+    expect(msg).toMatch(/C's turn$/)
+    expect(msg.match(/'s turn/g)).toHaveLength(1)
   })
 
   it('Jump-In is off in No Mercy, so it can never knock a seat out', async () => {
