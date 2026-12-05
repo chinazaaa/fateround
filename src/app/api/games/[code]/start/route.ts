@@ -1,6 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import type { SupabaseClient } from '@supabase/supabase-js'
 import type { EliminationConfig } from '@/types/elimination'
 import { internalErrorMessage } from '@/lib/api-errors'
 import { withGameNotification } from '@/lib/push-route'
+import { claimGameStart, fenceGameStart, releaseGameStart, StartClaimLostError } from '@/lib/game-start-claim'
 import { NextRequest, NextResponse } from 'next/server'
 import { getSupabaseAnon } from '@/lib/supabase-anon'
 import { generateRoundsByGender, generateNRounds } from '@/lib/utils'
@@ -214,9 +217,9 @@ import {
 } from '@/lib/quick-draw-guess'
 import { pickCustomQuickDrawPrompts, pickQuickDrawPrompts } from '@/lib/quick-draw-prompts'
 import { appearanceCountsForParticipants, mergeUsageMaps, parsePoolUsage, poolUsageToMap } from '@/lib/pool-usage'
-import { getSupabaseAdmin } from '@/lib/supabase-admin'
+import { getSupabaseAdmin as getBaseSupabaseAdmin } from '@/lib/supabase-admin'
 import { recordSeenContent, fetchSeenContentForPlayers } from '@/lib/seen-content'
-import { assertHostWith } from '@/lib/game-admin'
+import { assertHostWith, type GameRow } from '@/lib/game-admin'
 import { triviaQuestionKey } from '@/lib/trivia-questions'
 import { wyrQuestionKey } from '@/lib/pool-key'
 import { codewordPoolKey } from '@/lib/codewords-pool'
@@ -225,6 +228,15 @@ import { quickDrawPromptKey } from '@/lib/quick-draw-prompts'
 import { wordGroupingPuzzleKey } from '@/lib/word-grouping'
 
 const supabase = getSupabaseAnon()
+
+/**
+ * The service-role client. While a claimed start is running it is the fenced one (seeding writes
+ * and the activation need the start to still own its claim), so every existing call site is covered.
+ */
+const startFence = new AsyncLocalStorage<SupabaseClient>()
+function getSupabaseAdmin(): SupabaseClient {
+  return startFence.getStore() ?? getBaseSupabaseAdmin()
+}
 
 import type { ParticipantForRounds } from '@/lib/utils'
 
@@ -353,6 +365,26 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   if (auth.error) return NextResponse.json({ error: auth.error }, { status: auth.status })
   const game = auth.game
 
+  // The status check above is not atomic with the writes below, so two overlapping starts (a
+  // double-tap, a client retry) would each seed the session: doubled rounds, a 500 for the loser.
+  // Claim the lobby first; only one overlapping request gets to run the start.
+  const claim = await claimGameStart(getSupabaseAdmin(), code.toUpperCase())
+  if (!claim.ok) return NextResponse.json({ error: 'Game already started' }, { status: 409 })
+  if (!claim.token) return await startClaimedGame(code, raw, game)
+  const fence = fenceGameStart(getSupabaseAdmin(), code.toUpperCase(), claim.token)
+  try {
+    return await startFence.run(fence.client, () => startClaimedGame(code, raw, game))
+  } catch (e) {
+    // Another start took over this one's claim while it was running: it owns the game now.
+    if (e instanceof StartClaimLostError) return NextResponse.json({ error: 'Game already started' }, { status: 409 })
+    throw e
+  } finally {
+    fence.stop()
+    await releaseGameStart(getSupabaseAdmin(), code.toUpperCase(), claim.token)
+  }
+}
+
+async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchema>, game: GameRow) {
   const gameType = parseGameType(game.game_type)
   const poolUsage = parsePoolUsage(game.pool_usage)
   const customWyrUsage = poolUsageToMap(poolUsage.wyr)
