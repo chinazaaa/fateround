@@ -258,16 +258,20 @@ export async function getCompetitiveStandings(
     if (readError && opts.throwOnReadError)
       throw new Error(`getCompetitiveStandings: uno standings read failed: ${readError.message}`)
     if (!hands?.length) return session?.winner_player_id ? [session.winner_player_id] : []
-    return unoPlacementOrder(
+    const eliminated = (session?.eliminated_player_ids as string[] | undefined) ?? []
+    const placement = unoPlacementOrder(
       hands as { player_id: string; cards: UnoCard[] }[],
       session?.turn_order ?? [],
       session?.finish_order ?? [],
       // the effective rule: Team-Up is disabled in No Mercy (a lobby can still store the flag), as the round's finish ranks it
       unoTeamModeEnabled(gameRow),
       (session?.left_player_ids as string[] | undefined) ?? [],
-      (session?.eliminated_player_ids as string[] | undefined) ?? [],
+      eliminated,
       session?.winner_player_id ?? null
     )
+    // A round every seat was knocked out of published no winner: a draw, so no seat takes first place.
+    if (!session?.winner_player_id && placement[0] && eliminated.includes(placement[0])) return []
+    return placement
   }
 
   if (isLudoGame(gameType)) {

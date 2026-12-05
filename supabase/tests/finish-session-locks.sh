@@ -54,6 +54,9 @@ fi
 # The per-run namespace (RUN) is RESERVED in the database before anything is cleaned up: a background session takes the advisory
 # lock (1179796556, RUN as an integer) and holds it for the whole run. A RUN that another live run already owns is never used (a
 # new one is drawn; the holder's application name 'finns-RUN' is outside the 'fin-RUN-%' cleanup pattern), so the startup cleanup can never terminate that run's workers or delete its fixtures.
+# The reservation lasts only as long as the holder's session (a terminated backend or a dropped connection releases the lock), so it is
+# RE-VERIFIED (ns_held) before every fixture cleanup and at the start of every case: a run whose reservation is gone fails (and
+# its cleanup stops short of terminating sessions or deleting rows) instead of touching fixtures another run may now own.
 NS_PID=""
 NS_OUT=""
 trap '[ -n "$NS_PID" ] && kill "$NS_PID" 2>/dev/null; [ -n "$NS_OUT" ] && rm -f "$NS_OUT"; true' EXIT
@@ -101,7 +104,11 @@ track() { WORKERS+=("$1"); }
 
 # Stale-fixture cleanup: ends this run's sessions (of THIS database only: pg_stat_activity lists the whole server) and deletes its
 # fixtures. It never touches the namespace reservation, so the startup call keeps the RUN reserved for the whole run.
+# The reservation is still held by this run's own holder session (session-level advisory lock 1179796556 / RUN).
+ns_held() { [ "$(psqlq -c "select exists (select 1 from pg_locks where locktype = 'advisory' and classid = 1179796556 and objid = $((16#$RUN)) and objsubid = 2 and granted and pid in (select pid from pg_stat_activity where application_name = 'finns-$RUN'))" 2>/dev/null)" = "t" ]; }
 cleanup_fixtures() {
+  # a lost reservation means another run may own this RUN suffix now: its sessions and fixtures are not ours to clean
+  ns_held || { echo "cleanup: the namespace reservation is no longer held, leaving the fixtures alone" >&2; return 0; }
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
   psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
@@ -123,6 +130,7 @@ cleanup_fixtures
 TMPD="$(mktemp -d)"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+ns_held || fail "the run namespace reservation was lost before the cases started"
 # Wait for a worker's psql child (bounded), then check its exit status: the backend can vanish from pg_stat_activity
 # before the client has written its result, so the output file is only read after the child is reaped.
 untrack() { # pid: stop tracking a reaped child
@@ -200,6 +208,7 @@ P25=00000000-0000-0000-$RUN-00000000f025
 
 # ---- Case A: Uno ---------------------------------------------------------------------------------------------
 CASE=A
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status, uno_series_scoring, uno_series_target)
   values ('FINLU$S', 'lock test U', 'tok-finlu$S', 'uno', 'waiting', true, 1000);
@@ -238,6 +247,7 @@ reap "$W1" "case U first backend"
 
 # ---- Case B: an expiry finish racing a rematch ---------------------------------------------------------------
 CASE=B
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # Session R moves the game on to the next round (a rematch: sessions_played + 1, a new session start) and keeps its transaction
 # open. Session X is an expiry finish that was decided about the PREVIOUS round (it names sessions_played = 1). X must be observed
 # WAITING on R and, once R commits, answer `lost` from the locked games row: the next round is not finished.
@@ -268,9 +278,13 @@ reap "$W_B" "case B"
 reap "$W1" "case B first backend"
 [ "$(cat "$OUT_B")" = "lost/round" ] || fail "case B: expected the stale expiry to answer 'lost' (reason round), got '$(cat "$OUT_B")'"
 [ "$(psqlq -c "select (select status from public.games where id = 'FINLB$S') || '/' || (select phase from public.uno_sessions where game_id = 'FINLB$S')")" = "active/playing" ] || fail "case B: the stale expiry finished the next round"
+# the stale finish must not have touched the next round's session at all (the version trigger bumps updated_at on ANY session update)
+[ "$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLB$S'")" = "$VER" ] || fail "case B: the stale expiry changed the next round's session version"
+
 
 # ---- Case C: a finish whose version is older than the published one -------------------------------------------
 CASE=C
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # F publishes the round and keeps its transaction open. W claims an OLDER session version (the finish bumped it): W must wait,
 # then answer `already_finished` - NOT `lost` for the stale version and NOT a second `finished` - because the locked session is
 # already finished: it re-ranks nothing, rewrites no hand and awards no points.
@@ -307,6 +321,7 @@ reap "$W1" "case C first backend"
 
 # ---- Case D: a move racing a finish -------------------------------------------------------------------------
 CASE=D
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # F publishes the round and keeps its transaction open (the games and session locks held). M is a move built from the SAME version:
 # it must be observed BLOCKED BY F and, once F commits, answer `lost`: the published hand is not overwritten.
 psqlq <<SQL
@@ -340,6 +355,7 @@ reap "$W1" "case D first backend"
 
 # ---- Case E: a finish racing a move that holds the locks -----------------------------------------------------
 CASE=E
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # M applies a move and keeps its transaction open. F is a finish decided from the version the move REPLACED (an expiry that read the
 # session before the move): it must be observed BLOCKED BY M and, once M commits, answer `lost` from the locked row: nothing is ranked,
 # the move's hand stays and the round is not published.
@@ -373,6 +389,7 @@ reap "$W1" "case E first backend"
 
 # ---- Case F: two moves with the same version -----------------------------------------------------------------
 CASE=F
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # M1 applies a move and keeps its transaction open. M2 was built from the same version: it must be observed BLOCKED BY M1 and, once M1
 # commits, answer `lost`: exactly one move lands and the second move's hand write never does.
 psqlq <<SQL
@@ -404,6 +421,7 @@ reap "$W1" "case F first backend"
 
 # ---- Case G: a move racing a game ended otherwise (Admin End) ------------------------------------------------
 CASE=G
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # A ends the game (status finished, the session row untouched and still `playing`) and keeps its transaction open: only the GAMES row is
 # locked. M is a move from the session's current version: it must be observed BLOCKED BY A (the move takes the games lock first) and, once
 # A commits, answer `lost` from the locked status. A move that read the games row without locking it would apply to the ended game.
@@ -434,6 +452,7 @@ reap "$W1" "case G first backend"
 
 # ---- Case H: a move racing a plain session write -------------------------------------------------------------
 CASE=H
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('FINLH$S', 'lock test H', 'tok-finlh$S', 'uno', 'waiting');
 insert into public.players (id, game_id, name) values ('$P15', 'FINLH$S', 'A'), ('$P16', 'FINLH$S', 'B');

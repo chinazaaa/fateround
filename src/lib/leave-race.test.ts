@@ -992,7 +992,7 @@ describe('the game timer', () => {
       left_player_ids: ['C'],
       winner_player_id: null,
     })
-    t.players = t.players.filter((p) => p.id === 'A' || p.id === 'B')
+    // C keeps its player row (winner_player_id references players); only the hands of the departed seats are gone
     t.uno_player_hands = t.uno_player_hands.filter((h) => h.player_id === 'A' || h.player_id === 'B')
     const db = makeDb(t)
     const rec = recordWrites(db)
@@ -1003,6 +1003,26 @@ describe('the game timer', () => {
     expect(call.args.p_series).toEqual({ winner_id: 'A', points: 9 })
     expect(t.games[0].uno_series_scores).toEqual({ A: 9 })
     expect(t.games[0].status).toBe('finished')
+  })
+
+  it('the series award heir is a seat still at the table: a departed finisher that kept its hand row is skipped', async () => {
+    const t = going()
+    Object.assign(t.uno_sessions[0], {
+      turn_order: ['A', 'B'],
+      current_turn_index: 0,
+      // D went out first (hand row gone), then C went out and left (hand row kept, out of turn_order and left)
+      finish_order: ['D', 'C'],
+      left_player_ids: ['D', 'C'],
+      winner_player_id: null,
+    })
+    t.uno_player_hands = t.uno_player_hands.filter((h) => h.player_id !== 'D')
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({})
+    const [call] = finishCalls(rec)
+    // A (still seated) takes the award, not the departed C
+    expect(call.args.p_series).toEqual({ winner_id: 'A', points: 9 })
+    expect(t.games[0].uno_series_scores).toEqual({ A: 9 })
   })
 
   it('a timed finish where every seat was knocked out has NO winner and awards no series points', async () => {
@@ -1066,7 +1086,7 @@ describe('the game timer', () => {
     const once = JSON.stringify(t.games[0].uno_series_scores)
     expect(once).not.toBe('{}')
     // the second expiry still holds a stale 'active' snapshot; the STORED row is already published
-    expect((await finishExpiredUnoGame(db.supabase, gameRow())).error).toBeUndefined()
+    expect(await finishExpiredUnoGame(db.supabase, gameRow())).toEqual({ won: true })
     expect(JSON.stringify(t.games[0].uno_series_scores)).toBe(once)
     // a stored game that is still active (the first finish never flipped it) is repaired without a second award
     t.games[0].status = 'active'
@@ -1560,6 +1580,26 @@ describe('review round fixes (6178630509): a delegated timer action acts only on
       expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true, conflict: true })
       expect(rec.mutations).toEqual([])
       expect(rec.rpcs).toEqual([])
+    })
+
+    it(`${c.name}: a fresh turn that hides an expired whole-game timer is a conflict the timer retries, never idle`, async () => {
+      const t = dueTurn()
+      let reads = 0
+      let gameReads = 0
+      const db = makeDb(t, {
+        afterSessionRead: (table) => {
+          if (table === 'games' && ++gameReads === 1) {
+            // the round deadline passes after the timer's own read of the game (the timer saw it still running)
+            Object.assign(t.games[0], { session_started_at: '2020-01-01T00:00:00.000Z', game_duration_seconds: 60 })
+          }
+          if (table !== 'uno_sessions' || ++reads !== 1) return
+          t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+          t.uno_sessions[0].turn_deadline_at = '2999-01-01T00:00:00.000Z'
+        },
+      })
+      const rec = recordWrites(db)
+      expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true, conflict: true })
+      expect(rec.mutations).toEqual([])
     })
 
     it(`${c.name}: a replacement turn on another seat that is not yet due stays idle`, async () => {

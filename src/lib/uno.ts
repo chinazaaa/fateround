@@ -1508,17 +1508,19 @@ function seriesAward(
   seating: { turn_order?: string[] | null; left_player_ids?: string[] | null; finish_order?: string[] | null }
 ): { winner_id: string; points: number } | null {
   if (!winnerId) return null
+  // Only seats still in the round pay out (Team-Up leavers stay in turn_order and are excluded through left_player_ids).
+  const order = seating.turn_order ?? []
+  const left = new Set(seating.left_player_ids ?? [])
   // The award needs a seat that still has a hand row (finish_uno_session rejects a series winner without one, which would
   // fail the whole finish and every retry of it). The first finisher may have left after going out: the award then goes
   // to the next seat that went out and is still seated, and with none the round ends without series points.
   if (!hands.some((h) => h.player_id === winnerId)) {
-    const heir = (seating.finish_order ?? []).find((id) => hands.some((h) => h.player_id === id))
+    const heir = (seating.finish_order ?? []).find(
+      (id) => !left.has(id) && (order.length === 0 || order.includes(id)) && hands.some((h) => h.player_id === id)
+    )
     if (!heir) return null
     winnerId = heir
   }
-  // Only seats still in the round pay out (Team-Up leavers stay in turn_order and are excluded through left_player_ids).
-  const order = seating.turn_order ?? []
-  const left = new Set(seating.left_player_ids ?? [])
   // Points from opponents' hands (winner scores their own hand as 0, since it's empty).
   let handPoints = 0
   for (const h of hands) {
@@ -3739,6 +3741,15 @@ async function expireUnoTurn(
       // idle) the timer answers with 409 and retries against the new version; a turn that is not yet due (or has no
       // deadline) leaves nothing to do.
       if (now.turn_deadline_at && new Date(now.turn_deadline_at as string) <= new Date()) return { skipped: true }
+      // The whole-game timer can have run out meanwhile (the fresh turn's deadline hides it): an expired round is not idle.
+      const { data: gameNow, error: gameError } = await supabase
+        .from('games')
+        .select('session_started_at, game_duration_seconds')
+        .eq('id', gameId)
+        .maybeSingle()
+      if (gameError) return { error: internalErrorMessage('uno', gameError) }
+      if (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds))
+        return { skipped: true }
       return { skipped: true, idle: true }
     }
     // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200
@@ -3993,7 +4004,7 @@ export async function removeUnoPlayer(
       const { error: teamError } = await supabase.from('uno_sessions').update(teamUpdate).eq('game_id', gameId)
       if (teamError) return { error: internalErrorMessage('uno', teamError) }
       await supabase.from('uno_player_hands').delete().eq('game_id', gameId).eq('player_id', playerId)
-      if (teamUpdate.phase === 'finished') await markGameFinished(supabase, gameId)
+      if (teamUpdate.phase === 'finished') await markGameFinished(supabase, gameId, undefined, { onlyIfActive: true })
       const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
       return { error: error?.message ?? null }
     }
@@ -4045,7 +4056,7 @@ export async function removeUnoPlayer(
     if (sessionError) return { error: internalErrorMessage('uno', sessionError) }
 
     await supabase.from('uno_player_hands').delete().eq('game_id', gameId).eq('player_id', playerId)
-    if (finishing) await markGameFinished(supabase, gameId)
+    if (finishing) await markGameFinished(supabase, gameId, undefined, { onlyIfActive: true })
     const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
     return { error: error?.message ?? null }
   }

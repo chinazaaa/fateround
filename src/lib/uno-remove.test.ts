@@ -11,6 +11,7 @@ type Row = { data: unknown; error: unknown }
 
 function makeMock(opts: { session: unknown; players: { id: string; name: string }[] }) {
   const sessionUpdates: Record<string, unknown>[] = []
+  const gameUpdates: { vals: Record<string, unknown>; eqs: [string, unknown][] }[] = []
 
   function chain(result: Row): Promise<Row> & Record<string, unknown> {
     const p = Promise.resolve(result) as Promise<Row> & Record<string, unknown>
@@ -33,6 +34,19 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
         },
         update(vals: Record<string, unknown>) {
           if (table === 'uno_sessions') sessionUpdates.push(vals)
+          if (table === 'games') {
+            const rec = { vals, eqs: [] as [string, unknown][] }
+            gameUpdates.push(rec)
+            const guarded = (): Promise<Row> & Record<string, unknown> => {
+              const c = chain({ data: [{ id: 'G1' }], error: null })
+              c.eq = (col: string, v: unknown) => {
+                rec.eqs.push([col, v])
+                return guarded()
+              }
+              return c
+            }
+            return guarded()
+          }
           return chain({ data: null, error: null })
         },
         delete() {
@@ -43,7 +57,7 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { supabase: supabase as any, sessionUpdates }
+  return { supabase: supabase as any, sessionUpdates, gameUpdates }
 }
 
 const players = [
@@ -111,5 +125,13 @@ describe('removeUnoPlayer — finished / eliminated seats do not count as active
     const patch = m.sessionUpdates[0]
     expect(patch.phase).toBe('finished')
     expect(patch.winner_player_id).toBe('X')
+  })
+
+  it('a leave that ends the round only finishes a game that is still ACTIVE (it must not overwrite an earlier finish timestamp)', async () => {
+    const m = makeMock({ session: session({ turn_order: ['X', 'Y'], finish_order: [] }), players })
+    await removeUnoPlayer(m.supabase, 'G1', 'Y', 'Yusuf')
+    expect(m.gameUpdates).toHaveLength(1)
+    expect(m.gameUpdates[0]!.vals.status).toBe('finished')
+    expect(m.gameUpdates[0]!.eqs).toContainEqual(['status', 'active'])
   })
 })

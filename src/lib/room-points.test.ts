@@ -103,6 +103,26 @@ describe('getCompetitiveStandings: UNO Team-Up is effective only outside No Merc
     expect(order).toEqual(['A', 'B', 'D', 'C'])
   })
 
+  it('a round that published NO winner (every seat knocked out) is a draw: no seat is ranked first', async () => {
+    const order = await getCompetitiveStandings(
+      world('no_mercy', { session: { eliminated_player_ids: ['A', 'B', 'C', 'D'] } }),
+      'G',
+      'uno',
+      players as never
+    )
+    expect(order).toEqual([])
+  })
+
+  it('a no-winner round with a live seat still ranks normally', async () => {
+    const order = await getCompetitiveStandings(
+      world('no_mercy', { session: { eliminated_player_ids: ['A', 'B', 'C'] } }),
+      'G',
+      'uno',
+      players as never
+    )
+    expect(order[0]).toBe('D')
+  })
+
   it('a finish that PUBLISHED its winner (a forfeit: A left, C forfeited) ranks that team first, not the team with the lower hand total', async () => {
     const wild = (id: string) => ({ id, color: 'wild', kind: 'wild' })
     const hands = [
