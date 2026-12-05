@@ -57,7 +57,9 @@
 --     deletes with the games row first; every other bare delete (the per-game engines' seat deletes, their forfeits, Rummy, Whot, UNO,
 --     Ludo, Yahtzee, ...) is exposed to it. The engines' open-game seat delete stays bare in this change (see the PR description).
 --   * A spectator PROMOTION (spectator := false) is an UPDATE of the seat like any other: it takes no games lock and is not guarded here
---     (promotion into a room a host-leave finished is deferred, see the PR description).
+--     (promotion into a room a host-leave finished is deferred, see the PR description). The same race exists in the other direction: a
+--     promotion that commits between the successor check and the finish leaves an eligible seat in a room that finishes `host_ended`.
+--     Closing either direction needs the promotion path to take the games row first (the F1 fence), which this change does not touch.
 
 -- THE NOMINEE IS A HINT. games.pending_host_player_id says who the room would like as its next host; it is not a promise that the
 -- named seat is still eligible. A seat can sit out (spectate / become a bot: an UPDATE that takes no games lock) after the nomination

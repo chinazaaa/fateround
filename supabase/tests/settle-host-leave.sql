@@ -662,9 +662,14 @@ update public.games set host_player_id = null, pending_host_player_id = pg_temp.
 update public.players set spectator = true where id = pg_temp.late('STN');
 delete from public.players where id = pg_temp.early('STN');
 select pg_temp.assert_eq('31 a hostless room whose only nominee leaves is not finished by the trigger', (select status from public.games where id = 'STN'), 'active');
--- the guarded removal reports no finish (it commits none)
+-- the guarded removal of that last nominee deletes the seat and leaves the game ACTIVE (it finishes nothing)
 select pg_temp.remk('STN', 'active');
-select pg_temp.assert_eq('31 an ordinary removal carries no finish', public.remove_player_if_game_open('STN', pg_temp.late('STN')) ? 'room_ended_at', false);
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STN'), pending_host_nominated_at = now() where id = 'STN';
+update public.players set spectator = true where id = pg_temp.late('STN');
+select pg_temp.assert_eq('31 the guarded removal of the last nominee answers deleted', public.remove_player_if_game_open('STN', pg_temp.early('STN')) ->> 'status', 'deleted');
+select pg_temp.assert_eq('31 ...the seat is gone', (select count(*) from public.players where id = pg_temp.early('STN')), 0::bigint);
+select pg_temp.assert_eq('31 ...the game stays active', (select status from public.games where id = 'STN'), 'active');
+select pg_temp.assert_eq('31 ...with no nomination', (pg_temp.g('STN')).pending_host_player_id, null::uuid);
 -- with an eligible successor the delete nominates in the same transaction and the room plays on
 select pg_temp.remk('STN', 'active');
 update public.games set host_player_id = pg_temp.late('STN') where id = 'STN';

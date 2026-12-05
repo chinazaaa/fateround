@@ -2143,7 +2143,7 @@ async function runHostLeftBookkeeping(
  */
 async function endGameIfHostAlone(
   h: HostHandoff
-): Promise<{ result: 'finished' | 'closed' | 'continue' | 'error'; finishedAt: string | null }> {
+): Promise<{ result: 'finished' | 'closed' | 'continue' | 'stale' | 'error'; finishedAt: string | null }> {
   const admin = getSupabaseAdmin()
   for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt++) {
     const { data, error } = await admin.rpc('end_game_if_host_alone', {
@@ -2161,18 +2161,19 @@ async function endGameIfHostAlone(
       generation_matches?: boolean
     }
     // A finish OBSERVED under the lock that belongs to ANOTHER Play Again generation (the replay opened and finished while
-    // this leave was in flight) is not this leave's: the result is still 'finished' (the seat is retained), but its identity
-    // is never carried, so nothing of that session is cleaned up or settled by a leave that inspected an older one.
+    // this leave was in flight) is not this leave's: the leave is stale (the same answer the guarded removal gives), so nothing
+    // of that session is cleaned up, settled or unsubscribed by a leave that inspected an older one.
     const foreign = generation_matches === false
+    const d = data as { game_status?: string; finished_at?: string }
+    if (foreign && (status === 'finished' || d.game_status === 'finished')) return { result: 'stale', finishedAt: null }
     if (status === 'finished') {
       // A 'finished' answer falls into the finished-game branch, which cleans up; this call's own finish owes its bookkeeping.
       if (finished_now && finished_at) await runHostLeftBookkeeping(admin, h, finished_at)
-      return { result: 'finished', finishedAt: foreign ? null : (finished_at ?? null) }
+      return { result: 'finished', finishedAt: finished_at ?? null }
     }
     // Finished for another reason (read under the lock): the host's seat belongs to a result and must not be removed.
-    const d = data as { game_status?: string; finished_at?: string }
     return d.game_status === 'finished'
-      ? { result: 'closed', finishedAt: foreign ? null : (d.finished_at ?? null) }
+      ? { result: 'closed', finishedAt: d.finished_at ?? null }
       : { result: 'continue', finishedAt: null }
   }
   return { result: 'error', finishedAt: null }
@@ -2372,6 +2373,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
         if (ended === 'error') {
           return NextResponse.json({ error: 'Could not end the game — try again' }, { status: 500 })
         }
+        if (ended === 'stale') return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
         if (ended === 'finished' || ended === 'closed') (game as { status?: string }).status = 'finished'
       }
       // Whoever follows is chosen only after the seat is verifiably gone, in one database call (see DELETE).
@@ -2629,6 +2631,11 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
   // game id alone, so after a replay it would overwrite the new session's roster (Word Rush leave handling is a later slice).
   let wordRushRollback: Awaited<ReturnType<typeof syncWordRushAfterPlayerRemoved>>['rollback']
   if (isWordRushGame(gameType)) {
+    // A host-token removal of the current host's seat is refused by the database (it carries no handoff): decide that before the
+    // roster is written, so a refusal changes nothing (a host change after this read is Word Rush slice territory).
+    if (hostToken && (game as { host_player_id?: string | null }).host_player_id === playerId) {
+      return NextResponse.json({ error: HOST_SEAT_VIA_TOKEN_MESSAGE }, { status: 400 })
+    }
     const admin = getSupabaseAdmin()
     const sync = await syncWordRushAfterPlayerRemoved(admin, id, playerId)
     if (sync.error) {

@@ -64,10 +64,13 @@ vi.mock('@/lib/codewords', async (importOriginal) => ({
 }))
 // Word Rush's own per-player bookkeeping (roster / prompt setter) is not what these tests are about: the sync before the removal
 // is scripted (`rollback` is what it would undo) and the undo is recorded.
-const wordRushSync = vi.hoisted(() => ({ rollback: null as unknown, reverts: [] as unknown[] }))
+const wordRushSync = vi.hoisted(() => ({ rollback: null as unknown, reverts: [] as unknown[], syncCalls: 0 }))
 vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/word-rush-server')>()),
-  syncWordRushAfterPlayerRemoved: async () => (wordRushSync.rollback ? { rollback: wordRushSync.rollback } : {}),
+  syncWordRushAfterPlayerRemoved: async () => (
+    wordRushSync.syncCalls++,
+    wordRushSync.rollback ? { rollback: wordRushSync.rollback } : {}
+  ),
   revertWordRushRosterAfterFailedPlayerDelete: async (_s: unknown, _g: string, snapshot: unknown) => {
     wordRushSync.reverts.push(snapshot)
   },
@@ -158,6 +161,28 @@ function nameCandidates(gameId: string, name: string): Row[] {
 
 /** Deleting players models ON DELETE SET NULL for the games columns that reference them. */
 function deletePlayers(ids: unknown[]) {
+  // The BEFORE DELETE trigger, for a leaving NOMINEE (it runs before the seat goes): a hostless room elects the oldest other
+  // eligible seat in its place (nobody: the nomination is cleared); a room whose host is still seated just drops the nomination.
+  for (const g of tables.games ?? []) {
+    if (!ids.includes(g.pending_host_player_id) || (g.status !== 'waiting' && g.status !== 'active')) continue
+    const hostSeated = tables.players.some((p) => p.id === g.host_player_id && p.game_id === g.id)
+    const successor = hostSeated
+      ? undefined
+      : tables.players
+          .filter(
+            (p) =>
+              p.game_id === g.id &&
+              !ids.includes(p.id) &&
+              !p.is_bot &&
+              !p.spectator &&
+              !recordedLeaver(g.id as string, p.id)
+          )
+          .sort(
+            (x, y) => (x.joined_at as number) - (y.joined_at as number) || String(x.id).localeCompare(String(y.id))
+          )[0]
+    g.pending_host_player_id = successor?.id ?? null
+    g.pending_host_nominated_at = successor ? 'NOW' : null
+  }
   tables.players = tables.players.filter((p) => !ids.includes(p.id))
   // Role rows hang off the seat (ON DELETE CASCADE).
   if (tables.codewords_player_roles) {
@@ -436,21 +461,12 @@ function endModel(a: {
       p.id !== a.p_outgoing_player_id &&
       !recordedLeaver(g.id as string, p.id)
   )
-  // A pending nominee blocks the end only while it is ELIGIBLE (same rule as settle_host_leave).
-  const nomineeEligible = tables.players.some(
-    (p) =>
-      p.id === g.pending_host_player_id &&
-      p.game_id === g.id &&
-      !p.is_bot &&
-      !p.spectator &&
-      !recordedLeaver(g.id as string, p.id)
-  )
+  // (a pending nominee blocks the end only while it is eligible itself, and the outgoing seat never counts: `eligible` covers both)
   if (
     (g.status !== 'waiting' && g.status !== 'active') ||
     g.sessions_played !== a.p_sessions_played ||
     ((g.session_started_at as string | null) ?? null) !== a.p_session_started_at ||
     g.host_player_id !== a.p_outgoing_player_id ||
-    nomineeEligible ||
     eligible
   ) {
     return { status: 'continue', game_status: g.status }
@@ -1410,7 +1426,10 @@ describe('DELETE /api/players: an unreachable settle step is an UNRESOLVED hando
     settleFailBudget = 2
     const res = await leave()
     expect(res.status).toBe(200)
+    // Two failed attempts and the third one ran (a DELETE that skipped the settlement would still find the nominee in place).
+    expect(settleAttempts).toHaveLength(3)
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+    expect(tables.games[0].host_user_id).toBeNull()
   })
 
   it('says so honestly when it cannot be reached, and a second DELETE cannot recover it (the seat is gone)', async () => {
@@ -1854,6 +1873,7 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
       setup('codewords')
       tables.codewords_messages = [{ id: 'b-chat', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
       tables.rounds = [{ id: 'r-b', game_id: 'ABCD', status: 'active', started_at: '2025-12-31T23:00:00.000Z' }]
+      tables.push_subscriptions = [{ id: 'ps-b', game_id: 'ABCD', player_id: HOST_PID }]
       // Generation B opened (Play Again) and finished before the locked end check of the leave that inspected generation A.
       beforeEndCheck = () =>
         Object.assign(tables.games[0], {
@@ -1864,8 +1884,10 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
           ...reason,
         })
       const res = await leave()
-      expect(res.status).toBe(200)
-      expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+      // A stale leave (as the guarded removal answers it): not `retained`, so generation B's push registrations stay.
+      expect(res.status).toBe(409)
+      expect(((await res.json()) as { retained?: boolean }).retained).toBeUndefined()
+      expect(tables.push_subscriptions).toHaveLength(1)
       expect(endCalls.map((c) => c.status)).toEqual([name === 'host-ended' ? 'finished' : 'continue'])
       expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
       // The finish is another session's: its chat and rounds are not this stale leave's to close or wipe.
@@ -2573,6 +2595,38 @@ describe('DELETE /api/players: a host-token removal of the current host seat', (
       expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     }
   )
+
+  // The delete trigger elects a replacement when the pending nominee of a HOSTLESS room is removed (the fake models it).
+  it('codewords: removing the nominee of a hostless room nominates the next eligible player and leaves the room open', async () => {
+    setup('codewords', { host_token: HOST_TOKEN, host_player_id: null, pending_host_player_id: OTHER_PID })
+    tables.players = [player(OTHER_PID, 'Other', 2), player(THIRD_PID, 'Third', 3)]
+    const res = await removeWithHostToken(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(tables.players.map((p) => p.id)).toEqual([THIRD_PID])
+    expect(tables.games[0].pending_host_player_id).toBe(THIRD_PID)
+    expect(tables.games[0].status).toBe('active')
+  })
+
+  it('codewords: removing the last nominee of a hostless room clears the nomination and leaves the game active', async () => {
+    setup('codewords', { host_token: HOST_TOKEN, host_player_id: null, pending_host_player_id: OTHER_PID })
+    tables.players = [player(OTHER_PID, 'Other', 2)]
+    const res = await removeWithHostToken(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(tables.players).toHaveLength(0)
+    expect(tables.games[0].pending_host_player_id).toBeNull()
+    expect(tables.games[0].status).toBe('active')
+  })
+
+  it('word_rush: the refusal changes no roster (the sync never runs)', async () => {
+    setup('word_rush', { host_token: HOST_TOKEN })
+    wordRushSync.rollback = { session_id: 'S', roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: null }
+    wordRushSync.syncCalls = 0
+    const res = await removeWithHostToken(HOST_PID)
+    expect(res.status).toBe(400)
+    expect(wordRushSync.syncCalls).toBe(0)
+    expect(wordRushSync.reverts).toEqual([])
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
 
   it.each(['codewords', 'trivia'])('%s: the host token still removes any OTHER player', async (type) => {
     setup(type, { host_token: HOST_TOKEN })

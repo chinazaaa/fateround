@@ -75,17 +75,21 @@ const deleteCalls = (() => {
   const guard = statements.find(
     (st): st is ts.IfStatement => ts.isIfStatement(st) && isFinishedStatusCheck(st.expression)
   )
-  const branchStarts = statements
-    .filter(
-      (st): st is ts.IfStatement =>
-        ts.isIfStatement(st) &&
-        ts.isCallExpression(st.expression) &&
-        ts.isIdentifier(st.expression.expression) &&
-        /^is[A-Z]\w*Game$/.test(st.expression.expression.text) &&
-        st.expression.arguments.length === 1 &&
-        ts.isIdentifier(st.expression.arguments[0]) &&
-        (st.expression.arguments[0] as ts.Identifier).text === 'gameType'
+  // A compound condition (`isChessGame(gameType) && flag`) is a per-game branch too: the game-type check is looked for anywhere in it.
+  const isGameTypeCheck = (n: ts.Node): boolean => {
+    if (
+      ts.isCallExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      /^is[A-Z]\w*Game$/.test(n.expression.text) &&
+      n.arguments.length === 1 &&
+      ts.isIdentifier(n.arguments[0]) &&
+      (n.arguments[0] as ts.Identifier).text === 'gameType'
     )
+      return true
+    return ts.forEachChild(n, (child) => (isGameTypeCheck(child) ? true : undefined)) ?? false
+  }
+  const branchStarts = statements
+    .filter((st): st is ts.IfStatement => ts.isIfStatement(st) && isGameTypeCheck(st.expression))
     .map((st) => st.getStart(file))
   return {
     /** Start offset (in the route file) of the finished-roster guard statement of `removePlayer`; -1 when there is none. */
