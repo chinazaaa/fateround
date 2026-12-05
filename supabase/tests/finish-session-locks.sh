@@ -65,15 +65,19 @@ for _ in $(seq 1 30); do
   RUN="$(printf '%04x' $((RANDOM % 65536)))"
   : >"$NS_OUT"
   # the holder lives as long as the run (its own, longer deadline); it answers `reserved` or `taken` and exits at once when taken
-  printf 'select pg_try_advisory_lock(1179796556, %s) as got \\gset\n\\if :got\n\\echo reserved\nselect pg_sleep(3000);\n\\else\n\\echo taken\n\\endif\n' "$((16#$RUN))" |
+  printf 'select pg_try_advisory_lock(1179796556, %s) as got \\gset\n\\if :got\nselect pg_backend_pid() as bp, extract(epoch from backend_start)::text as bs from pg_stat_activity where pid = pg_backend_pid() \\gset\n\\echo reserved :bp :bs\nselect pg_sleep(3000);\n\\else\n\\echo taken\n\\endif\n' "$((16#$RUN))" |
     PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=3100000 -c lock_timeout=30000" "$TIMEOUT_BIN" -k 5 3200 psql "$DB" -X -q -t -A -c "set application_name = 'finns-$RUN'" -f - >"$NS_OUT" 2>&1 &
   NS_PID=$!
   for _ in $(seq 1 100); do
-    grep -qE '^(reserved|taken)$' "$NS_OUT" && break
+    grep -qE '^(reserved [0-9]+ [0-9.]+|taken)$' "$NS_OUT" && break
     kill -0 "$NS_PID" 2>/dev/null || break
     sleep 0.1
   done
-  grep -q '^reserved$' "$NS_OUT" && break
+  if grep -qE '^reserved [0-9]+ [0-9.]+$' "$NS_OUT"; then
+    # the reserving backend's identity: its pid AND start time (a replacement holder of the same RUN has another pair)
+    read -r _ NS_BPID NS_BSTART <"$NS_OUT"
+    break
+  fi
   if ! grep -q '^taken$' "$NS_OUT"; then
     echo "FAIL: could not reserve a run namespace in the database: $(cat "$NS_OUT")" >&2
     exit 1
@@ -105,12 +109,16 @@ track() { WORKERS+=("$1"); }
 # Stale-fixture cleanup: ends this run's sessions (of THIS database only: pg_stat_activity lists the whole server) and deletes its
 # fixtures. It never touches the namespace reservation, so the startup call keeps the RUN reserved for the whole run.
 # The reservation is still held by this run's own holder session (session-level advisory lock 1179796556 / RUN).
-ns_held() { [ "$(psqlq -c "select exists (select 1 from pg_locks where locktype = 'advisory' and classid = 1179796556 and objid = $((16#$RUN)) and objsubid = 2 and granted and pid in (select pid from pg_stat_activity where application_name = 'finns-$RUN'))" 2>/dev/null)" = "t" ]; }
+# Ownership is the EXACT reserving backend (pid + start time captured when it took the lock) in THIS database, never just the
+# name: a run that lost its reservation and another run that drew the same RUN both use 'finns-RUN' and the same lock key.
+ns_held() { [ "$(psqlq -c "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.classid = 1179796556 and l.objid = $((16#$RUN)) and l.objsubid = 2 and l.granted and a.pid = ${NS_BPID:-0} and extract(epoch from a.backend_start)::text = '${NS_BSTART:-}' and a.datname = current_database() and a.application_name = 'finns-$RUN')" 2>/dev/null)" = "t" ]; }
 cleanup_fixtures() {
   # a lost reservation means another run may own this RUN suffix now: its sessions and fixtures are not ours to clean
   ns_held || { echo "cleanup: the namespace reservation is no longer held, leaving the fixtures alone" >&2; return 0; }
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
+  # still ours after the (slow) termination? another run may have drawn this RUN in the meantime: delete nothing then
+  ns_held || { echo "cleanup: the namespace reservation was lost during cleanup, not deleting fixtures" >&2; return 0; }
   psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
 }
 cleanup() {

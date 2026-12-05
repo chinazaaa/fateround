@@ -163,7 +163,11 @@ export async function getCompetitiveStandings(
    * THROWS (the bookkeeping step fails and the marker stays for a retry) instead of answering a winner-only list that would
    * stamp participation points for a finished round. Off (the default), the legacy best-effort answer is kept.
    */
-  opts: { throwOnReadError?: boolean } = {}
+  opts: {
+    throwOnReadError?: boolean
+    /** Out-param: set `draw` when the round is a competitive no-winner DRAW (an empty result that is NOT "unknown"). */
+    drawOut?: { draw: boolean }
+  } = {}
 ): Promise<string[]> {
   if (isYahtzeeGame(gameType)) {
     const { data: rows } = await supabase
@@ -270,7 +274,10 @@ export async function getCompetitiveStandings(
       session?.winner_player_id ?? null
     )
     // A round every seat was knocked out of published no winner: a draw, so no seat takes first place.
-    if (!session?.winner_player_id && placement[0] && eliminated.includes(placement[0])) return []
+    if (!session?.winner_player_id && placement[0] && eliminated.includes(placement[0])) {
+      if (opts.drawOut) opts.drawOut.draw = true
+      return []
+    }
     return placement
   }
 
@@ -481,8 +488,10 @@ export async function awardRoomGamePoints(
 
   if (playerToMember.size > 0) {
     if (isCompetitiveRoomGame(gameType)) {
+      const drawOut = { draw: false }
       const standings = await getCompetitiveStandings(supabase, id, gameType, (players ?? []) as RoomPlayerRow[], {
         throwOnReadError: Boolean(leaseOwner),
+        drawOut,
       })
       const rankedMembers = new Set<string>()
 
@@ -496,12 +505,13 @@ export async function awardRoomGamePoints(
         })
       }
 
-      for (const memberId of new Set(playerToMember.values())) {
+      // A draw (no winner) awards nothing to anyone; the room-standings draw points are not defined yet.
+      for (const memberId of drawOut.draw ? [] : new Set(playerToMember.values())) {
         if (rankedMembers.has(memberId)) continue
         awards.set(memberId, (awards.get(memberId) ?? 0) + ROOM_POINTS.participation)
       }
 
-      if (standings.length === 0) {
+      if (standings.length === 0 && !drawOut.draw) {
         for (const memberId of new Set(playerToMember.values())) {
           awards.set(memberId, ROOM_POINTS.partyCompletion)
         }

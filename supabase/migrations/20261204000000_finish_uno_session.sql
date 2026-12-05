@@ -509,6 +509,23 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'spectators');
   end if;
 
+  -- The seat that ends up on turn must be able to act in the RESULTING state: with cards in its hand once these writes land (a
+  -- write's `cards` replaces the stored hand; an omitted one leaves it). An index naming a seat the same move emptied would leave a
+  -- playing session whose draw is rejected ("out of the game") and, without a turn timer, nobody to expire it.
+  if not exists (
+    select 1
+      from public.uno_player_hands h
+      left join lateral (
+        select e->'cards' as cards from jsonb_array_elements(p_hand_writes) e
+         where (e->>'player_id')::uuid = h.player_id and e ? 'cards' limit 1
+      ) w on true
+     where h.game_id = v_id
+       and h.player_id = v_next.turn_order[v_next.current_turn_index + 1]
+       and jsonb_array_length(coalesce(w.cards, h.cards)) > 0
+  ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_without_hand');
+  end if;
+
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     if v_elem ? 'cards' then
       update public.uno_player_hands

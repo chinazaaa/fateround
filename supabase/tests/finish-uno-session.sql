@@ -541,6 +541,23 @@ begin
                        'turn_order', jsonb_build_array(pg_temp.pid(791), pg_temp.pid(792), pg_temp.pid(793))), '[]'::jsonb)->>'status', 'finished');
 end $$;
 
+-- 6an. The seat that ends up on turn must hold cards in the RESULTING hands (a move cannot empty the seat it hands the turn to).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUT', 41, false);
+  v_out jsonb;
+begin
+  v_out := public.apply_uno_move('GUT', v_v, '{"current_turn_index":1}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(412), 'cards', '[]'::jsonb)));
+  perform pg_temp.assert_eq('6an next seat emptied by the same move', v_out->>'reason', 'turn_seat_without_hand');
+  perform pg_temp.assert_eq('6an nothing written', (pg_temp.sess('GUT')).updated_at, v_v);
+  perform pg_temp.assert_eq('6an hand untouched', pg_temp.hand('GUT', 41, 2), '[{"id":"b1"}]'::jsonb);
+  -- the normal case: the mover empties its own hand and the turn passes to a seat that still has cards
+  v_out := public.apply_uno_move('GUT', v_v, '{"current_turn_index":1}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(411), 'cards', '[]'::jsonb)));
+  perform pg_temp.assert_eq('6an passes to a seat with cards', v_out->>'status', 'applied');
+end $$;
+
 -- 6am. apply_uno_move: the session claim, the hands / stats and the spectator flag commit together.
 do $$
 declare
@@ -646,7 +663,7 @@ begin
   -- a write that CHANGES CARDS is not best-effort: the injected error reaches the caller and the whole move rolls back
   v_cur := (pg_temp.sess('GXS2')).updated_at;
   begin
-    perform public.apply_uno_move('GXS2', v_cur, '{"status_message":"moved"}'::jsonb,
+    perform public.apply_uno_move('GXS2', v_cur, '{"status_message":"moved","current_turn_index":1}'::jsonb,
       jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(701), 'cards', '[]'::jsonb, 'stats', '{"k":2}'::jsonb)));
     raise exception 'FAIL 6as: a failed card write was swallowed';
   exception when raise_exception then

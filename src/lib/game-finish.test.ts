@@ -255,6 +255,17 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     expect(await recoverFinishBookkeeping(supabase, 'GAME')).toEqual({ state: 'error', error: 'rpc down' })
   })
 
+  it('keepOwed sends an unreachable attempt cap, so a permanently failing step stays owed', async () => {
+    recordFacts.mockRejectedValueOnce(new Error('snapshot down'))
+    const { supabase, rpcCalls } = makeTracked({
+      claim_finish_bookkeeping: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z', attempts: 4 },
+      fail_finish_bookkeeping: 'retry',
+    })
+    expect((await recoverFinishBookkeeping(supabase, 'GAME', { keepOwed: true })).state).toBe('retry')
+    const fail = rpcCalls.find(([fn]) => fn === 'fail_finish_bookkeeping')
+    expect((fail?.[1] as { p_max_attempts: number }).p_max_attempts).toBeGreaterThan(1_000_000)
+  })
+
   it('the sweep reports recovered / pending / failed per game', async () => {
     const claims = [{ status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z' }, { status: 'held' }]
     const supabase = {

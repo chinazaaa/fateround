@@ -192,7 +192,8 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
   type Answer = { data: unknown; error: { message: string } | null }
   const world = (
     fail: 'uno_sessions' | 'uno_player_hands' | 'games.settings' | 'players' | 'room_members' | null,
-    hands: unknown[] | null
+    hands: unknown[] | null,
+    session: Record<string, unknown> = { winner_player_id: 'A', eliminated_player_ids: [] }
   ) => {
     const awards: unknown[] = []
     const answer = (table: string, cols?: string): Answer => {
@@ -224,13 +225,7 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
           }
         case 'uno_sessions':
           return {
-            data: {
-              winner_player_id: 'A',
-              turn_order: ['A', 'B'],
-              finish_order: [],
-              left_player_ids: [],
-              eliminated_player_ids: [],
-            },
+            data: { turn_order: ['A', 'B'], finish_order: [], left_player_ids: [], ...session },
             error: null,
           }
         default:
@@ -309,6 +304,12 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
       ])
     )
     expect(points.mB).toBeGreaterThan(points.mA)
+  })
+
+  it('a competitive UNO DRAW (every seat knocked out, no winner) awards nobody anything, not even party completion', async () => {
+    const draw = world(null, handRows, { winner_player_id: null, eliminated_player_ids: ['A', 'B'] })
+    expect(await awardRoomGamePoints(draw.client, 'g', 'lease-owner')).toBe('done')
+    expect((draw.awards[0] as { p_awards: unknown[] }).p_awards).toEqual([])
   })
 
   it.each([

@@ -60,6 +60,17 @@ describe('POST /api/games/[code]/play-again — UNO owed finish bookkeeping', ()
     expect(deletes).toEqual([])
   })
 
+  it('asks the bookkeeping never to give up at the attempt cap, and still refuses (loudly) while it keeps failing', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+    recover.mockResolvedValue({ state: 'retry' })
+    const res = await post()
+    expect(recover.mock.calls[0][2]).toEqual({ keepOwed: true })
+    expect(res.status).toBe(409)
+    expect(deletes).toEqual([])
+    expect(err.mock.calls.some((c) => String(c[0]).includes(String(game.id)))).toBe(true)
+    err.mockRestore()
+  })
+
   it('runs the owed bookkeeping first, then resets', async () => {
     recover.mockResolvedValue({ state: 'done' })
     const res = await post()

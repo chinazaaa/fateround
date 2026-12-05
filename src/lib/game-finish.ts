@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { isUnoGame } from '@/lib/game-types'
 import { awardRoomGamePoints } from '@/lib/room-points'
 import { resolveHeadToHeadMatch } from '@/lib/tournament-h2h'
 import { resolveSchoolMatch } from '@/lib/tournament-school'
@@ -138,6 +139,7 @@ export const FINISH_BOOKKEEPING_LEASE_SECONDS = 300
  * replay forever (the record survives Play Again and later finishes of the same game id).
  */
 export const FINISH_BOOKKEEPING_MAX_ATTEMPTS = 5
+const POSTGRES_INT_MAX = 2147483647
 
 /**
  * `none`/`done`: nothing is owed any more (safe to delete the game's source rows).
@@ -157,7 +159,11 @@ export type FinishBookkeepingState = 'none' | 'done' | 'held' | 'retry' | 'error
  */
 export async function recoverFinishBookkeeping(
   supabase: SupabaseClient,
-  gameId: string
+  gameId: string,
+  // `keepOwed`: never give up at the attempt cap. For games whose Play Again deletes the rows the bookkeeping reads
+  // (UNO), dropping the marker would release that gate and lose the points silently; the attempts are still counted
+  // (the cap only escalates the logging) and the step stays owed until it succeeds.
+  options: { keepOwed?: boolean } = {}
 ): Promise<{ state: FinishBookkeepingState; error?: string }> {
   const owner = crypto.randomUUID()
   const { data: claim, error: claimError } = await supabase.rpc('claim_finish_bookkeeping', {
@@ -226,7 +232,7 @@ export async function recoverFinishBookkeeping(
   const { data, error } = await supabase.rpc('fail_finish_bookkeeping', {
     p_game_id: gameId,
     p_owner: owner,
-    p_max_attempts: FINISH_BOOKKEEPING_MAX_ATTEMPTS,
+    p_max_attempts: options.keepOwed ? POSTGRES_INT_MAX : FINISH_BOOKKEEPING_MAX_ATTEMPTS,
   })
   if (error) return { state: 'error', error: error.message }
   if (data === 'gave_up') {
@@ -251,7 +257,7 @@ export async function recoverAllFinishBookkeeping(
 ): Promise<{ recovered: number; pending: number; failed: number }> {
   const { data, error } = await supabase
     .from('games')
-    .select('id')
+    .select('id, game_type')
     .not('finish_bookkeeping', 'is', null)
     .order('finished_at', { ascending: true })
     .limit(limit)
@@ -259,8 +265,8 @@ export async function recoverAllFinishBookkeeping(
   let recovered = 0
   let pending = 0
   let failed = 0
-  for (const row of data as Array<{ id: string }>) {
-    const res = await recoverFinishBookkeeping(supabase, row.id)
+  for (const row of data as Array<{ id: string; game_type?: string | null }>) {
+    const res = await recoverFinishBookkeeping(supabase, row.id, { keepOwed: isUnoGame(row.game_type ?? undefined) })
     if (res.state === 'done' || res.state === 'none') recovered += 1
     else if (res.state === 'error') failed += 1
     else pending += 1

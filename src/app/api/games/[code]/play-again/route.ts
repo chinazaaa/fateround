@@ -257,8 +257,15 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // live runner holds it, or the attempt failed and stays owed) refuse with a retryable 409 instead of deleting the
   // rows it needs. A soft exit from the ready ring below deletes nothing, but a finished game never has the ring armed.
   if (isUnoGame(gameType) && game.finish_bookkeeping != null) {
-    const bookkeeping = await recoverFinishBookkeeping(getSupabaseAdmin(), gameId)
+    const bookkeeping = await recoverFinishBookkeeping(getSupabaseAdmin(), gameId, { keepOwed: true })
     if (bookkeeping.state !== 'none' && bookkeeping.state !== 'done') {
+      // keepOwed: the attempt cap never releases this gate (the round's hands and session are the bookkeeping's
+      // inputs and would be deleted below); a step that keeps failing stays a retryable 409 and is logged loudly.
+      if (bookkeeping.state === 'retry' || bookkeeping.state === 'error') {
+        console.error(
+          `UNO finish bookkeeping for game ${gameId} is still owed (${bookkeeping.state}${bookkeeping.error ? `: ${bookkeeping.error}` : ''}); Play Again refused so the round is not deleted`
+        )
+      }
       return NextResponse.json(
         { error: 'The last round is still being finalized. Try again in a moment.' },
         { status: 409 }
