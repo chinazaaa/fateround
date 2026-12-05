@@ -664,7 +664,7 @@ begin
   v_cur := (pg_temp.sess('GXS2')).updated_at;
   begin
     perform public.apply_uno_move('GXS2', v_cur, '{"status_message":"moved","current_turn_index":1}'::jsonb,
-      jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(701), 'cards', '[]'::jsonb, 'stats', '{"k":2}'::jsonb)));
+      jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(701), 'cards', '[]'::jsonb, 'stats', '{"k":2}'::jsonb)), null, false, true);
     raise exception 'FAIL 6as: a failed card write was swallowed';
   exception when raise_exception then
     if sqlerrm like 'FAIL%' then raise; end if;
@@ -673,6 +673,48 @@ begin
   perform pg_temp.assert_eq('6as version and hand unchanged', ((pg_temp.sess('GXS2')).updated_at = v_cur, (pg_temp.sess('GXS2')).status_message,
     pg_temp.hand('GXS2', 70, 1))::text, '(t,playing,"[{""id"": ""a1""}]")');
   drop trigger boom on public.uno_player_hands;
+end $$;
+
+-- 6ap. A UNO call during a Team-Up leave pause: the turn index stays on a leaver's seat whose hand is deleted. A write that keeps
+-- the turn, the phase and the on-turn hand must still apply (deadline untouched); moves that change the turn or that hand are still judged.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXP1', 96, false);
+  v_dl timestamptz;
+  v_out jsonb;
+begin
+  delete from public.uno_player_hands where game_id = 'GXP1' and player_id = pg_temp.pid(961);
+  v_dl := (pg_temp.sess('GXP1')).turn_deadline_at;
+  v_out := public.apply_uno_move('GXP1', v_v, '{"uno_called":true,"status_message":"called"}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(962), 'stats', '{"k":1}'::jsonb)), null, false, true);
+  perform pg_temp.assert_eq('6ap the call applies during the pause', v_out->>'status', 'applied');
+  perform pg_temp.assert_eq('6ap the call landed and the deadline is unchanged',
+    ((pg_temp.sess('GXP1')).uno_called, (pg_temp.sess('GXP1')).turn_deadline_at = v_dl)::text, '(t,t)');
+  -- a patch that moves the turn onto a seat without cards is still refused
+  perform pg_temp.assert_eq('6ap a turn change onto a handless seat', public.apply_uno_move('GXP1', (pg_temp.sess('GXP1')).updated_at,
+    '{"current_turn_index":0,"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'reason', 'turn_seat_without_hand');
+  perform pg_temp.assert_eq('6ap a phase change while the turn seat is handless', public.apply_uno_move('GXP1', (pg_temp.sess('GXP1')).updated_at,
+    '{"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'reason', 'turn_seat_without_hand');
+  -- a write that touches the on-turn seat's cards is judged on the resulting hand (here: still empty)
+  perform pg_temp.assert_eq('6ap an empty on-turn hand written', public.apply_uno_move('GXP1', (pg_temp.sess('GXP1')).updated_at,
+    '{"status_message":"x"}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(961), 'cards', '[]'::jsonb)))->>'reason', 'turn_seat_without_hand');
+end $$;
+
+-- 6aq. last_play_cards is an array of card objects with string ids (the web client reads c.id of every entry): a null or id-less entry is
+-- rejected on both the move and the finish path; JSON null and a valid array are accepted.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXL1', 97, false);
+  v_v2 timestamptz := pg_temp.mk('GXL2', 98, false);
+begin
+  perform pg_temp.assert_eq('6aq move: null entry', public.apply_uno_move('GXL1', v_v, '{"last_play_cards":[null,{"id":"x"}]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6aq move: entry without an id', public.apply_uno_move('GXL1', v_v, '{"last_play_cards":[{"color":"red"}]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6aq move: scalar entry', public.apply_uno_move('GXL1', v_v, '{"last_play_cards":[1]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6aq finish: null entry', public.finish_uno_session('GXL2', v_v2, '{"last_play_cards":[null]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6aq nothing written', ((pg_temp.sess('GXL1')).updated_at = v_v, (pg_temp.sess('GXL2')).updated_at = v_v2)::text, '(t,t)');
+  perform pg_temp.assert_eq('6aq move: valid array', public.apply_uno_move('GXL1', v_v, '{"last_play_cards":[{"id":"x"}]}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6aq move: JSON null', public.apply_uno_move('GXL1', (pg_temp.sess('GXL1')).updated_at, '{"last_play_cards":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6aq move: empty array', public.apply_uno_move('GXL1', (pg_temp.sess('GXL1')).updated_at, '{"last_play_cards":[]}'::jsonb, '[]'::jsonb)->>'status', 'applied');
 end $$;
 
 -- 6dm. A move never creates or removes a departure marker (a departure writes it, never a move); an unchanged list is a normal move.

@@ -87,6 +87,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { GameType } from '@/types'
 import { assertHostAny } from '@/lib/game-admin'
 import { recoverFinishBookkeeping } from '@/lib/game-finish'
+import { keepFinishBookkeepingOwed } from '@/lib/finish-bookkeeping-policy'
 
 const supabase = getSupabaseAnon()
 
@@ -257,7 +258,9 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // live runner holds it, or the attempt failed and stays owed) refuse with a retryable 409 instead of deleting the
   // rows it needs. A soft exit from the ready ring below deletes nothing, but a finished game never has the ring armed.
   if (isUnoGame(gameType) && game.finish_bookkeeping != null) {
-    const bookkeeping = await recoverFinishBookkeeping(getSupabaseAdmin(), gameId, { keepOwed: true })
+    const bookkeeping = await recoverFinishBookkeeping(getSupabaseAdmin(), gameId, {
+      keepOwed: keepFinishBookkeepingOwed(gameType),
+    })
     if (bookkeeping.state !== 'none' && bookkeeping.state !== 'done') {
       // keepOwed: the attempt cap never releases this gate (the round's hands and session are the bookkeeping's
       // inputs and would be deleted below); a step that keeps failing stays a retryable 409 and is logged loudly.

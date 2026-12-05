@@ -271,7 +271,13 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     const supabase = {
       from: () => ({
         select: () => ({
-          not: () => ({ order: () => ({ limit: async () => ({ data: [{ id: 'A' }, { id: 'B' }], error: null }) }) }),
+          not: () => {
+            const ordered = {
+              order: () => ordered,
+              limit: async () => ({ data: [{ id: 'A' }, { id: 'B' }], error: null }),
+            }
+            return ordered
+          },
         }),
       }),
       rpc: vi.fn(async (fn: string) => {
@@ -281,6 +287,81 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
       }),
     } as never
     expect(await recoverAllFinishBookkeeping(supabase)).toEqual({ recovered: 1, pending: 1, failed: 0 })
+  })
+
+  it('the sweep rotates fairly: more failing UNO rounds than the batch never starve a newer round', async () => {
+    // In-memory games table: the sweep's ordering is applied for real, markers are charged like fail_finish_bookkeeping.
+    type Row = { id: string; game_type: string; finished_at: string; attempts: number }
+    const rows: Row[] = Array.from({ length: 25 }, (_, i) => ({
+      id: `FAIL${i}`,
+      game_type: 'uno',
+      finished_at: `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`,
+      attempts: 0,
+    }))
+    rows.push({ id: 'NEWER', game_type: 'uno', finished_at: '2026-01-02T00:00:00.000Z', attempts: 0 })
+    const orders: Array<[string, unknown]> = []
+    let current = ''
+    const attempted: string[] = []
+    const supabase = {
+      from: () => {
+        const sorts: Array<[string, boolean]> = []
+        const b: Record<string, unknown> = {}
+        b.select = () => b
+        b.not = () => b
+        b.order = (col: string, opts?: { ascending?: boolean }) => {
+          orders.push([col, opts])
+          sorts.push([col, opts?.ascending !== false])
+          return b
+        }
+        b.limit = async (n: number) => {
+          const key = (r: Row, col: string) => (col === 'finished_at' ? r.finished_at : r.attempts)
+          const sorted = [...rows].sort((a, c) => {
+            for (const [col] of sorts) {
+              const x = key(a, col.startsWith('finish_bookkeeping') ? 'attempts' : col)
+              const y = key(c, col.startsWith('finish_bookkeeping') ? 'attempts' : col)
+              if (x < y) return -1
+              if (x > y) return 1
+            }
+            return 0
+          })
+          return { data: sorted.slice(0, n).map(({ id, game_type }) => ({ id, game_type })), error: null }
+        }
+        return b
+      },
+      rpc: vi.fn(async (fn: string, args: Record<string, unknown>) => {
+        if (fn === 'claim_finish_bookkeeping') {
+          current = args.p_game_id as string
+          attempted.push(current)
+          return { data: { status: 'claimed', finished_at: '2026-01-01T00:00:00.000Z' }, error: null }
+        }
+        if (fn === 'renew_finish_bookkeeping') return { data: 'renewed', error: null }
+        if (fn === 'fail_finish_bookkeeping') {
+          rows.find((r) => r.id === args.p_game_id)!.attempts += 1
+          return { data: 'retry', error: null }
+        }
+        if (fn === 'complete_finish_bookkeeping') {
+          rows.splice(
+            rows.findIndex((r) => r.id === args.p_game_id),
+            1
+          )
+          return { data: 'completed', error: null }
+        }
+        return { data: null, error: null }
+      }),
+    } as never
+    // every FAIL* round fails its points step; NEWER succeeds
+    award.mockImplementation(async (_s: unknown, gameId: string) => {
+      if (gameId.startsWith('FAIL')) throw new Error('scoring down')
+    })
+    await recoverAllFinishBookkeeping(supabase, 20)
+    expect(attempted).not.toContain('NEWER') // first batch: the oldest 20, all failing
+    await recoverAllFinishBookkeeping(supabase, 20)
+    expect(attempted).toContain('NEWER') // second batch reaches it: failed rounds sank behind the fresh ones
+    expect(rows.find((r) => r.id === 'NEWER')).toBeUndefined()
+    expect(orders[0][0]).toBe('finish_bookkeeping->attempts')
+    // failing UNO rounds stay owed (never given up) and every one has been tried by now
+    expect(rows).toHaveLength(25)
+    expect(rows.every((r) => r.attempts >= 1)).toBe(true)
   })
 
   it('renews the lease before every step and STOPS the moment it is no longer the owner', async () => {

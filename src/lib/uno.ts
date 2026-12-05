@@ -3750,6 +3750,9 @@ async function expireUnoTurn(
       if (gameError) return { error: internalErrorMessage('uno', gameError) }
       if (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds))
         return { skipped: true }
+      // The replacement turn's deadline can have passed during the games read above: re-check it at the moment of answering,
+      // or the timer reads idle ("nothing to do") and the overdue turn stays unexpired until another poke.
+      if (now.turn_deadline_at && new Date(now.turn_deadline_at as string) <= new Date()) return { skipped: true }
       return { skipped: true, idle: true }
     }
     // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200

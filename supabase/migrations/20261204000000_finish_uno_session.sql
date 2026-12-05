@@ -87,7 +87,8 @@ as $fn$
         (not (p_payload ? 'draw_pile') or (jsonb_typeof(p_payload->'draw_pile') = 'array' and not public.uno_cards_malformed(p_payload->'draw_pile')))
         and (not (p_payload ? 'discard_pile') or (jsonb_typeof(p_payload->'discard_pile') = 'array' and not public.uno_cards_malformed(p_payload->'discard_pile')))
         and (not (p_payload ? 'left_player_ids') or jsonb_typeof(p_payload->'left_player_ids') = 'array')
-        and (not (p_payload ? 'last_play_cards') or jsonb_typeof(p_payload->'last_play_cards') in ('array', 'null'))
+        and (not (p_payload ? 'last_play_cards') or jsonb_typeof(p_payload->'last_play_cards') = 'null'
+             or (jsonb_typeof(p_payload->'last_play_cards') = 'array' and not public.uno_cards_malformed(p_payload->'last_play_cards')))
         and (not (p_payload ? 'top_card') or jsonb_typeof(p_payload->'top_card') in ('object', 'null'))
       else true end)
   end
@@ -512,7 +513,16 @@ begin
   -- The seat that ends up on turn must be able to act in the RESULTING state: with cards in its hand once these writes land (a
   -- write's `cards` replaces the stored hand; an omitted one leaves it). An index naming a seat the same move emptied would leave a
   -- playing session whose draw is rejected ("out of the game") and, without a turn timer, nobody to expire it.
-  if not exists (
+  -- The check judges the RESULTING state, so it applies unless the move touches neither the turn nor the seat on turn's hand: a
+  -- patch that keeps the turn index and phase and writes no cards for the seat on turn (the standalone UNO call, which keeps
+  -- the deadline) must still work while a Team-Up leave pause leaves the turn on a leaver's seat whose hand is gone. Every
+  -- move that changes the turn, leaves the playing phase or rewrites that seat's hand is still judged.
+  if (v_next.current_turn_index is distinct from v_session.current_turn_index
+      or v_next.phase is distinct from v_session.phase
+      or exists (
+        select 1 from jsonb_array_elements(p_hand_writes) e
+         where e ? 'cards' and (e->>'player_id')::uuid = v_next.turn_order[v_next.current_turn_index + 1]))
+     and not exists (
     select 1
       from public.uno_player_hands h
       left join lateral (

@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { isUnoGame } from '@/lib/game-types'
+import { keepFinishBookkeepingOwed } from '@/lib/finish-bookkeeping-policy'
 import { awardRoomGamePoints } from '@/lib/room-points'
 import { resolveHeadToHeadMatch } from '@/lib/tournament-h2h'
 import { resolveSchoolMatch } from '@/lib/tournament-school'
@@ -259,6 +259,10 @@ export async function recoverAllFinishBookkeeping(
     .from('games')
     .select('id, game_type')
     .not('finish_bookkeeping', 'is', null)
+    // Fair rotation: least-attempted first (a failed attempt charges the marker, see fail_finish_bookkeeping), oldest
+    // first among equals. Games that keep failing (UNO never gives up) sink behind fresh ones instead of occupying
+    // every batch, so newer rounds are always reached; the failing ones still get the spare capacity.
+    .order('finish_bookkeeping->attempts', { ascending: true, nullsFirst: true })
     .order('finished_at', { ascending: true })
     .limit(limit)
   if (error || !data) return { recovered: 0, pending: 0, failed: error ? 1 : 0 }
@@ -266,7 +270,7 @@ export async function recoverAllFinishBookkeeping(
   let pending = 0
   let failed = 0
   for (const row of data as Array<{ id: string; game_type?: string | null }>) {
-    const res = await recoverFinishBookkeeping(supabase, row.id, { keepOwed: isUnoGame(row.game_type ?? undefined) })
+    const res = await recoverFinishBookkeeping(supabase, row.id, { keepOwed: keepFinishBookkeepingOwed(row.game_type) })
     if (res.state === 'done' || res.state === 'none') recovered += 1
     else if (res.state === 'error') failed += 1
     else pending += 1
