@@ -137,6 +137,14 @@ export function parseUnoMode(raw: unknown): UnoMode {
   return raw === 'no_mercy' ? 'no_mercy' : 'classic'
 }
 
+/**
+ * The EFFECTIVE Team-Up rule of a game row: No Mercy disables Team-Up (a lobby can still store `uno_team_mode`), so the
+ * stored flag only counts in Classic. The finish, the standings, the trophy winners and the hand redaction all read it here.
+ */
+export function unoTeamModeEnabled(game: { uno_team_mode?: unknown; uno_mode?: unknown } | null | undefined): boolean {
+  return game?.uno_team_mode === true && parseUnoMode(game?.uno_mode) !== 'no_mercy'
+}
+
 export function parseUnoNoMercyWin(raw: unknown): UnoNoMercyWin {
   return raw === 'last_standing' ? 'last_standing' : 'first_out'
 }
@@ -174,7 +182,7 @@ export function parseUnoRules(
     // Multi-Play is allowed in High Stakes too — same host-picked mode as Classic. The
     // earlier "forced off in HS" branch has been dropped per spec update.
     multiPlay: parseMultiPlayMode(game?.uno_multi_play_mode),
-    teamMode: noMercy ? false : game?.uno_team_mode === true,
+    teamMode: unoTeamModeEnabled(game),
     // Jump-In is OFF in High Stakes. The extra chaos + out-of-turn plays don't compose
     // with the +6/+10 draws and knockouts — it made the mode unplayable in testing.
     jumpIn: noMercy ? false : game?.uno_jump_in === true,
@@ -767,7 +775,7 @@ export async function initializeUnoGame(
   const mode = parseUnoMode(gameRow?.uno_mode)
   const noMercy = mode === 'no_mercy'
   // No Mercy disables Team-Up (Mercy elimination replaces team-based winning).
-  const teamMode = !noMercy && gameRow?.uno_team_mode === true
+  const teamMode = unoTeamModeEnabled(gameRow)
 
   if (teamMode && playerIds.length !== UNO_TEAM_PLAYERS) {
     return { error: `Team-Up needs exactly ${UNO_TEAM_PLAYERS} players (2 teams of 2)` }
@@ -2392,10 +2400,16 @@ export async function processUnoPlayMulti(
 
   if (missed && patch.status_message) patch.status_message = `${patch.status_message} · ${missed.note}`
 
+  // A Skip before the Draw Two can wrap the automatic draw back onto the mover (two seats). The UNO call is about the
+  // mover's FINAL hand: a one-card set that drew back owes nothing and earns no call credit.
+  const moverFinalHandCount = autoDraw?.playerId === playerId ? autoDraw.hand.length : newHand.length
+  const owesUnoFinal = moverFinalHandCount === 1
+  if (owesUnoFinal !== owesUno) Object.assign(patch, { uno_pending_player: null, uno_called: false })
+
   // Fold this multi-play's trophy counters. "Rainbow" is a single set spanning all four colours
   // (same-value cards of every colour); a Draw Two laid onto a pending Draw-Two stack counts.
   const moverStats = foldUnoPlay(currentUnoStats(hands, playerId), cards, hand, wentOut, {
-    calledUno: owesUno && callUno,
+    calledUno: owesUnoFinal && callUno,
     caught: !!missed,
     stackedDraw2:
       session.draw_penalty_kind === 'draw2' && (session.draw_penalty ?? 0) > 0 && cards.some((c) => c.kind === 'draw2'),
@@ -3717,7 +3731,9 @@ async function expireUnoTurn(
         .eq('game_id', gameId)
         .maybeSingle()
       if (nowError) return { error: internalErrorMessage('uno', nowError) }
-      if (!now || now.phase === 'finished') return { skipped: true, idle: true }
+      // No row at all: Play Again cleared the session after the due check. That is a lost claim (skipped, not idle), never a refusal.
+      if (!now) return { skipped: true }
+      if (now.phase === 'finished') return { skipped: true, idle: true }
       // The turn now in play decides, whichever seat holds it and whatever deadline it carries: one that is already overdue
       // (the same turn kept by an UNO call, or a replacement whose deadline passed meanwhile) is a conflict (skipped without
       // idle) the timer answers with 409 and retries against the new version; a turn that is not yet due (or has no
@@ -3734,6 +3750,9 @@ async function expireUnoTurn(
         .maybeSingle()
       // a failed phase read keeps the move's own error; only a finished round turns a refusal into idle
       if (!phaseError && now?.phase === 'finished') return { skipped: true, idle: true }
+      // A session cleared by Play Again between the timer's read and the action's reload: the claim was lost, not refused
+      // ('Session not found' stays the answer to a manual request; a failed read keeps the action's own error).
+      if (!phaseError && !now) return { skipped: true }
     }
     return result
   }

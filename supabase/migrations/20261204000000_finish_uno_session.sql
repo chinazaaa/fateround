@@ -28,6 +28,13 @@
 -- Execute is revoked from public / anon / authenticated and granted to service_role only (the API routes call it with the service
 -- role). NULL arguments for the required parameters raise.
 --
+-- ROLLOUT: this migration and the app release that calls these functions ship together, and the previous release must be
+-- drained before this one takes traffic. The previous release wrote a move's session row and its hand rows as separate statements
+-- (persistSession, then writeHand), so a finish that loaded a new session version beside not-yet-written hands could rank from
+-- pre-draw hands. apply_uno_move() / finish_uno_session() make that pair one transaction, which is why the gap exists only while
+-- an old writer still runs next to the new finish (and already existed in the previous expiry path). The ranking is computed by
+-- the app; the function validates the payload and the session version, not the winner's hand total.
+--
 -- Everything here is new functions (finish_uno_session, apply_uno_move and their validation helpers); no existing function or table
 -- is changed.
 

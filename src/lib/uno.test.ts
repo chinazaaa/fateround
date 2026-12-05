@@ -24,6 +24,8 @@ import {
   processUnoChallenge,
   processUnoPlay,
   processUnoPlayMulti,
+  processUnoExpireTurn,
+  unoTeamModeEnabled,
   processUnoChoose,
 } from './uno'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -1211,4 +1213,139 @@ describe('Multi-Play card conservation (every skip / reverse / draw-two sequence
       }
     })
   }
+
+  it('2 players: a Skip > Draw Two > Skip that draws back onto a one-card mover owes no UNO call and earns no credit', async () => {
+    const played = ['skip', 'draw2', 'skip'].map((kind, i) =>
+      card({ id: `m${i}`, color: 'red', kind: kind as 'skip' | 'draw2' })
+    )
+    const tables: Record<string, Row[]> = {
+      uno_sessions: [
+        {
+          ...session({
+            turn_order: ['A', 'B'],
+            current_turn_index: 0,
+            direction: 1,
+            phase: 'playing',
+            draw_pile: Array.from({ length: 30 }, (_, i) =>
+              card({ id: `d${i}`, color: 'green', kind: 'number', value: 1 })
+            ),
+            discard_pile: [],
+            top_card: card({ id: 'top', color: 'red', kind: 'number', value: 3 }),
+            updated_at: 't0',
+          }),
+        },
+      ],
+      uno_player_hands: [
+        handRow('A', [...played, card({ id: 'fA', color: 'blue', kind: 'number', value: 7 })], 0),
+        handRow(
+          'B',
+          [
+            card({ id: 'fB', color: 'blue', kind: 'number', value: 7 }),
+            card({ id: 'gB', color: 'blue', kind: 'number', value: 8 }),
+          ],
+          1
+        ),
+      ] as unknown as Row[],
+      games: [
+        {
+          id: 'G',
+          timer_seconds: 0,
+          game_duration_seconds: 0,
+          session_started_at: null,
+          uno_wd4_challenge: false,
+          uno_uno_penalty: 2,
+          uno_wd4_challenge_penalty: 6,
+          uno_zero_seven: false,
+          uno_stacking: false,
+          uno_multi_play_mode: 'same_color',
+          uno_team_mode: false,
+          uno_jump_in: false,
+          status: 'active',
+        },
+      ],
+      players: ['A', 'B'].map((id) => ({ id, name: id })),
+    }
+    const res = await processUnoPlayMulti(makeSupabase(tables), 'G', 'A', ['m0', 'm1', 'm2'], true)
+    expect(res.error).toBeUndefined()
+    expect(handOf(tables, 'A')).toHaveLength(3)
+    expect(sess(tables).uno_pending_player).toBeNull()
+    expect(sess(tables).uno_called).toBe(false)
+    const aRow = (tables.uno_player_hands as unknown as Array<UnoPlayerHand & { stats?: unknown }>).find(
+      (h) => h.player_id === 'A'
+    )
+    expect(JSON.stringify(aRow?.stats ?? {})).not.toContain('uno_uno_calls')
+  })
+})
+
+describe('timer delegation when Play Again clears the session between the timer read and the action reload', () => {
+  it('answers a lost claim (conflict), never "Session not found"', async () => {
+    const tables: Record<string, Row[]> = {
+      uno_sessions: [
+        {
+          ...session({
+            turn_order: ['A', 'B'],
+            current_turn_index: 0,
+            phase: 'choose_color',
+            top_card: card({ color: 'wild', kind: 'wild' }),
+            turn_deadline_at: '2000-01-01T00:00:00Z',
+            updated_at: 't0',
+          }),
+        },
+      ],
+      uno_player_hands: [
+        handRow('A', [card({ id: 'a1', color: 'red', kind: 'number', value: 4 })], 0),
+        handRow('B', [card({ id: 'b1', color: 'blue', kind: 'number', value: 5 })], 1),
+      ] as unknown as Row[],
+      games: [
+        {
+          id: 'G',
+          timer_seconds: 30,
+          game_duration_seconds: 0,
+          session_started_at: null,
+          uno_wd4_challenge: false,
+          uno_uno_penalty: 2,
+          uno_wd4_challenge_penalty: 6,
+          uno_zero_seven: false,
+          uno_stacking: false,
+          uno_multi_play_mode: 'same_color',
+          uno_team_mode: false,
+          uno_jump_in: false,
+          status: 'active',
+        },
+      ],
+      players: ['A', 'B'].map((id) => ({ id, name: id })),
+    }
+    const inner = makeSupabase(tables)
+    let sessionReads = 0
+    const supabase = {
+      ...inner,
+      rpc: inner.rpc.bind(inner),
+      from(table: string) {
+        const b = inner.from(table) as unknown as Record<string, (...a: unknown[]) => unknown>
+        if (table !== 'uno_sessions') return b
+        const mm = b.maybeSingle
+        b.maybeSingle = async () => {
+          const r = await (mm as () => Promise<unknown>)()
+          sessionReads += 1
+          // Play Again clears the session once the timer's own read has happened
+          if (sessionReads === 1) tables.uno_sessions.length = 0
+          return r
+        }
+        return b
+      },
+    } as unknown as SupabaseClient
+    const res = await processUnoExpireTurn(supabase, 'G')
+    expect(res.error).toBeUndefined()
+    expect(res).toEqual({ skipped: true, conflict: true })
+  })
+})
+
+describe('unoTeamModeEnabled (the one effective Team-Up rule)', () => {
+  it('counts the stored flag in Classic only; No Mercy ignores it', () => {
+    expect(unoTeamModeEnabled({ uno_team_mode: true, uno_mode: 'classic' })).toBe(true)
+    expect(unoTeamModeEnabled({ uno_team_mode: true })).toBe(true)
+    expect(unoTeamModeEnabled({ uno_team_mode: true, uno_mode: 'no_mercy' })).toBe(false)
+    expect(unoTeamModeEnabled({ uno_team_mode: false, uno_mode: 'classic' })).toBe(false)
+    expect(unoTeamModeEnabled(null)).toBe(false)
+  })
 })

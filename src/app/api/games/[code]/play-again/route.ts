@@ -27,6 +27,7 @@ import {
   isWhoSaidThis,
   isWordleRoomGame,
   isTrollRunGame,
+  isUnoGame,
 } from '@/lib/game-types'
 import { clearAnonymousRoomSessionData, reopenSecretMessageBoard } from '@/lib/anonymous-messages'
 import { clearBingoSessionData } from '@/lib/bingo'
@@ -85,6 +86,7 @@ import { parseJsonBody } from '@/lib/parse-body'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { GameType } from '@/types'
 import { assertHostAny } from '@/lib/game-admin'
+import { recoverFinishBookkeeping } from '@/lib/game-finish'
 
 const supabase = getSupabaseAnon()
 
@@ -248,6 +250,20 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     (isTrollRunGame(gameType) && game.status === 'active')
   if (!canReturnToLobby) {
     return NextResponse.json({ error: 'Game must be finished before playing again' }, { status: 400 })
+  }
+
+  // UNO's finish records `games.finish_bookkeeping` with the flip (room points / round facts read the round's session
+  // and hands, which the reset below deletes). While it is owed, run it first; if it cannot be seen through now (a
+  // live runner holds it, or the attempt failed and stays owed) refuse with a retryable 409 instead of deleting the
+  // rows it needs. A soft exit from the ready ring below deletes nothing, but a finished game never has the ring armed.
+  if (isUnoGame(gameType) && game.finish_bookkeeping != null) {
+    const bookkeeping = await recoverFinishBookkeeping(getSupabaseAdmin(), gameId)
+    if (bookkeeping.state !== 'none' && bookkeeping.state !== 'done') {
+      return NextResponse.json(
+        { error: 'The last round is still being finalized. Try again in a moment.' },
+        { status: 409 }
+      )
+    }
   }
 
   // Exiting the ready-up ring back to the normal lobby ("Return to lobby" while the ring
