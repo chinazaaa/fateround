@@ -157,6 +157,20 @@ function deletePlayers(ids: unknown[]) {
   }
 }
 
+/**
+ * The delete trigger (end_room_without_host): the last nominee of a hostless room leaves with nobody else eligible, and the room
+ * ENDS in the same transaction, before anything settles.
+ */
+function nomineeLeavesAndTheRoomEnds(nominee: string) {
+  deletePlayers([nominee])
+  Object.assign(tables.games[0], {
+    status: 'finished',
+    finished_at: FINISHED_AT,
+    result_reason: 'host_ended',
+    pending_host_player_id: null,
+  })
+}
+
 /** Tiny stateful Supabase stand-in: equality / is-null / neq filters, update, delete, order, limit. */
 function builder(table: string) {
   const filters: ((r: Row) => boolean)[] = []
@@ -591,6 +605,10 @@ async function rpc(name: string, args: Record<string, unknown>) {
     if (acknowledges && (settledStatus === 'nominated' || settledStatus === 'settled')) {
       return { data: { status: 'deleted', handoff_settled: true, handoff: inTxnResult }, error: null }
     }
+    // A finish committed by THIS removal (the delete trigger ended the room) travels with the answer.
+    if (seat && g.status === 'finished' && g.result_reason === 'host_ended') {
+      return { data: { status: 'deleted', room_ended_at: g.finished_at }, error: null }
+    }
     return { data: { status: 'deleted' }, error: null }
   }
   // The per-game engines' open-game seat delete (delete_seat_if_game_open): the game row decides, the caller's earlier reads do not.
@@ -890,6 +908,61 @@ describe('DELETE /api/players: what the leave captures and hands to the database
     expect(tables.games[0].host_player_id).toBe(HOST_PID)
   })
 
+  // The last nominee of a hostless room leaves: the delete trigger ends the room in the removal's own transaction, and no host seat
+  // is left to retry the finish's work from.
+  const nomineeLeaves = () =>
+    DELETE(
+      new NextRequest('https://x.test/api/players', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ gameCode: 'abcd', playerId: OTHER_PID, resumeToken: 'ZZZZ9999' }),
+      })
+    )
+  const hostlessWithNominee = (type: string) => {
+    setup(type, { host_player_id: null, pending_host_player_id: OTHER_PID, pending_host_nominated_at: 'T' })
+    tables.players = tables.players.filter((p) => p.id === OTHER_PID)
+  }
+
+  it.each([
+    ['anonymous_messages', 'anonymous_messages'],
+    ['secret_message', 'anonymous_messages'],
+    ['codewords', 'codewords_messages'],
+  ])(
+    '%s: the last nominee leaving a hostless room ends it, and the finish work (bookkeeping, wipe) runs',
+    async (type, table) => {
+      hostlessWithNominee(type)
+      tables[table] = [{ id: 'old', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
+      afterPlayerDelete = () => nomineeLeavesAndTheRoomEnds(OTHER_PID)
+      const res = await nomineeLeaves()
+      expect(res.status).toBe(200)
+      expect(tables.games[0]).toMatchObject({ status: 'finished', result_reason: 'host_ended' })
+      expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
+      expect(tables[table]).toEqual([])
+      expect(settleCalls).toEqual([])
+    }
+  )
+
+  it('an ordinary leave that ends nothing runs no finish work', async () => {
+    setup('anonymous_messages')
+    tables.anonymous_messages = [{ id: 'old', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
+    const res = await nomineeLeaves()
+    expect(res.status).toBe(200)
+    expect(bookkeeping.calls).toEqual([])
+    expect(tables.anonymous_messages).toHaveLength(1)
+  })
+
+  it('the bookkeeping of a finish is skipped once the game has moved to a later session (never written under the earlier finish)', async () => {
+    hostlessWithNominee('codewords')
+    afterPlayerDelete = () => {
+      nomineeLeavesAndTheRoomEnds(OTHER_PID)
+      // Play Again and a new Start land before the route reads the game for its bookkeeping.
+      Object.assign(tables.games[0], { status: 'active', finished_at: null, result_reason: null, sessions_played: 2 })
+    }
+    const res = await nomineeLeaves()
+    expect(res.status).toBe(200)
+    expect(bookkeeping.calls).toEqual([])
+  })
+
   it('a pre-removal end check that cannot be reached fails the leave instead of removing a host from a live game', async () => {
     hostOnly('uno')
     failEndCheck = true
@@ -916,7 +989,7 @@ describe('DELETE /api/players: what the leave captures and hands to the database
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
   })
 
-  it('a codewords host whose seat is gone still hands off when the team cleanup then errors (lost acknowledgement: settled by the route)', async () => {
+  it('a codewords host whose seat is gone still hands off when the team cleanup then errors (an older database function that omits the acknowledgement: settled by the route)', async () => {
     setup('codewords')
     answerWithHandoff = false
     removal.reconcileError = 'cleanup failed'
@@ -926,6 +999,22 @@ describe('DELETE /api/players: what the leave captures and hands to the database
     expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+  })
+})
+
+describe('DELETE /api/players: a lost reply of the Codewords removal', () => {
+  it('a delete that COMMITTED but whose reply was lost is an error reply: read back as a confirmed leave, no team reconciliation, the route settles the handoff itself', async () => {
+    setup('codewords')
+    deleteCommitsButErrors = true
+    const res = await leave()
+    // The error reply is read back: the seat is gone, so the leaver is told they left with the team repair pending.
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
+    expect(removal.reconcileTeams).toEqual([])
+    // The seat is gone and the route's own settlement made the handoff.
+    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
+    expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+    expect(settleCalls).toHaveLength(1)
   })
 })
 
@@ -1283,20 +1372,18 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
     expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
   })
 
-  it('a settlement that COMMITS the finish but loses its response: the retry observes the finish and runs the cleanup', async () => {
+  it('a settlement that OBSERVES the trigger-ended room but loses its response: the retry runs the cleanup', async () => {
     setup('trivia')
     answerWithHandoff = false
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
-    // The only successor is gone once the seat is deleted: the settlement has nobody to hand over to and finishes the game.
-    afterPlayerDelete = () => {
-      tables.players = tables.players.filter((p) => p.id !== OTHER_PID)
-    }
+    // The only successor (the nominee) leaves right after the seat is deleted: the delete trigger ends the room in that transaction.
+    afterPlayerDelete = () => nomineeLeavesAndTheRoomEnds(OTHER_PID)
+    // The first settlement call OBSERVES that finish and its reply is lost: the retry still cleans up the round.
     settleCommitThenLose = 1
     const res = await leave()
     expect(res.status).toBe(200)
-    // First attempt: committed the finish (finished_now), response lost. Second: only observes it.
     expect(settleAttempts).toHaveLength(2)
-    expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: true })
+    expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: false, finished_at: FINISHED_AT })
     expect(settleResults[1]).toMatchObject({ status: 'finished', finished_now: false, finished_at: FINISHED_AT })
     expect(tables.games[0].status).toBe('finished')
     expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
@@ -1361,19 +1448,15 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
       setup('trivia')
       answerWithHandoff = false
       beforeEndCheck = () => Object.assign(tables.games[0], change)
-      afterPlayerDelete = () => {
-        // (through deletePlayers: the foreign key clears a nomination that points at the removed seat)
-        deletePlayers([OTHER_PID])
-        tables.players = tables.players.filter((p) => p.id === HOST_PID)
-        deletePlayers([HOST_PID])
-      }
+      afterPlayerDelete = () => nomineeLeavesAndTheRoomEnds(OTHER_PID)
       const res = await leave()
       expect(res.status).toBe(200)
       // The end check, bound to the inspected session, did not finish a game whose session moved on.
       expect(endCalls.map((c) => c.status)).toEqual(['continue'])
       expect(removeArgs.length).toBe(1)
       expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
-      // The end came from the settle step: it saw the seat absent and committed the finish itself.
+      // The end came from the delete trigger when the nominee left (same generation): the settle step saw the seat absent and only
+      // observed it.
       expect(settleCalls).toHaveLength(1)
       expect(settleCalls[0].seatExisted).toBe(false)
       const g = tables.games[0]
@@ -1979,23 +2062,32 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
     expect(tables.games[0].pending_host_player_id).toBeNull()
   })
 
-  it('a Word Rush leave whose game finished before the delete undoes the roster change made for it (the seat stays)', async () => {
+  it('a Word Rush leave whose game finished before the delete leaves the roster change alone (the compensation writes by game id and would clobber a replay)', async () => {
     setup('word_rush')
     wordRushSync.rollback = { session_id: 'S', roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: null }
     beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
     const res = await leave()
     expect(res.status).toBe(200)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-    expect(wordRushSync.reverts).toEqual([wordRushSync.rollback])
+    expect(wordRushSync.reverts).toEqual([])
   })
 
-  it('a Word Rush host leave captured in another generation undoes the roster change and answers a 409', async () => {
+  it('a Word Rush host leave captured in another generation answers a 409 and never writes the new session', async () => {
     setup('word_rush')
     wordRushSync.rollback = { session_id: 'S', roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: null }
     beforeSeatDelete = () => Object.assign(tables.games[0], { sessions_played: 9 })
     const res = await leave()
     expect(res.status).toBe(409)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(wordRushSync.reverts).toEqual([])
+  })
+
+  it('a Word Rush removal that failed with the seat still there undoes the roster change (as before)', async () => {
+    setup('word_rush')
+    wordRushSync.rollback = { session_id: 'S', roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: null }
+    removalRejected = 'present'
+    const res = await leave()
+    expect(res.status).toBe(500)
     expect(wordRushSync.reverts).toEqual([wordRushSync.rollback])
   })
 

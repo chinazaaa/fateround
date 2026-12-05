@@ -30,25 +30,40 @@ const deleteHandler = (() => {
 })()
 
 /**
- * The call expressions of the DELETE handler's source (the handler and what follows it in the file), found with the TypeScript parser, so
- * a comment or a string that merely contains a call's text is not a call and the quote style of a literal does not matter.
+ * The call expressions of the two functions that make up the leave (the `DELETE` handler and `removePlayer`), found with the TypeScript
+ * parser, so a comment or a string that merely contains a call's text is not a call, the quote style of a literal does not matter, and a
+ * helper declared elsewhere in the file (never called by the leave) does not count.
  */
 const deleteCalls = (() => {
-  const offset = ROUTE.indexOf('export async function DELETE(')
   const file = ts.createSourceFile('route.ts', ROUTE, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
-  const calls: ts.CallExpression[] = []
-  const visit = (node: ts.Node) => {
-    if (ts.isCallExpression(node) && node.getStart(file) >= offset) calls.push(node)
-    ts.forEachChild(node, visit)
+  const declaration = (name: string) => {
+    const found = file.statements.find(
+      (st): st is ts.FunctionDeclaration => ts.isFunctionDeclaration(st) && st.name?.text === name
+    )
+    expect(found?.body, `${name} declaration not found`).toBeDefined()
+    return found!.body!
   }
-  visit(file)
+  const bodies = { DELETE: declaration('DELETE'), removePlayer: declaration('removePlayer') }
+  const callsIn = (bodyNodes: ts.Node[]) => {
+    const calls: ts.CallExpression[] = []
+    const visit = (node: ts.Node) => {
+      if (ts.isCallExpression(node)) calls.push(node)
+      ts.forEachChild(node, visit)
+    }
+    bodyNodes.forEach(visit)
+    return calls
+  }
+  const removePlayerCalls = callsIn([bodies.removePlayer])
+  const allCalls = callsIn([bodies.DELETE, bodies.removePlayer])
   return {
-    /** Start offsets of calls to the plain function `name(...)`. */
+    /** Start offsets of calls to the plain function `name(...)` in the executable body of `removePlayer`. */
     named: (name: string) =>
-      calls.filter((c) => ts.isIdentifier(c.expression) && c.expression.text === name).map((c) => c.getStart(file)),
-    /** Whether some chain `<...>.from('players')<...>.delete()` is called (a direct, unguarded seat delete). */
+      removePlayerCalls
+        .filter((c) => ts.isIdentifier(c.expression) && c.expression.text === name)
+        .map((c) => c.getStart(file)),
+    /** Whether some chain `<...>.from('players')<...>.delete()` is called in `DELETE` or `removePlayer` (a direct, unguarded seat delete). */
     directPlayersDelete: () =>
-      calls.some((c) => {
+      allCalls.some((c) => {
         if (!ts.isPropertyAccessExpression(c.expression) || c.expression.name.text !== 'delete') return false
         let e: ts.Expression = c.expression.expression
         for (;;) {
@@ -76,11 +91,14 @@ const deleteCalls = (() => {
   }
 })()
 
+/** The finished-roster guard of `removePlayer` (the same pattern the first test pins), as an offset into the DELETE handler's source. */
+const FINISHED_ROSTER_GUARD = /if \(\(game as \{ status\?: string \}\)\.status === 'finished'\) \{/
+
 describe('removal from a finished game', () => {
   it('is a no-op rather than a delete', () => {
     // The guard, and the fact it returns the retained shape — not that they are adjacent.
     // There is an unsubscribe step between them (see below).
-    expect(deleteHandler).toMatch(/if \(\(game as \{ status\?: string \}\)\.status === 'finished'\) \{/)
+    expect(deleteHandler).toMatch(FINISHED_ROSTER_GUARD)
     expect(deleteHandler).toMatch(/return NextResponse\.json\(\{ success: true, retained: true \}\)/)
   })
 
@@ -93,7 +111,7 @@ describe('removal from a finished game', () => {
   it('runs BEFORE the per-game removal branches', () => {
     // The load-bearing property. Every `isXGame(gameType)` branch calls its own removal helper
     // and returns, so a guard below even one of them silently misses that game.
-    const guardAt = deleteHandler.search(/status === 'finished'\) \{/)
+    const guardAt = deleteHandler.search(FINISHED_ROSTER_GUARD)
     expect(guardAt).toBeGreaterThan(-1)
 
     const branches = [...deleteHandler.matchAll(/\bif \(is[A-Z]\w*Game\(gameType\)\)/g)]
@@ -104,11 +122,12 @@ describe('removal from a finished game', () => {
   })
 
   it('runs before the generic delete too', () => {
-    const guardAt = deleteHandler.search(/status === 'finished'/)
+    const guardAt = deleteHandler.search(FINISHED_ROSTER_GUARD)
+    expect(guardAt).toBeGreaterThan(-1)
     // The generic removal is the conditional `remove_player_if_game_open` (it re-checks the status under a lock): a real call, after
     // the finish check, and never a direct delete of the seat (whatever the quote style of the table name).
     const guarded = deleteCalls.named('removePlayerIfGameOpen')
-    expect(guarded.length, 'expected a removePlayerIfGameOpen call').toBeGreaterThan(0)
+    expect(guarded.length, 'expected a removePlayerIfGameOpen call in removePlayer').toBeGreaterThan(0)
     const offset = ROUTE.indexOf('export async function DELETE(')
     for (const at of guarded) expect(at - offset).toBeGreaterThan(guardAt)
     expect(deleteCalls.directPlayersDelete()).toBe(false)

@@ -713,6 +713,20 @@ update public.games set host_player_id = null, pending_host_player_id = pg_temp.
 update public.players set spectator = true where id = pg_temp.late('STN');
 delete from public.players where id = pg_temp.early('STN');
 select pg_temp.assert_eq('31 a hostless room whose only nominee leaves with nobody eligible ends', (select status || '/' || result_reason from public.games where id = 'STN'), 'finished/host_ended');
+-- ...and the guarded removal reports the finish its delete trigger committed (the caller owes the finish's cleanup: no host seat is left to retry from)
+select pg_temp.remk('STN', 'active');
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STN'), pending_host_nominated_at = now() where id = 'STN';
+update public.players set spectator = true where id = pg_temp.late('STN');
+do $$
+declare v jsonb;
+begin
+  v := public.remove_player_if_game_open('STN', (select pending_host_player_id from public.games where id = 'STN'));
+  perform pg_temp.assert_eq('31 ...the removal answers the finish its trigger committed (status)', v ->> 'status', 'deleted');
+  perform pg_temp.assert_eq('31 ...with the committed finished_at', (v ->> 'room_ended_at')::timestamptz, (select finished_at from public.games where id = 'STN'));
+end $$;
+-- an ordinary removal that ends nothing carries no finish
+select pg_temp.remk('STN', 'active');
+select pg_temp.assert_eq('31 an ordinary removal carries no finish', public.remove_player_if_game_open('STN', pg_temp.late('STN')) ? 'room_ended_at', false);
 -- with an eligible successor the delete nominates in the same transaction and the room plays on
 select pg_temp.remk('STN', 'active');
 update public.games set host_player_id = pg_temp.late('STN') where id = 'STN';

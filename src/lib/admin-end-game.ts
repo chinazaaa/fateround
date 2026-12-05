@@ -111,6 +111,12 @@ function sameInstant(a: string, b: string): boolean {
   return !Number.isNaN(ms(a)) && ms(a) === ms(b) && micros(a) === micros(b)
 }
 
+/** True while the game is still the finished session that `finishedAt` names (no Play Again has reopened or re-finished it since). */
+export async function isFinishedAt(supabase: SupabaseClient, gameId: string, finishedAt: string): Promise<boolean> {
+  const { data } = await supabase.from('games').select('status, finished_at').eq('id', gameId).maybeSingle()
+  return data?.status === 'finished' && !!data.finished_at && sameInstant(finishedAt, data.finished_at)
+}
+
 /**
  * Finish the leftovers of a host-left finish (see `end_game_if_host_alone` / `settle_host_leave`). Does nothing unless the game is
  * currently a finished session that was ended by a host leaving, and runs the shared cleanup (rounds and Codewords chat

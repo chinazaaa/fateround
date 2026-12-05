@@ -542,6 +542,7 @@ declare
   v_deleted integer;
   v_now timestamptz;
   v_settled jsonb;
+  v_ended timestamptz;
 begin
   if p_game_id is null or p_player_id is null or p_host_leave is null then
     raise exception 'remove_player_if_game_open: game id, player id and host-leave flag are required';
@@ -651,6 +652,15 @@ begin
     -- (Any other settlement answer is left to the caller's own settlement.)
     if v_settled ->> 'status' in ('nominated', 'settled') then
       return jsonb_build_object('status', 'deleted', 'handoff_settled', true, 'handoff', v_settled);
+    end if;
+  end if;
+  -- The game was open when the lock was taken and is held since, so a finish seen now was committed by THIS removal: the delete
+  -- trigger ended a hostless room whose last nominee just left (end_room_without_host). The seat is gone and there is no host seat
+  -- left to retry from, so the finish's identity travels with the answer and the caller runs the finish work (bookkeeping, wipes).
+  if v_deleted > 0 then
+    select finished_at into v_ended from public.games where id = v_game.id and status = 'finished' and result_reason = 'host_ended';
+    if found then
+      return jsonb_build_object('status', 'deleted', 'room_ended_at', v_ended);
     end if;
   end if;
   return jsonb_build_object('status', 'deleted');

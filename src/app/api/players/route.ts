@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { getSupabaseAnon } from '@/lib/supabase-anon'
 import { createPlayerSchema, updatePlayerSchema, deletePlayerSchema } from '@/lib/validation'
 import { enforceRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
-import { completeHostLeftCleanup } from '@/lib/admin-end-game'
+import { completeHostLeftCleanup, isFinishedAt } from '@/lib/admin-end-game'
 import { runPostFinishBookkeeping } from '@/lib/game-finish'
 import { internalErrorMessage } from '@/lib/api-errors'
 import { normalizeGender, normalizePlayerGender, type ParticipantGender } from '@/lib/participants'
@@ -2118,12 +2118,32 @@ async function settleHostLeave(
  * for any other finish (Word Rush: under its durable lease, the marker having been written by the finishing statement;
  * every other game: the side effects inline, best-effort). Never throws.
  */
-async function runHostLeftBookkeeping(admin: ReturnType<typeof getSupabaseAdmin>, h: HostHandoff, finishedAt: string) {
+async function runHostLeftBookkeeping(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  h: Pick<HostHandoff, 'gameId' | 'gameType'>,
+  finishedAt: string
+) {
   try {
-    await runPostFinishBookkeeping(admin, h.gameId, finishedAt, isWordRushGame(parseGameType(h.gameType)))
+    const tracked = isWordRushGame(parseGameType(h.gameType))
+    // An untracked finish rebuilds its facts from the game's CURRENT rows and writes them under this finish's timestamp: once a
+    // Play Again has opened a later session under the same id, those rows are that session's, so the bookkeeping is skipped.
+    if (!tracked && !(await isFinishedAt(admin, h.gameId, finishedAt))) return
+    await runPostFinishBookkeeping(admin, h.gameId, finishedAt, tracked)
   } catch (err) {
     console.error(`players: post-finish bookkeeping after the host-left finish failed for ${h.gameId}`, err)
   }
+}
+
+/**
+ * A seat removal whose delete trigger ENDED the room (the last nominee of a hostless room left): the seat is gone and no host seat is
+ * left to retry from, so the finish work (bookkeeping, session-bound cleanup) is run here, bound to the finish the database committed.
+ */
+async function finishRoomEndedByRemoval(gameId: string, gameType: string, finishedAt: string) {
+  const admin = getSupabaseAdmin()
+  await runHostLeftBookkeeping(admin, { gameId, gameType }, finishedAt)
+  const cleanup = await completeHostLeftCleanup(admin, gameId, finishedAt)
+  if (cleanup.error)
+    console.error(`players: cleanup after the room ended without a host failed for ${gameId}`, cleanup.error)
 }
 
 /**
@@ -2472,7 +2492,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       .maybeSingle()
     const removedTeam = (roleRow?.team as 'red' | 'blue' | undefined) ?? null
 
-    const { error, gameFinished, hostEnded, observedHostEnded, sessionChanged, handoffSettled } =
+    const { error, gameFinished, hostEnded, observedHostEnded, sessionChanged, handoffSettled, roomEnded } =
       await removeCodewordsPlayer(
         getSupabaseAdmin(),
         id,
@@ -2518,6 +2538,8 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       }
       return NextResponse.json({ error }, { status: 500 })
     }
+
+    if (roomEnded && !ctx.handoff) await finishRoomEndedByRemoval(id, gameType, roomEnded.finishedAt)
 
     // Keep the round playable (or end it) when the departure breaks a team's roster.
     const { error: reconcileError, outcome } = await reconcileCodewordsTeamAfterRemoval(
@@ -2649,7 +2671,9 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     return NextResponse.json({ success: true })
   }
 
-  // Word Rush: the roster change (and a new letter-setter) is made before the seat goes, and undone when nothing was deleted.
+  // Word Rush: the roster change (and a new letter-setter) is made before the seat goes, and undone when the delete failed and the
+  // seat is known to remain (as before). A leave refused for another reason is not compensated here: the compensation writes by
+  // game id alone, so after a replay it would overwrite the new session's roster (Word Rush leave handling is a later slice).
   let wordRushRollback: Awaited<ReturnType<typeof syncWordRushAfterPlayerRemoved>>['rollback']
   if (isWordRushGame(gameType)) {
     const admin = getSupabaseAdmin()
@@ -2675,16 +2699,13 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
   )
   // The game moved to another generation (a Play Again) after this leave captured it: nothing was changed.
   if (removal.sessionChanged) {
-    await undoRosterChange()
     ctx.handoff = null
     if (hostToken) return NextResponse.json({ error: HOST_SEAT_VIA_TOKEN_MESSAGE }, { status: 400 })
     return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
   }
   // The seat was renamed while it was being removed: a definite refusal, decided before any write, so no read-back is needed
-  // (and one that fails must not turn it into an unknown outcome). The roster change made for the removal is undone; a new
-  // request reads the new name.
+  // (and one that fails must not turn it into an unknown outcome). A new request reads the new name.
   if (removal.seatRenamed) {
-    await undoRosterChange()
     return NextResponse.json({ error: removal.error }, { status: 409 })
   }
   // The handoff committed in the transaction that deleted the seat (and answered with its result): not settled a second time.
@@ -2706,9 +2727,8 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     seat = 'retained'
   }
   if (seat !== 'deleted') {
-    // Nothing was deleted (or it cannot be told): undo the roster change made for the removal, but only when the seat is
-    // known to remain.
-    if (seat === 'retained') await undoRosterChange()
+    // The delete failed: undo the roster change made for the removal, but only when the seat is known to remain.
+    if (seat === 'retained' && removal.error) await undoRosterChange()
     // Refused before any write because the participant is ambiguous: a conflict the host resolves, not a server error.
     if (removal.participantAmbiguous) {
       return NextResponse.json({ error: removal.error }, { status: 409 })
@@ -2722,6 +2742,9 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
     return retainedLeaveResponse(id, playerId)
   }
+
+  // The delete trigger ended the room (the last nominee of a hostless room left): nothing else will run the finish's work.
+  if (removal.roomEnded && !ctx.handoff) await finishRoomEndedByRemoval(id, gameType, removal.roomEnded.finishedAt)
 
   if (isSudokuGame(gameType)) {
     // The leaver may have been the last player still solving — with them gone,
