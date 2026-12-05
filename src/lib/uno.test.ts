@@ -23,6 +23,9 @@ import {
   resolveMultiPlayAdvance,
   processUnoChallenge,
   processUnoPlay,
+  processUnoPlayMulti,
+  processUnoExpireTurn,
+  unoTeamModeEnabled,
   processUnoChoose,
 } from './uno'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -354,6 +357,32 @@ describe('unoPlacementOrder / buildUnoStandings', () => {
     const standings = buildUnoStandings(hands, players, ['a', 'b', 'c'], [], false, [], ['b'])
     expect(standings.map((s) => s.name)).toEqual(['Ann', 'Cara', 'Bob'])
     expect(standings.map((s) => s.rank)).toEqual([1, 2, 3])
+  })
+
+  it('Team-Up: the PUBLISHED winner decides the winning team when the finish named one without a finish_order entry', () => {
+    // a forfeit: team {b, d} was published as the winner, yet team {a, c} holds the lower hand total
+    const four = ['a', 'b', 'c', 'd'].map((id, i) => ({
+      id: `h${id}`,
+      game_id: 'G',
+      player_id: id,
+      cards: [card({ color: 'red', kind: 'number', value: id === 'a' || id === 'c' ? 1 : 9 })],
+      player_order: i,
+      created_at: '',
+    })) as UnoPlayerHand[]
+    const four4 = ['a', 'b', 'c', 'd'].map((id) => ({ id, name: id.toUpperCase() }))
+    const order = ['a', 'b', 'c', 'd']
+    expect(
+      buildUnoStandings(four, four4, order, [], true)
+        .slice(0, 2)
+        .map((s) => s.playerId)
+    ).toEqual(['a', 'c'])
+    const published = buildUnoStandings(four, four4, order, [], true, [], [], 'b')
+    expect(
+      published
+        .slice(0, 2)
+        .map((s) => s.playerId)
+        .sort()
+    ).toEqual(['b', 'd'])
   })
 })
 
@@ -782,6 +811,29 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       }
       return builder
     },
+    // apply_uno_move: the move's session claim and hand / stats writes in one step.
+    rpc(name: string, args: Record<string, unknown>) {
+      if (name !== 'apply_uno_move') return Promise.resolve({ data: null, error: null })
+      const sess = (tables.uno_sessions ?? []).find((r) => r.game_id === args.p_game_id)
+      if (!sess) return Promise.resolve({ data: { status: 'invalid', reason: 'session_missing' }, error: null })
+      if (sess.phase === 'finished' || sess.updated_at !== args.p_expected_updated_at) {
+        return Promise.resolve({ data: { status: 'lost' }, error: null })
+      }
+      // a move applies only to an ACTIVE game (Admin End leaves the session row and its version untouched)
+      const moveGame = (tables.games ?? []).find((g) => g.id === args.p_game_id)
+      // a `waiting` game (Play Again reopened the lobby under a session it left in place) is `invalid/game_waiting`, as in the SQL
+      if (moveGame?.status === 'waiting')
+        return Promise.resolve({ data: { status: 'invalid', reason: 'game_waiting' }, error: null })
+      if (moveGame && moveGame.status !== 'active') return Promise.resolve({ data: { status: 'lost' }, error: null })
+      Object.assign(sess, args.p_session_patch as Row, { updated_at: `${String(sess.updated_at)}+m` })
+      for (const w of args.p_hand_writes as Row[]) {
+        const row = (tables.uno_player_hands ?? []).find(
+          (r) => r.game_id === args.p_game_id && r.player_id === w.player_id
+        )
+        if (row) Object.assign(row, { ...w, player_id: row.player_id })
+      }
+      return Promise.resolve({ data: { status: 'applied' }, error: null })
+    },
   }
   return api as unknown as SupabaseClient
 }
@@ -832,6 +884,7 @@ function challengeWorld(aHand: UnoCard[], bHand: UnoCard[]) {
         uno_stacking: false,
         uno_multi_play_mode: 'off',
         uno_team_mode: false,
+        status: 'active',
       },
     ],
     players: [
@@ -847,6 +900,18 @@ const handOf = (tables: Record<string, Row[]>, id: string) =>
 const sess = (tables: Record<string, Row[]>) => tables.uno_sessions[0] as unknown as UnoSession
 
 describe('processUnoChallenge (turn + hands)', () => {
+  it('a challenge against a game that was ended otherwise (finished) leaves the hands and the session untouched', async () => {
+    const { tables, supabase } = challengeWorld(
+      [card({ id: 'r5', color: 'red', kind: 'number', value: 5 })],
+      [card({ id: 'b2', color: 'blue', kind: 'number', value: 2 })]
+    )
+    tables.games[0].status = 'finished'
+    const before = JSON.stringify([tables.uno_player_hands, tables.uno_sessions])
+    const out = await processUnoChallenge(supabase, 'G', 'B', true)
+    expect(out).toMatchObject({ skipped: true })
+    expect(JSON.stringify([tables.uno_player_hands, tables.uno_sessions])).toBe(before)
+  })
+
   it('challenge SUCCEEDS (bluff caught): WD4 player draws 4, challenger keeps the turn', async () => {
     // A illegally held a red card → guilty.
     const { tables, supabase } = challengeWorld(
@@ -961,6 +1026,7 @@ describe('High Stakes stacking (server flow)', () => {
           uno_jump_in: false,
           uno_mode: 'no_mercy',
           uno_no_mercy_win: 'first_out',
+          status: 'active',
         },
       ],
       players: [
@@ -1051,5 +1117,235 @@ describe('High Stakes stacking (server flow)', () => {
     // The card is still in the hand — nothing persisted.
     expect(handOf(tables, 'C').some((c) => c.id === 'b3')).toBe(true)
     expect(sess(tables).draw_penalty).toBe(14)
+  })
+})
+
+// ── Multi-Play: card conservation ─────────────────────────────────────────────────
+// Every card is in exactly one place (a hand, the draw pile, the discard pile or the top of the discard). Skip / Reverse
+// / Draw Two sequences wrap the turn differently at 2 and 3 seats; none of them may duplicate or lose a card, and the
+// mover's played cards may never reappear in their hand.
+describe('Multi-Play card conservation (every skip / reverse / draw-two sequence)', () => {
+  const KINDS = ['skip', 'reverse', 'draw2'] as const
+  const sequences: (typeof KINDS)[number][][] = []
+  const build = (acc: (typeof KINDS)[number][]) => {
+    if (acc.length >= 2) sequences.push(acc)
+    if (acc.length < 4) for (const k of KINDS) build([...acc, k])
+  }
+  build([])
+
+  const allIds = (tables: Record<string, Row[]>) => {
+    const sRow = sess(tables)
+    return [
+      ...(tables.uno_player_hands as unknown as UnoPlayerHand[]).flatMap((h) => (h.cards ?? []).map((c) => c.id)),
+      ...(sRow.draw_pile as UnoCard[]).map((c) => c.id),
+      ...(sRow.discard_pile as UnoCard[]).map((c) => c.id),
+      ...(sRow.top_card ? [(sRow.top_card as UnoCard).id] : []),
+    ]
+  }
+
+  for (const seats of [2, 3]) {
+    it(`${seats} players: no sequence of ${sequences.length} duplicates or loses a card`, async () => {
+      const ids = ['A', 'B', 'C'].slice(0, seats)
+      for (const seq of sequences) {
+        const played = seq.map((kind, i) => card({ id: `m${i}`, color: 'red', kind }))
+        const drawPile = Array.from({ length: 30 }, (_, i) =>
+          card({ id: `d${i}`, color: 'green', kind: 'number', value: 1 })
+        )
+        const sessionRow: Row = {
+          ...session({
+            turn_order: ids,
+            current_turn_index: 0,
+            direction: 1,
+            phase: 'playing',
+            draw_pile: drawPile,
+            discard_pile: [],
+            top_card: card({ id: 'top', color: 'red', kind: 'number', value: 3 }),
+            updated_at: 't0',
+          }),
+        }
+        const tables: Record<string, Row[]> = {
+          uno_sessions: [sessionRow],
+          uno_player_hands: ids.map((id, i) =>
+            handRow(
+              id,
+              [
+                ...(i === 0 ? played : []),
+                card({ id: `f${id}`, color: 'blue', kind: 'number', value: 7 }),
+                card({ id: `g${id}`, color: 'blue', kind: 'number', value: 8 }),
+              ],
+              i
+            )
+          ) as unknown as Row[],
+          games: [
+            {
+              id: 'G',
+              timer_seconds: 0,
+              game_duration_seconds: 0,
+              session_started_at: null,
+              uno_wd4_challenge: false,
+              uno_uno_penalty: 2,
+              uno_wd4_challenge_penalty: 6,
+              uno_zero_seven: false,
+              uno_stacking: false,
+              uno_multi_play_mode: 'same_color',
+              uno_team_mode: false,
+              uno_jump_in: false,
+              status: 'active',
+            },
+          ],
+          players: ids.map((id) => ({ id, name: id })),
+        }
+        const before = [...allIds(tables)].sort()
+        const label = seq.join(' > ')
+        const res = await processUnoPlayMulti(
+          makeSupabase(tables),
+          'G',
+          'A',
+          played.map((c) => c.id)
+        )
+        expect(res.error, label).toBeUndefined()
+        const after = allIds(tables)
+        expect(new Set(after).size, `${label}: duplicated card`).toBe(after.length)
+        expect([...after].sort(), `${label}: cards created or lost`).toEqual(before)
+        // the played cards stay on the board; none of them is back in the mover's hand
+        const aHand = handOf(tables, 'A').map((c) => c.id)
+        for (const c of played) expect(aHand, `${label}: ${c.id} back in the mover's hand`).not.toContain(c.id)
+      }
+    })
+  }
+
+  it('2 players: a Skip > Draw Two > Skip that draws back onto a one-card mover owes no UNO call and earns no credit', async () => {
+    const played = ['skip', 'draw2', 'skip'].map((kind, i) =>
+      card({ id: `m${i}`, color: 'red', kind: kind as 'skip' | 'draw2' })
+    )
+    const tables: Record<string, Row[]> = {
+      uno_sessions: [
+        {
+          ...session({
+            turn_order: ['A', 'B'],
+            current_turn_index: 0,
+            direction: 1,
+            phase: 'playing',
+            draw_pile: Array.from({ length: 30 }, (_, i) =>
+              card({ id: `d${i}`, color: 'green', kind: 'number', value: 1 })
+            ),
+            discard_pile: [],
+            top_card: card({ id: 'top', color: 'red', kind: 'number', value: 3 }),
+            updated_at: 't0',
+          }),
+        },
+      ],
+      uno_player_hands: [
+        handRow('A', [...played, card({ id: 'fA', color: 'blue', kind: 'number', value: 7 })], 0),
+        handRow(
+          'B',
+          [
+            card({ id: 'fB', color: 'blue', kind: 'number', value: 7 }),
+            card({ id: 'gB', color: 'blue', kind: 'number', value: 8 }),
+          ],
+          1
+        ),
+      ] as unknown as Row[],
+      games: [
+        {
+          id: 'G',
+          timer_seconds: 0,
+          game_duration_seconds: 0,
+          session_started_at: null,
+          uno_wd4_challenge: false,
+          uno_uno_penalty: 2,
+          uno_wd4_challenge_penalty: 6,
+          uno_zero_seven: false,
+          uno_stacking: false,
+          uno_multi_play_mode: 'same_color',
+          uno_team_mode: false,
+          uno_jump_in: false,
+          status: 'active',
+        },
+      ],
+      players: ['A', 'B'].map((id) => ({ id, name: id })),
+    }
+    const res = await processUnoPlayMulti(makeSupabase(tables), 'G', 'A', ['m0', 'm1', 'm2'], true)
+    expect(res.error).toBeUndefined()
+    expect(handOf(tables, 'A')).toHaveLength(3)
+    expect(sess(tables).uno_pending_player).toBeNull()
+    expect(sess(tables).uno_called).toBe(false)
+    const aRow = (tables.uno_player_hands as unknown as Array<UnoPlayerHand & { stats?: unknown }>).find(
+      (h) => h.player_id === 'A'
+    )
+    expect(JSON.stringify(aRow?.stats ?? {})).not.toContain('uno_uno_calls')
+  })
+})
+
+describe('timer delegation when Play Again clears the session between the timer read and the action reload', () => {
+  it('answers a lost claim (conflict), never "Session not found"', async () => {
+    const tables: Record<string, Row[]> = {
+      uno_sessions: [
+        {
+          ...session({
+            turn_order: ['A', 'B'],
+            current_turn_index: 0,
+            phase: 'choose_color',
+            top_card: card({ color: 'wild', kind: 'wild' }),
+            turn_deadline_at: '2000-01-01T00:00:00Z',
+            updated_at: 't0',
+          }),
+        },
+      ],
+      uno_player_hands: [
+        handRow('A', [card({ id: 'a1', color: 'red', kind: 'number', value: 4 })], 0),
+        handRow('B', [card({ id: 'b1', color: 'blue', kind: 'number', value: 5 })], 1),
+      ] as unknown as Row[],
+      games: [
+        {
+          id: 'G',
+          timer_seconds: 30,
+          game_duration_seconds: 0,
+          session_started_at: null,
+          uno_wd4_challenge: false,
+          uno_uno_penalty: 2,
+          uno_wd4_challenge_penalty: 6,
+          uno_zero_seven: false,
+          uno_stacking: false,
+          uno_multi_play_mode: 'same_color',
+          uno_team_mode: false,
+          uno_jump_in: false,
+          status: 'active',
+        },
+      ],
+      players: ['A', 'B'].map((id) => ({ id, name: id })),
+    }
+    const inner = makeSupabase(tables)
+    let sessionReads = 0
+    const supabase = {
+      ...inner,
+      rpc: inner.rpc.bind(inner),
+      from(table: string) {
+        const b = inner.from(table) as unknown as Record<string, (...a: unknown[]) => unknown>
+        if (table !== 'uno_sessions') return b
+        const mm = b.maybeSingle
+        b.maybeSingle = async () => {
+          const r = await (mm as () => Promise<unknown>)()
+          sessionReads += 1
+          // Play Again clears the session once the timer's own read has happened
+          if (sessionReads === 1) tables.uno_sessions.length = 0
+          return r
+        }
+        return b
+      },
+    } as unknown as SupabaseClient
+    const res = await processUnoExpireTurn(supabase, 'G')
+    expect(res.error).toBeUndefined()
+    expect(res).toEqual({ skipped: true, conflict: true })
+  })
+})
+
+describe('unoTeamModeEnabled (the one effective Team-Up rule)', () => {
+  it('counts the stored flag in Classic only; No Mercy ignores it', () => {
+    expect(unoTeamModeEnabled({ uno_team_mode: true, uno_mode: 'classic' })).toBe(true)
+    expect(unoTeamModeEnabled({ uno_team_mode: true })).toBe(true)
+    expect(unoTeamModeEnabled({ uno_team_mode: true, uno_mode: 'no_mercy' })).toBe(false)
+    expect(unoTeamModeEnabled({ uno_team_mode: false, uno_mode: 'classic' })).toBe(false)
+    expect(unoTeamModeEnabled(null)).toBe(false)
   })
 })

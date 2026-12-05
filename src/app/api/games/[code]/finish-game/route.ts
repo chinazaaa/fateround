@@ -20,6 +20,7 @@ import {
   isWordRushGame,
   isMafiaGame,
   isTrollRunGame,
+  isUnoGame,
 } from '@/lib/game-types'
 import { hostActionSchema } from '@/lib/validation'
 import { getSupabaseAdmin } from '@/lib/supabase-admin'
@@ -157,7 +158,13 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
 
   // Word Rush's Play Again deletes the rows the post-finish bookkeeping reads, so the host's finish takes
   // the same durable lease as every other Word Rush finish (see markGameFinished's `trackBookkeeping`).
-  const { error, won } = await markGameFinished(admin, gameId, now, { trackBookkeeping: isWordRushGame(gameType) })
+  // A UNO move can finish the round (publishing its own finished_at and bookkeeping marker, atomically) between the status
+  // check above and this write: the host's finish is then a compare-and-set on the still-active round, so it never replaces
+  // that finish identity. A lobby has no round to finish, so it keeps the plain write.
+  const { error, won } = await markGameFinished(admin, gameId, now, {
+    trackBookkeeping: isWordRushGame(gameType),
+    ...(isUnoGame(gameType) && !inLobby ? { onlyIfActive: true } : {}),
+  })
   if (error) return NextResponse.json({ error: internalErrorMessage('games/code/finish-game', error) }, { status: 500 })
 
   // Host force-ended without a natural winner → tag as an aborted finish so the

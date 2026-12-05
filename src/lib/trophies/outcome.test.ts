@@ -181,3 +181,26 @@ describe('custom winner resolvers', () => {
     expect(await resolveWinners(db, 'G', 'describe_it')).toEqual(['a'])
   })
 })
+
+describe('resolveWinners — UNO Team-Up partner expansion follows the effective rule', () => {
+  const rows = (game: Record<string, unknown>): SupabaseClient => {
+    const data: Record<string, unknown> = {
+      games: game,
+      uno_sessions: { winner_player_id: 'B', turn_order: ['A', 'B', 'C', 'D'] },
+    }
+    return {
+      from: (table: string) => ({
+        select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: data[table] ?? null, error: null }) }) }),
+      }),
+    } as unknown as SupabaseClient
+  }
+
+  it('Classic Team-Up: the winner’s seat-parity partner won too', async () => {
+    const winners = await resolveWinners(rows({ uno_team_mode: true, uno_mode: 'classic' }), 'ABCD', 'uno')
+    expect([...(winners ?? [])].sort()).toEqual(['B', 'D'])
+  })
+
+  it('No Mercy keeps a stored uno_team_mode flag but ranks individually: no partner is added', async () => {
+    expect(await resolveWinners(rows({ uno_team_mode: true, uno_mode: 'no_mercy' }), 'ABCD', 'uno')).toEqual(['B'])
+  })
+})

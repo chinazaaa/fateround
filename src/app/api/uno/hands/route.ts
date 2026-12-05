@@ -1,5 +1,5 @@
 import { createHandsRoute } from '@/lib/hands-route'
-import { unoTeammateId } from '@/lib/uno'
+import { unoTeammateId, unoTeamModeEnabled } from '@/lib/uno'
 
 /**
  * UNO hands, with every hand but the caller's own reduced to a card count.
@@ -13,8 +13,8 @@ export const POST = createHandsRoute({
   table: 'uno_player_hands',
   tag: 'uno/hands',
   extraViewerIds: async ({ supabase, gameId, viewerId }) => {
-    const { data: game } = await supabase.from('games').select('uno_team_mode').eq('id', gameId).maybeSingle()
-    if (game?.uno_team_mode !== true) return []
+    const { data: game } = await supabase.from('games').select('uno_team_mode, uno_mode').eq('id', gameId).maybeSingle()
+    if (!unoTeamModeEnabled(game)) return []
     const { data: session } = await supabase
       .from('uno_sessions')
       .select('turn_order')

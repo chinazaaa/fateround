@@ -77,6 +77,7 @@ function buildShareText({
   monopolyWinnerName,
   whotStandings,
   whotWinnerName,
+  whotDraw,
   gofishStandings,
   gofishWinnerName,
   ludoStandings,
@@ -113,6 +114,8 @@ function buildShareText({
   monopolyWinnerName?: string
   whotStandings?: CardGameStanding[]
   whotWinnerName?: string
+  /** A finished round with no winner (e.g. every seat knocked out): the share text says draw, not a winner. */
+  whotDraw?: boolean
   gofishStandings?: GoFishStanding[]
   gofishWinnerName?: string
   ludoStandings?: LudoStanding[]
@@ -267,7 +270,7 @@ function buildShareText({
   ) {
     const lines = [
       ...gameHeader,
-      whotWinnerName ? `🏆 ${whotWinnerName} wins!` : '🏆 Game over',
+      whotDraw ? '🤝 Draw — no winner' : whotWinnerName ? `🏆 ${whotWinnerName} wins!` : '🏆 Game over',
       '',
       'Final standings:',
       ...whotStandings.slice(0, 8).map((row) => {
@@ -474,6 +477,7 @@ export function ShareResults({
   monopolyWinnerName,
   whotStandings,
   whotWinnerName,
+  whotDraw,
   gofishStandings,
   gofishWinnerName,
   ludoStandings,
@@ -512,6 +516,8 @@ export function ShareResults({
   monopolyWinnerName?: string
   whotStandings?: CardGameStanding[]
   whotWinnerName?: string
+  /** A finished round with no winner (e.g. every seat knocked out): the share text says draw, not a winner. */
+  whotDraw?: boolean
   gofishStandings?: GoFishStanding[]
   gofishWinnerName?: string
   ludoStandings?: LudoStanding[]
@@ -558,6 +564,7 @@ export function ShareResults({
         monopolyWinnerName,
         whotStandings,
         whotWinnerName,
+        whotDraw,
         gofishStandings,
         gofishWinnerName,
         ludoStandings,
@@ -595,6 +602,7 @@ export function ShareResults({
       monopolyWinnerName,
       whotStandings,
       whotWinnerName,
+      whotDraw,
       gofishStandings,
       gofishWinnerName,
       ludoStandings,

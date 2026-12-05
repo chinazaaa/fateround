@@ -46,8 +46,19 @@ async function reconcileNonWaitingGame(
   // winner + eliminations for a head-to-head/group bracket, while
   // resolveKnockoutGroupRoom scores a Scrabble knockout room and runs the field-wide
   // cut once its round is complete — so the round can advance either way.
-  await resolveHeadToHeadMatch(admin, gameId)
-  await resolveKnockoutGroupRoom(admin, gameId)
+  // Best-effort, like the finish path (runFinishSideEffects): a scoring-data failure (resolveKnockoutGroupRoom throws
+  // on purpose, so nothing is committed from partial scores) leaves the room unfinished for a later retry; it must not
+  // abort this POST (a 500 would skip the remaining rooms and the round-wide cut).
+  for (const [name, resolve] of [
+    ['resolveHeadToHeadMatch', resolveHeadToHeadMatch],
+    ['resolveKnockoutGroupRoom', resolveKnockoutGroupRoom],
+  ] as const) {
+    try {
+      await resolve(admin, gameId)
+    } catch (err) {
+      console.error(`${name} failed for game ${gameId}`, err)
+    }
+  }
   return { proceed: false }
 }
 
