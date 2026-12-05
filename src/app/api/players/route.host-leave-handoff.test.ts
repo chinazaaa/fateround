@@ -130,8 +130,6 @@ let failHostStateRead = false
 let failGamesSessionRead = false
 /** Runs right after a players delete committed (and its ON DELETE SET NULL ran): e.g. a claim lands. */
 let afterPlayerDelete: (() => void) | null = null
-/** Runs once the removal's answer has been BUILT (it travels to the route unchanged) and before the route sees it: the world moves on after the commit. */
-let afterRemovalReply: (() => void) | null = null
 /** Runs once the settlement has answered and before the route acts on the answer (what lands in between). */
 let afterSettleAnswer: (() => void) | null = null
 /** Runs once, right after the FIRST games read (the one that authorises the leave). */
@@ -168,20 +166,6 @@ function deletePlayers(ids: unknown[]) {
   for (const g of tables.games ?? []) {
     for (const col of ['host_player_id', 'pending_host_player_id']) if (ids.includes(g[col])) g[col] = null
   }
-}
-
-/**
- * The delete trigger (end_room_without_host): the last nominee of a hostless room leaves with nobody else eligible, and the room
- * ENDS in the same transaction, before anything settles.
- */
-function nomineeLeavesAndTheRoomEnds(nominee: string) {
-  deletePlayers([nominee])
-  Object.assign(tables.games[0], {
-    status: 'finished',
-    finished_at: FINISHED_AT,
-    result_reason: 'host_ended',
-    pending_host_player_id: null,
-  })
 }
 
 /** Tiny stateful Supabase stand-in: equality / is-null / neq filters, update, delete, order, limit. */
@@ -618,14 +602,6 @@ async function rpc(name: string, args: Record<string, unknown>) {
     if (acknowledges && (settledStatus === 'nominated' || settledStatus === 'settled')) {
       return { data: { status: 'deleted', handoff_settled: true, handoff: inTxnResult }, error: null }
     }
-    // A finish committed by THIS removal (the delete trigger ended the room) travels with the answer.
-    if (seat && g.status === 'finished' && g.result_reason === 'host_ended') {
-      const answer = { data: { status: 'deleted', room_ended_at: g.finished_at }, error: null }
-      const later = afterRemovalReply
-      afterRemovalReply = null
-      later?.()
-      return answer
-    }
     return { data: { status: 'deleted' }, error: null }
   }
   if (name === 'end_game_if_host_alone') {
@@ -736,7 +712,6 @@ beforeEach(() => {
   keepSeat = false
   failPlayerDelete = false
   afterPlayerDelete = null
-  afterRemovalReply = null
   beforeEndCheck = null
   beforeSeatDelete = null
   beforeEverySeatDelete = null
@@ -884,102 +859,6 @@ describe('DELETE /api/players: what the leave captures and hands to the database
     expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     expect(tables.games[0].host_player_id).toBe(HOST_PID)
-  })
-
-  // The last nominee of a hostless room leaves: the delete trigger ends the room in the removal's own transaction, and no host seat
-  // is left to retry the finish's work from.
-  const nomineeLeaves = () =>
-    DELETE(
-      new NextRequest('https://x.test/api/players', {
-        method: 'DELETE',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ gameCode: 'abcd', playerId: OTHER_PID, resumeToken: 'ZZZZ9999' }),
-      })
-    )
-  const hostlessWithNominee = (type: string) => {
-    setup(type, { host_player_id: null, pending_host_player_id: OTHER_PID, pending_host_nominated_at: 'T' })
-    tables.players = tables.players.filter((p) => p.id === OTHER_PID)
-  }
-
-  it.each([
-    ['anonymous_messages', 'anonymous_messages'],
-    ['secret_message', 'anonymous_messages'],
-    ['codewords', 'codewords_messages'],
-  ])(
-    '%s: the last nominee leaving a hostless room ends it, and the finish work (bookkeeping, wipe) runs',
-    async (type, table) => {
-      hostlessWithNominee(type)
-      tables[table] = [{ id: 'old', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
-      afterPlayerDelete = () => nomineeLeavesAndTheRoomEnds(OTHER_PID)
-      const res = await nomineeLeaves()
-      expect(res.status).toBe(200)
-      expect(tables.games[0]).toMatchObject({ status: 'finished', result_reason: 'host_ended' })
-      expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
-      expect(tables[table]).toEqual([])
-      expect(settleCalls).toEqual([])
-      // The room is over: no team is reconciled (a Codewords roster check would find an empty team and write a forfeit winner).
-      expect(removal.reconcileTeams).toEqual([])
-    }
-  )
-
-  // The delete COMMITTED (and ended the room) but its reply was lost: the seat is gone, the leaver's token no longer resolves, and no
-  // reply carries the finish, so the finish work is recovered from the finish committed on the game row.
-  it.each([
-    ['anonymous_messages', 'anonymous_messages'],
-    ['codewords', 'codewords_messages'],
-  ])(
-    '%s: a last-nominee removal whose reply was lost still runs the finish work, bound to the committed finish',
-    async (type, table) => {
-      hostlessWithNominee(type)
-      tables[table] = [{ id: 'old', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
-      afterPlayerDelete = () => nomineeLeavesAndTheRoomEnds(OTHER_PID)
-      deleteCommitsButErrors = true
-      const res = await nomineeLeaves()
-      expect(res.status).toBe(200)
-      expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)
-      expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
-      expect(tables[table]).toEqual([])
-      expect(removal.reconcileTeams).toEqual([])
-    }
-  )
-
-  it('a lost reply of an ordinary removal (the room is still open) runs no finish work', async () => {
-    setup('anonymous_messages')
-    tables.anonymous_messages = [{ id: 'old', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
-    deleteCommitsButErrors = true
-    const res = await nomineeLeaves()
-    expect(res.status).toBe(200)
-    expect(bookkeeping.calls).toEqual([])
-    expect(tables.anonymous_messages).toHaveLength(1)
-  })
-
-  it('an ordinary leave that ends nothing runs no finish work', async () => {
-    setup('anonymous_messages')
-    tables.anonymous_messages = [{ id: 'old', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
-    const res = await nomineeLeaves()
-    expect(res.status).toBe(200)
-    expect(bookkeeping.calls).toEqual([])
-    expect(tables.anonymous_messages).toHaveLength(1)
-  })
-
-  it('the bookkeeping of a finish is skipped once the game has moved to a later session (never written under the earlier finish)', async () => {
-    hostlessWithNominee('codewords')
-    afterPlayerDelete = () => nomineeLeavesAndTheRoomEnds(OTHER_PID)
-    // The removal's answer carries the ORIGINAL finish (`room_ended_at`); Play Again and a new Start land after it, before the route reads
-    // the game for its bookkeeping. Without the route's own check the bookkeeping would run against the new session's rows.
-    afterRemovalReply = () =>
-      Object.assign(tables.games[0], { status: 'active', finished_at: null, result_reason: null, sessions_played: 2 })
-    const res = await nomineeLeaves()
-    expect(res.status).toBe(200)
-    expect(bookkeeping.calls).toEqual([])
-  })
-
-  it('...and the same removal without a replay in between runs that bookkeeping (control)', async () => {
-    hostlessWithNominee('codewords')
-    afterPlayerDelete = () => nomineeLeavesAndTheRoomEnds(OTHER_PID)
-    const res = await nomineeLeaves()
-    expect(res.status).toBe(200)
-    expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
   })
 
   it('a pre-removal end check that cannot be reached fails the leave instead of removing a host from a live game', async () => {
@@ -1196,16 +1075,6 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
     expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
   })
 
-  it('a host-ended finish the seat DELETE itself committed (the delete trigger) owes its bookkeeping: the settlement only observes it', async () => {
-    setup('uno')
-    removal.uno.onCall = () => {
-      Object.assign(tables.games[0], { status: 'finished', result_reason: 'host_ended', finished_at: FINISHED_AT })
-    }
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
-  })
-
   it('does not owe bookkeeping (or relabel) for a game another caller finished first', async () => {
     setup('uno')
     removal.uno.onCall = () => {
@@ -1391,23 +1260,6 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
     expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
   })
 
-  it('a settlement that OBSERVES the trigger-ended room but loses its response: the retry runs the cleanup', async () => {
-    setup('trivia')
-    answerWithHandoff = false
-    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
-    // The only successor (the nominee) leaves right after the seat is deleted: the delete trigger ends the room in that transaction.
-    afterPlayerDelete = () => nomineeLeavesAndTheRoomEnds(OTHER_PID)
-    // The first settlement call OBSERVES that finish and its reply is lost: the retry still cleans up the round.
-    settleCommitThenLose = 1
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(settleAttempts).toHaveLength(2)
-    expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: false, finished_at: FINISHED_AT })
-    expect(settleResults[1]).toMatchObject({ status: 'finished', finished_now: false, finished_at: FINISHED_AT })
-    expect(tables.games[0].status).toBe('finished')
-    expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
-  })
-
   it("a finish that is replaced between the settlement and the cleanup (Play Again, then another host-ended finish) is not this leave's to clean up", async () => {
     setup('trivia')
     answerWithHandoff = false
@@ -1467,15 +1319,14 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
       setup('trivia')
       answerWithHandoff = false
       beforeEndCheck = () => Object.assign(tables.games[0], change)
-      afterPlayerDelete = () => nomineeLeavesAndTheRoomEnds(OTHER_PID)
+      afterPlayerDelete = () => deletePlayers([OTHER_PID])
       const res = await leave()
       expect(res.status).toBe(200)
       // The end check, bound to the inspected session, did not finish a game whose session moved on.
       expect(endCalls.map((c) => c.status)).toEqual(['continue'])
       expect(removeArgs.length).toBe(1)
       expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
-      // The end came from the delete trigger when the nominee left (same generation): the settle step saw the seat absent and only
-      // observed it.
+      // The settle step saw the seat absent and nobody left (same generation), and finished the room itself.
       expect(settleCalls).toHaveLength(1)
       expect(settleCalls[0].seatExisted).toBe(false)
       const g = tables.games[0]

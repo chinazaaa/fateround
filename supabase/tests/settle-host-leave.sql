@@ -206,6 +206,7 @@ select pg_temp.assert_eq('12 session changed: continue', pg_temp.alone('STE', 2)
 create temp table ste_first as select pg_temp.alone('STE') as r;
 select pg_temp.assert_eq('12 only bot/spectator: finished', (select r->>'status' from ste_first), 'finished');
 select pg_temp.assert_eq('12 the winning call owns the finish (the route owes the bookkeeping for it)', (select r->>'finished_now' from ste_first), 'true');
+select pg_temp.assert_eq('12 ...the finish has a committed timestamp (two NULLs would otherwise agree)', (pg_temp.g('STE')).finished_at is not null, true);
 select pg_temp.assert_eq('12 ...and reports the finish it wrote', ((select r->>'finished_at' from ste_first))::timestamptz, (pg_temp.g('STE')).finished_at);
 select pg_temp.assert_eq('12 finished_now on the repeat', pg_temp.alone('STE')->>'finished_now', 'false');
 select pg_temp.assert_eq('12 reason', (pg_temp.g('STE')).result_reason, 'host_ended');
@@ -646,38 +647,22 @@ delete from public.players where id = pg_temp.early('STG');
 select pg_temp.assert_eq('30 the stale nominee''s seat is gone', (select count(*) from public.players where id = pg_temp.early('STG')), 0::bigint);
 select pg_temp.assert_eq('30 ...and the nomination names the oldest eligible player (not the deleted spectator)', (pg_temp.g('STG')).pending_host_player_id, :'third30b'::uuid);
 
--- 31. The seat delete ITSELF ends a live room whose host seat goes with nobody else eligible: no active room is left without a host
--- seat and without a nominee, whatever becomes of the caller's later settlement call (it may never run).
+-- 31. The delete trigger only ever HANDS OVER, it never finishes a room: with nobody else eligible it does nothing (the accepted limit
+-- for a host who leaves after the route's host-alone check; the stale-lobby cron / idle reaper end such a room).
 select pg_temp.remk('STN', 'active');
 update public.games set host_player_id = pg_temp.late('STN') where id = 'STN';
 update public.players set spectator = true where id = pg_temp.early('STN');
 delete from public.players where id = pg_temp.late('STN');
-select pg_temp.assert_eq('31 a bare delete of the host with nobody eligible ends the room in the same transaction', (select status || '/' || result_reason from public.games where id = 'STN'), 'finished/host_ended');
-select pg_temp.assert_eq('31 ...with its finish time', (pg_temp.g('STN')).finished_at is not null, true);
-select pg_temp.assert_eq('31 ...and no nomination', (pg_temp.g('STN')).pending_host_player_id, null::uuid);
-select pg_temp.assert_eq('31 ...the settlement then finds the finish it did not commit', pg_temp.settle('STN')->>'finished_now', 'false');
+select pg_temp.assert_eq('31 a bare delete of the host with nobody eligible leaves the room as it was', (select status from public.games where id = 'STN'), 'active');
+select pg_temp.assert_eq('31 ...with no nomination', (pg_temp.g('STN')).pending_host_player_id, null::uuid);
+select pg_temp.assert_eq('31 ...and the settlement that follows is the one that ends it', pg_temp.settle('STN')->>'finished_now', 'true');
 -- the same for a nominee who leaves a hostless room with nobody else eligible
 select pg_temp.remk('STN', 'active');
 update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STN'), pending_host_nominated_at = now() where id = 'STN';
 update public.players set spectator = true where id = pg_temp.late('STN');
 delete from public.players where id = pg_temp.early('STN');
-select pg_temp.assert_eq('31 a hostless room whose only nominee leaves with nobody eligible ends', (select status || '/' || result_reason from public.games where id = 'STN'), 'finished/host_ended');
--- ...and the guarded removal reports the finish its delete trigger committed (the caller owes the finish's cleanup: no host seat is left to retry from)
-select pg_temp.remk('STN', 'active');
-update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STN'), pending_host_nominated_at = now() where id = 'STN';
-update public.players set spectator = true where id = pg_temp.late('STN');
-do $$
-declare v jsonb;
-begin
-  v := public.remove_player_if_game_open('STN', (select pending_host_player_id from public.games where id = 'STN'));
-  perform pg_temp.assert_eq('31 ...the removal answers the finish its trigger committed (status)', v ->> 'status', 'deleted');
-  -- the finish must exist before it can be compared: two NULLs would otherwise agree on a removal that ended nothing
-  perform pg_temp.assert_eq('31 ...the room is finished as host_ended', (select status || '/' || result_reason from public.games where id = 'STN'), 'finished/host_ended');
-  perform pg_temp.assert_eq('31 ...with a committed finish time', (select finished_at is not null from public.games where id = 'STN'), true);
-  perform pg_temp.assert_eq('31 ...and the answer carries one', v ->> 'room_ended_at' is not null, true);
-  perform pg_temp.assert_eq('31 ...with the committed finished_at', (v ->> 'room_ended_at')::timestamptz, (select finished_at from public.games where id = 'STN'));
-end $$;
--- an ordinary removal that ends nothing carries no finish
+select pg_temp.assert_eq('31 a hostless room whose only nominee leaves is not finished by the trigger', (select status from public.games where id = 'STN'), 'active');
+-- the guarded removal reports no finish (it commits none)
 select pg_temp.remk('STN', 'active');
 select pg_temp.assert_eq('31 an ordinary removal carries no finish', public.remove_player_if_game_open('STN', pg_temp.late('STN')) ? 'room_ended_at', false);
 -- with an eligible successor the delete nominates in the same transaction and the room plays on
@@ -686,17 +671,6 @@ update public.games set host_player_id = pg_temp.late('STN') where id = 'STN';
 delete from public.players where id = pg_temp.late('STN');
 select pg_temp.assert_eq('31 with an eligible successor the room plays on', (select status from public.games where id = 'STN'), 'active');
 select pg_temp.assert_eq('31 ...with the successor nominated', (pg_temp.g('STN')).pending_host_player_id, pg_temp.early('STN'));
--- a Word Rush room writes the durable bookkeeping marker in the same statement; another game type does not
-select pg_temp.remk('STN', 'active');
-update public.games set game_type = 'word_rush', host_player_id = pg_temp.late('STN') where id = 'STN';
-update public.players set spectator = true where id = pg_temp.early('STN');
-delete from public.players where id = pg_temp.late('STN');
-select pg_temp.assert_eq('31 a Word Rush finish carries the bookkeeping marker', (pg_temp.g('STN')).finish_bookkeeping is not null, true);
-select pg_temp.remk('STN', 'active');
-update public.games set host_player_id = pg_temp.late('STN') where id = 'STN';
-update public.players set spectator = true where id = pg_temp.early('STN');
-delete from public.players where id = pg_temp.late('STN');
-select pg_temp.assert_eq('31 another game type carries none', (pg_temp.g('STN')).finish_bookkeeping is null, true);
 -- a finished room is never touched by the delete trigger (a retained result keeps what it ended with)
 select pg_temp.remk('STN', 'active');
 update public.games set host_player_id = pg_temp.late('STN'), status = 'finished', finished_at = now(), result_reason = 'normal' where id = 'STN';

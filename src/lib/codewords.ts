@@ -734,8 +734,6 @@ export async function removePlayerIfGameOpen(
   sessionChanged?: true
   /** The host handoff COMMITTED with the seat deletion (the same transaction): the caller must not settle it again. */
   handoffSettled?: true
-  /** The seat was deleted AND its delete trigger ended the room (the last nominee of a hostless room left): the finish owes its cleanup. */
-  roomEnded?: { finishedAt: string }
 }> {
   const { data, error } = await supabase.rpc('remove_player_if_game_open', {
     p_game_id: gameId,
@@ -756,7 +754,6 @@ export async function removePlayerIfGameOpen(
     result_reason?: string | null
     generation_matches?: boolean
     handoff_settled?: boolean
-    room_ended_at?: string
   } | null
   const status = answer?.status
   // Two participants share the seat's name and the seat has no linked participant: nothing was deleted (the seat stays too).
@@ -781,7 +778,6 @@ export async function removePlayerIfGameOpen(
     // `host_ended`: the game was finished instead of removing the host's seat, so nothing was deleted either.
     gameFinished: status === 'game_finished' || status === 'host_ended',
     ...(status === 'deleted' && answer?.handoff_settled === true ? { handoffSettled: true as const } : {}),
-    ...(status === 'deleted' && answer?.room_ended_at ? { roomEnded: { finishedAt: answer.room_ended_at } } : {}),
     ...(status === 'host_ended' && answer?.finished_at ? { hostEnded: { finishedAt: answer.finished_at } } : {}),
     ...(status === 'game_finished' &&
     hostLeave &&
@@ -812,7 +808,6 @@ export async function removeCodewordsPlayer(
   /** The leave was refused as stale (another generation / the host changed): nothing was removed. */
   sessionChanged?: true
   handoffSettled?: true
-  roomEnded?: { finishedAt: string }
 }> {
   return removePlayerIfGameOpen(supabase, gameId, playerId, undefined, hostLeave)
 }

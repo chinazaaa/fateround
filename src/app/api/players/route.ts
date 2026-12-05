@@ -2135,38 +2135,6 @@ async function runHostLeftBookkeeping(
 }
 
 /**
- * A seat removal whose delete trigger ENDED the room (the last nominee of a hostless room left): the seat is gone and no host seat is
- * left to retry from, so the finish work (bookkeeping, session-bound cleanup) is run here, bound to the finish the database committed.
- */
-async function finishRoomEndedByRemoval(gameId: string, gameType: string, finishedAt: string) {
-  const admin = getSupabaseAdmin()
-  await runHostLeftBookkeeping(admin, { gameId, gameType }, finishedAt)
-  const cleanup = await completeHostLeftCleanup(admin, gameId, finishedAt)
-  if (cleanup.error)
-    console.error(`players: cleanup after the room ended without a host failed for ${gameId}`, cleanup.error)
-}
-
-/**
- * The seat delete COMMITTED but its reply was lost, and the seat is gone: if the delete trigger ended the room (the last nominee of a
- * hostless room left), nobody holds the finish's identity and the leaver's token can no longer retry, so it is read back from the
- * game row instead and the finish work runs bound to THAT finish (both the bookkeeping and the session-bound cleanup are idempotent,
- * and bound to `finished_at`, so a finish whose work already ran loses nothing). Returns whether the room is ended that way.
- */
-async function recoverRoomEndedByRemoval(gameId: string, gameType: string): Promise<boolean> {
-  const { data, error } = await getSupabaseAdmin()
-    .from('games')
-    .select('status, result_reason, finished_at')
-    .eq('id', gameId)
-    .maybeSingle()
-  if (error || !data || data.status !== 'finished' || data.result_reason !== 'host_ended' || !data.finished_at) {
-    if (error) console.error(`players: could not read the game to recover the finish work for ${gameId}`, error)
-    return false
-  }
-  await finishRoomEndedByRemoval(gameId, gameType, data.finished_at as string)
-  return true
-}
-
-/**
  * A host who leaves while nobody else is eligible ends the game BEFORE the removal, so the finished game keeps their
  * seat. `end_game_if_host_alone` reads the roster and finishes under FOR UPDATE on the game row (a join holds KEY SHARE
  * on it through its foreign key, so a joiner either is seen or waits), bound to the session the leave inspected, with
@@ -2487,7 +2455,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       .maybeSingle()
     const removedTeam = (roleRow?.team as 'red' | 'blue' | undefined) ?? null
 
-    const { error, gameFinished, hostEnded, observedHostEnded, sessionChanged, handoffSettled, roomEnded } =
+    const { error, gameFinished, hostEnded, observedHostEnded, sessionChanged, handoffSettled } =
       await removeCodewordsPlayer(
         getSupabaseAdmin(),
         id,
@@ -2521,8 +2489,6 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       if (!ctx.handoff) {
         const seatNow = await seatPresence(id, playerId)
         if (seatNow === 'absent') {
-          // The delete may have ended the room too (the last nominee left): its finish work is recovered from the committed finish.
-          if (await recoverRoomEndedByRemoval(id, gameType)) return NextResponse.json({ success: true, left: true })
           return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
         }
         if (seatNow === 'unknown') {
@@ -2536,14 +2502,6 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
         }
       }
       return NextResponse.json({ error }, { status: 500 })
-    }
-
-    // The removal itself ended the room (the last nominee of a hostless room left): the finish's work is run here (or by the host
-    // settlement that follows), and no team is reconciled: the roster check would find an empty team on a finished room and write a
-    // forfeit winner over the host-ended finish.
-    if (roomEnded) {
-      if (!ctx.handoff) await finishRoomEndedByRemoval(id, gameType, roomEnded.finishedAt)
-      return NextResponse.json({ success: true })
     }
 
     // Keep the round playable (or end it) when the departure breaks a team's roster.
@@ -2736,13 +2694,6 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
     if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
     return retainedLeaveResponse(id, playerId)
-  }
-
-  // The delete trigger ended the room (the last nominee of a hostless room left): nothing else will run the finish's work. When the reply
-  // of the delete was lost, the finish's identity is read back from the game row (the seat is confirmed gone).
-  if (!ctx.handoff) {
-    if (removal.roomEnded) await finishRoomEndedByRemoval(id, gameType, removal.roomEnded.finishedAt)
-    else if (removal.error) await recoverRoomEndedByRemoval(id, gameType)
   }
 
   if (isSudokuGame(gameType)) {

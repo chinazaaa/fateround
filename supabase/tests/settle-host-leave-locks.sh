@@ -204,10 +204,10 @@ open_gate
 reap "$SETTLE_PID" "settle (case B): $(cat "$OUT_S")"
 reap "$DEL_PID" "nominee delete"
 # The nomination committed first; the delete then ran (the foreign key nulls the nominee reference), and its trigger, finding nobody
-# else eligible, ended the room in the same transaction. That the nomination came first is what the settlement itself answered.
+# else eligible, left the room alone (it never finishes one). That the nomination came first is what the settlement itself answered.
 [ "$(psqlq -c "select count(*) from public.players where id = '$OTHER'")" = "0" ] || fail "case B: the delete did not complete"
 grep -q '"status": "nominated"' "$OUT_S" || fail "case B: the settlement did not nominate first: $(cat "$OUT_S")"
-[ "$(psqlq -c "select status || '/' || result_reason from public.games where id = '$GB'")" = "finished/host_ended" ] || fail "case B: the room was left live without a host and a nominee"
+[ "$(psqlq -c "select status || '/' || coalesce(pending_host_player_id::text, 'none') from public.games where id = '$GB'")" = "active/none" ] || fail "case B: the trigger changed the room (it only ever hands over)"
 
 # ---- Case C: a non-key update of the nominee vs the nomination -----------------------------------------------
 psqlq <<SQL

@@ -75,7 +75,7 @@
 
 -- What this migration changes, for deployers:
 --   * new functions: settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open,
---     claim_host_transfer, end_room_without_host (internal), and the trigger functions players_hand_over_pending_host_before_delete /
+--     claim_host_transfer, and the trigger functions players_hand_over_pending_host_before_delete /
 --     players_require_unfinished_game;
 --   * a new column word_rush_sessions.leavers (empty until the Word Rush leave lands; the election functions already exclude it);
 --   * new TRIGGERS on players: players_hand_over_pending_host_before_delete (BEFORE DELETE) and
@@ -349,35 +349,6 @@ $$;
 revoke execute on function public.lock_host_successor(text, uuid) from public, anon, authenticated;
 grant execute on function public.lock_host_successor(text, uuid) to service_role;
 
--- Ends a live room whose host seat is being deleted (or is already gone) while nobody else is eligible: `host_ended`, the nomination
--- cleared, in the caller's transaction (the caller holds the games row lock). For Word Rush the durable bookkeeping marker is written
--- by the same UPDATE, exactly as settle_host_leave / end_game_if_host_alone write it for their finishes; every other game's
--- post-finish bookkeeping is run by the request that settles the leave (it is idempotent).
-create or replace function public.end_room_without_host(p_game_id text)
-returns void
-language plpgsql
-security definer
-set search_path = public, pg_temp
-as $$
-declare
-  v_now timestamptz := clock_timestamp();
-begin
-  update public.games
-    set status = 'finished',
-        finished_at = v_now,
-        result_reason = 'host_ended',
-        pending_host_player_id = null,
-        pending_host_nominated_at = null,
-        finish_bookkeeping = case
-          when game_type = 'word_rush' then jsonb_build_object('finished_at', v_now, 'attempts', 0)
-          else finish_bookkeeping
-        end
-    where id = p_game_id and status in ('waiting', 'active');
-end;
-$$;
-
-revoke execute on function public.end_room_without_host(text) from public, anon, authenticated;
-
 -- The seat of the game's HOST or of its pending host NOMINEE is removed: whoever deletes it (leave, kick, per-engine helpers,
 -- cascades), the decision is made here, in the same statement as the removal, UNDER THE GAMES ROW LOCK (FOR NO KEY UPDATE, the
 -- level every removal uses; lock order: games row, then players for a guarded delete; a bare DELETE of the seat already holds that
@@ -385,14 +356,13 @@ revoke execute on function public.end_room_without_host(text) from public, anon,
 -- nominee's) therefore serialise on that lock and the second one decides against what the first COMMITTED:
 --   * the NOMINEE leaves while the host is still seated: the nomination is simply cleared (nominating the host would open a
 --     transfer to the player who already is host). If the host is gone (or their own removal is the one that just committed),
---     the nomination moves to the next eligible player, or, with nobody eligible, the room ENDS (end_room_without_host);
+--     the nomination moves to the next eligible player; with nobody eligible it is simply gone (the foreign key clears it);
 --   * the HOST leaves with no nominee in place, or with one that is no longer ELIGIBLE (a spectator, a bot, a recorded leaver): the
---     oldest eligible player is nominated; with nobody eligible the room ENDS (`host_ended`) in this same transaction. With an
---     eligible nominee in place the nomination simply stays.
--- So a live room never outlives its host seat without a nominee, whatever happens to the caller's later settlement call (a lost
--- response, a crash, three failed attempts): that call only releases the leaver's user linkage and runs the cleanup and bookkeeping
--- of a finish. (A caller that wants the finished room to KEEP the host's seat finishes it first: end_game_if_host_alone,
--- remove_player_if_game_open.)
+--     oldest eligible player is nominated. With an eligible nominee in place the nomination simply stays.
+-- The trigger only ever HANDS OVER; it never finishes a room. With nobody eligible it only clears a dead nomination (the behaviour
+-- before this migration otherwise): a caller that wants the finished room to KEEP the host's seat finishes it first (end_game_if_host_alone,
+-- remove_player_if_game_open), and the race where the last eligible player leaves after that check is an accepted limit (see the PR
+-- description): the room can briefly be without a successor until the stale-lobby cron / idle reaper end it.
 -- Without the lock, a nominee removal could judge the host seated, the host's removal commit, and the nomination be cancelled
 -- anyway: a live game with no host and no nominee. The cheap unlocked screen only decides whether this seat matters at all; every
 -- decision below is taken after the lock, against the current row.
@@ -431,8 +401,10 @@ begin
     end if;
     v_successor := public.lock_host_successor(v_game.id, old.id);
     if v_successor is null then
-      -- The room is hostless and its only nominee leaves with nobody else eligible: it ends here (see public.end_room_without_host).
-      perform public.end_room_without_host(v_game.id);
+      -- Nobody else is eligible: the nomination is simply cleared (the foreign key would clear it too, but only once this seat is gone;
+      -- clearing it here keeps a nominee deleted in the same statement as its own predecessor from leaving a dangling reference).
+      update public.games set pending_host_player_id = null, pending_host_nominated_at = null
+        where id = v_game.id and pending_host_player_id = old.id;
       return old;
     end if;
     update public.games
@@ -460,10 +432,10 @@ begin
       update public.games
         set pending_host_player_id = v_successor, pending_host_nominated_at = clock_timestamp()
         where id = v_game.id and pending_host_player_id is not distinct from v_game.pending_host_player_id;
-    else
-      -- Nobody eligible is left: the room ends in THIS transaction, so no live room is ever left without a host seat and without a
-      -- nominee, whatever happens to the caller's own settlement afterwards (a lost response, a crash, three failed attempts).
-      perform public.end_room_without_host(v_game.id);
+    elsif v_game.pending_host_player_id is not null then
+      -- Nobody eligible: a dead nomination (an ineligible nominee) must not keep pointing at someone nobody can claim.
+      update public.games set pending_host_player_id = null, pending_host_nominated_at = null
+        where id = v_game.id and pending_host_player_id = v_game.pending_host_player_id;
     end if;
   end if;
   return old;
@@ -546,7 +518,6 @@ declare
   v_deleted integer;
   v_now timestamptz;
   v_settled jsonb;
-  v_ended timestamptz;
 begin
   if p_game_id is null or p_player_id is null or p_host_leave is null then
     raise exception 'remove_player_if_game_open: game id, player id and host-leave flag are required';
@@ -656,15 +627,6 @@ begin
     -- (Any other settlement answer is left to the caller's own settlement.)
     if v_settled ->> 'status' in ('nominated', 'settled') then
       return jsonb_build_object('status', 'deleted', 'handoff_settled', true, 'handoff', v_settled);
-    end if;
-  end if;
-  -- The game was open when the lock was taken and is held since, so a finish seen now was committed by THIS removal: the delete
-  -- trigger ended a hostless room whose last nominee just left (end_room_without_host). The seat is gone and there is no host seat
-  -- left to retry from, so the finish's identity travels with the answer and the caller runs the finish work (bookkeeping, wipes).
-  if v_deleted > 0 then
-    select finished_at into v_ended from public.games where id = v_game.id and status = 'finished' and result_reason = 'host_ended';
-    if found then
-      return jsonb_build_object('status', 'deleted', 'room_ended_at', v_ended);
     end if;
   end if;
   return jsonb_build_object('status', 'deleted');

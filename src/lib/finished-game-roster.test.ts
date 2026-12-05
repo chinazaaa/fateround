@@ -135,6 +135,11 @@ describe('removal from a finished game', () => {
     // There is an unsubscribe step between them (see below).
     expect(deleteCalls.guardAt, 'the finished-roster guard statement of removePlayer').toBeGreaterThan(-1)
     expect(deleteHandler).toMatch(/return NextResponse\.json\(\{ success: true, retained: true \}\)/)
+    // ...and that the guard itself RETURNS it (the helper's declaration alone proves nothing: a finished seat would fall through to the
+    // engine's bare delete if the guard stopped returning it).
+    expect(deleteCalls.guardText, 'the finished branch returns the retained response').toMatch(
+      /return\s+retainedLeaveResponse\(/
+    )
   })
 
   it('answers 200, because the client navigates away either way', () => {
