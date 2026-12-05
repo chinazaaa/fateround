@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import {
   clampScrabbleTimer,
   clampScrabbleGameDuration,
@@ -16,6 +16,13 @@ import {
   SCRABBLE_CLOCK_OPTIONS,
   SCRABBLE_DEFAULT_CLOCK_SECONDS,
 } from './scrabble'
+import { makeScrabbleDb, scrabbleSession } from '@/test-support/scrabble-db'
+
+// the bookkeeping that follows a finish is not under test here (its own tests cover it)
+vi.mock('@/lib/game-finish', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/game-finish')>()),
+  recoverFinishBookkeeping: async () => ({ state: 'done' }),
+}))
 
 describe('clampScrabbleTimer', () => {
   it('keeps an allowed option', () => {
@@ -124,9 +131,8 @@ describe('formatScrabbleClock', () => {
   })
 })
 
-// A small stateful fake of the Supabase calls the chess-clock engine makes. Mutations
-// (session CAS updates, per-player state updates, the games finish flag) land on the
-// shared `session` / `states` / `games` objects so tests can assert on them directly.
+// The chess-clock engine runs against the in-memory database in src/test-support/scrabble-db.ts, whose two RPCs mirror the contract
+// of the real transactional functions (a move and a finish are each ONE call).
 type Row = Record<string, unknown>
 function makeChessSupabase(init: {
   clockSeconds: number
@@ -134,88 +140,21 @@ function makeChessSupabase(init: {
   states: Row[]
   players: { id: string; name: string }[]
 }) {
-  const games: Row = {
-    id: 'G',
-    timer_seconds: 0,
-    scrabble_dictionary_id: 'enable',
-    scrabble_clock_mode: 'chess',
-    scrabble_clock_seconds: init.clockSeconds,
-    status: 'active',
-    tournament_id: null,
-  }
-  const { session, states, players } = init
-  let bump = 0
-
-  function builder(table: string) {
-    let op: 'select' | 'update' | 'insert' | 'delete' = 'select'
-    let payload: Row | Row[] | null = null
-    const filters: Row = {}
-    const b: Record<string, unknown> = {
-      select: () => b,
-      update: (p: Row) => ((op = 'update'), (payload = p), b),
-      insert: (p: Row) => ((op = 'insert'), (payload = p), b),
-      delete: () => ((op = 'delete'), b),
-      eq: (col: string, val: unknown) => ((filters[col] = val), b),
-      order: () => b,
-      maybeSingle: () => Promise.resolve(single()),
-      then: (res: (v: Row) => unknown, rej?: (e: unknown) => unknown) => Promise.resolve(many()).then(res, rej),
-    }
-    function single(): Row {
-      if (table === 'scrabble_sessions') return { data: { ...session }, error: null }
-      if (table === 'games') return { data: { ...games }, error: null }
-      return { data: null, error: null }
-    }
-    function many(): Row {
-      if (op === 'update' && table === 'scrabble_sessions') {
-        // CAS on updated_at — mirror persistSession's optimistic-concurrency claim.
-        if (filters.updated_at !== undefined && filters.updated_at !== session.updated_at)
-          return { data: [], error: null }
-        Object.assign(session, payload as Row)
-        session.updated_at = `u${++bump}`
-        return { data: [{ game_id: 'G' }], error: null }
-      }
-      if (op === 'update' && table === 'scrabble_player_state') {
-        const st = states.find((s) => s.id === filters.id)
-        if (st) Object.assign(st, payload as Row)
-        return { data: [{}], error: null }
-      }
-      if (op === 'update' && table === 'games') {
-        Object.assign(games, payload as Row)
-        return { data: [{ id: 'G' }], error: null }
-      }
-      if (op === 'select' && table === 'scrabble_player_state')
-        return { data: states.map((s) => ({ ...s })), error: null }
-      if (op === 'select' && table === 'players') return { data: players.map((p) => ({ ...p })), error: null }
-      return { data: [], error: null }
-    }
-    return b
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { supabase: { from: (t: string) => builder(t) } as any, session, states, games }
+  const db = makeScrabbleDb({
+    session: init.session,
+    states: init.states,
+    players: init.players,
+    game: { scrabble_clock_mode: 'chess', scrabble_clock_seconds: init.clockSeconds },
+  })
+  return { supabase: db.supabase, session: db.session, states: db.states, games: db.game, db }
 }
 
 function chessSession(overrides: Row): Row {
-  return {
-    id: 'S',
-    game_id: 'G',
-    turn_order: ['A', 'B'],
-    current_turn_index: 0,
-    board: [],
-    bag: [],
-    phase: 'playing',
-    consecutive_passes: 0,
-    last_move: null,
-    winner_player_id: null,
-    is_tie: false,
-    status_message: '',
-    turn_deadline_at: null,
+  return scrabbleSession({
     clock_mode: 'chess',
     turn_started_at: new Date(Date.now() - 60_000).toISOString(), // this turn started 60s ago
-    updated_at: 'u0',
-    created_at: 'c',
     ...overrides,
-  }
+  })
 }
 
 describe('processScrabbleExpireTurn — chess-clock flag-out', () => {

@@ -1,0 +1,456 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import {
+  finishExpiredScrabbleGame,
+  finishScrabbleGameEarly,
+  processScrabbleExchange,
+  processScrabbleExpireTurn,
+  processScrabblePass,
+  processScrabblePlay,
+} from './scrabble'
+import { INTERNAL_ERROR_MESSAGE } from './api-errors'
+import { makeScrabbleDb, scrabbleSession, scrabbleState, totalTiles, type Row } from '@/test-support/scrabble-db'
+
+vi.mock('server-only', () => ({}))
+const bookkeeping = vi.hoisted(() => ({ calls: 0, error: undefined as string | undefined }))
+vi.mock('@/lib/game-finish', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/game-finish')>()),
+  recoverFinishBookkeeping: async () => {
+    bookkeeping.calls += 1
+    return bookkeeping.error ? { state: 'error', error: bookkeeping.error } : { state: 'done' }
+  },
+}))
+
+/**
+ * Every way a Word Tiles round ends is ONE finish_scrabble_session call, and every other move is ONE apply_scrabble_move call. These
+ * tests run the real engine against the in-memory database in src/test-support/scrabble-db.ts, whose two functions mirror the
+ * contract of the real ones (tested against the migrated schema in supabase/tests/finish-scrabble-session.sql): the version
+ * compare-and-swap, the active-game check, the round identity, the conservation of tiles. The engine never writes the session or the
+ * state rows directly (`directWrites` stays empty).
+ */
+
+const NAMES = [
+  { id: 'A', name: 'Alice' },
+  { id: 'B', name: 'Bob' },
+]
+
+function setup(
+  o: {
+    session?: Row
+    game?: Row
+    racks?: [string[], string[]]
+    scores?: [number, number]
+    states?: Row[]
+  } = {}
+) {
+  const [rackA, rackB] = o.racks ?? [
+    ['A', 'T', 'E', 'S', 'R', 'N', 'O'],
+    ['D', 'I', 'L', 'K', 'M', 'P', 'U'],
+  ]
+  const [scoreA, scoreB] = o.scores ?? [10, 20]
+  return makeScrabbleDb({
+    session: scrabbleSession({ bag: ['X', 'Y', 'Z', 'Q', 'J'], ...o.session }),
+    states: o.states ?? [
+      scrabbleState('sa', 'A', 0, { rack: rackA, score: scoreA }),
+      scrabbleState('sb', 'B', 1, { rack: rackB, score: scoreB }),
+    ],
+    players: NAMES,
+    game: o.game,
+  })
+}
+
+const tile = (row: number, col: number, letter: string) => ({ row, col, letter, isBlank: false })
+
+beforeEach(() => {
+  bookkeeping.calls = 0
+  bookkeeping.error = undefined
+})
+
+describe('a non-finishing move is ONE apply_scrabble_move call', () => {
+  it('a play commits the board, the bag, the turn and the mover state together and conserves the tiles', async () => {
+    const db = setup()
+    const before = totalTiles(db.session, db.states)
+
+    const result = await processScrabblePlay(db.supabase, 'G', 'A', [tile(7, 7, 'A'), tile(7, 8, 'T')])
+
+    expect(result).toEqual({})
+    expect(db.rpcCalls.map((c) => c.name)).toEqual(['apply_scrabble_move'])
+    expect(db.directWrites).toEqual([])
+    const call = db.rpcCalls[0].args
+    expect(call.p_expected_updated_at).toBe('u0')
+    // the next turn's clock is stamped by the database: it is never in the patch, and the call asks for it
+    expect(call.p_session_patch).not.toHaveProperty('turn_deadline_at')
+    expect(call.p_session_patch).not.toHaveProperty('turn_started_at')
+    expect(call.p_start_turn_clock).toBe(true)
+    expect(db.session.current_turn_index).toBe(1)
+    expect(db.session.phase).toBe('playing')
+    expect(db.states[0].rack).toHaveLength(7) // two played, two drawn
+    expect(db.states[0].score).toBeGreaterThan(10)
+    expect(db.states[1].rack).toEqual(['D', 'I', 'L', 'K', 'M', 'P', 'U'])
+    expect(totalTiles(db.session, db.states)).toBe(before)
+    expect(bookkeeping.calls).toBe(0)
+  })
+
+  it('an exchange commits the new bag and the new rack together and conserves the tiles', async () => {
+    const db = setup({ session: { bag: ['X', 'Y', 'Z', 'Q', 'J', 'V', 'W', 'B'] } })
+    const before = totalTiles(db.session, db.states)
+
+    const result = await processScrabbleExchange(db.supabase, 'G', 'A', [0, 1, 2])
+
+    expect(result).toEqual({})
+    expect(db.rpcCalls.map((c) => c.name)).toEqual(['apply_scrabble_move'])
+    expect(db.directWrites).toEqual([])
+    expect(db.session.consecutive_passes).toBe(1)
+    expect(db.session.current_turn_index).toBe(1)
+    expect(totalTiles(db.session, db.states)).toBe(before)
+    expect(db.states[0].rack).toHaveLength(7)
+  })
+
+  it('a pass advances the turn and counts the pass', async () => {
+    const db = setup()
+    expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({})
+    expect(db.rpcCalls.map((c) => c.name)).toEqual(['apply_scrabble_move'])
+    expect(db.session.consecutive_passes).toBe(1)
+    expect(db.session.current_turn_index).toBe(1)
+    expect(db.directWrites).toEqual([])
+  })
+
+  it('a move that lost the compare-and-swap writes nothing and is reported as skipped (409), never as success or an error', async () => {
+    const db = setup()
+    // another action claims the version between this request's read and its write
+    db.hooks.beforeRpc = () => {
+      db.session.updated_at = 'someone-else'
+    }
+    const stateBefore = JSON.stringify(db.states)
+
+    const result = await processScrabblePass(db.supabase, 'G', 'A')
+
+    expect(result).toEqual({ skipped: true })
+    expect(JSON.stringify(db.states)).toBe(stateBefore)
+    expect(db.session.consecutive_passes).toBe(0)
+  })
+
+  it('a database failure of the move is the generic internal error (500), not a lost claim', async () => {
+    const db = setup()
+    db.hooks.rpcError = 'connection reset'
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const result = await processScrabblePass(db.supabase, 'G', 'A')
+    spy.mockRestore()
+    expect(result).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+  })
+
+  it('a payload the database rejects is an internal error, not a lost claim', async () => {
+    const db = setup()
+    db.hooks.rpcResult = { status: 'invalid', reason: 'tiles' }
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const result = await processScrabblePass(db.supabase, 'G', 'A')
+    spy.mockRestore()
+    expect(result).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+  })
+
+  it('a game that is not active (Admin End) or was reopened to the lobby is a lost claim', async () => {
+    const ended = setup({ game: { status: 'finished' } })
+    expect(await processScrabblePass(ended.supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(ended.session.consecutive_passes).toBe(0)
+
+    const waiting = setup({ game: { status: 'waiting' } })
+    expect(await processScrabblePass(waiting.supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(waiting.session.consecutive_passes).toBe(0)
+  })
+
+  it('a failed state read is an error, never an empty game', async () => {
+    const db = setup()
+    const from = db.supabase.from
+    db.supabase.from = (t: string) =>
+      t === 'scrabble_player_state'
+        ? {
+            select: () => ({
+              eq: () => ({ order: () => Promise.resolve({ data: null, error: { message: 'boom' } }) }),
+            }),
+          }
+        : from(t)
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const result = await processScrabblePass(db.supabase, 'G', 'A')
+    spy.mockRestore()
+    expect(result).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+    expect(db.rpcCalls).toEqual([])
+  })
+
+  it('a seat that left (still in the state table but no longer in the rotation) is neither ranked nor written', async () => {
+    const db = setup({
+      session: { turn_order: ['A', 'B'], current_turn_index: 0, consecutive_passes: 3 },
+      states: [
+        scrabbleState('sa', 'A', 0, { rack: ['A'], score: 10 }),
+        scrabbleState('sb', 'B', 1, { rack: ['B'], score: 20 }),
+        // a leave shrank the rotation but has not deleted this row yet; its stale score is the highest
+        scrabbleState('sx', 'X', 2, { rack: ['Q'], score: 900 }),
+      ],
+    })
+    db.session.bag = []
+    await processScrabblePass(db.supabase, 'G', 'A') // passes 4 >= 2 seats * 2: the stalemate ends the round
+    const finish = db.rpcCalls.find((c) => c.name === 'finish_scrabble_session')
+    expect(finish).toBeDefined()
+    const writes = finish?.args.p_state_writes as { player_id: string }[]
+    expect(writes.map((w) => w.player_id).sort()).toEqual(['A', 'B'])
+    expect(db.session.winner_player_id).toBe('B')
+    expect(db.states[2].score).toBe(900)
+  })
+})
+
+describe('every way a round ends is ONE finish_scrabble_session call', () => {
+  it('going out finishes through the function: scores, mover rack, final phase and the games flip land together', async () => {
+    const db = setup({
+      session: { bag: [] },
+      racks: [['A', 'T'], ['Z']],
+      scores: [10, 20],
+    })
+
+    const result = await processScrabblePlay(db.supabase, 'G', 'A', [tile(7, 7, 'A'), tile(7, 8, 'T')])
+
+    expect(result).toEqual({})
+    expect(db.rpcCalls.map((c) => c.name)).toEqual(['finish_scrabble_session'])
+    expect(db.directWrites).toEqual([])
+    const call = db.rpcCalls[0].args
+    expect(call.p_expected_updated_at).toBe('u0')
+    // the final phase and the turn timing are the function's own: never in the patch
+    expect(call.p_session_patch).not.toHaveProperty('phase')
+    expect(call.p_session_patch).not.toHaveProperty('turn_deadline_at')
+    expect(db.session.phase).toBe('finished')
+    expect(db.game.status).toBe('finished')
+    expect(bookkeeping.calls).toBe(1) // the bookkeeping the marker owes runs once the finish flipped the game
+    // the mover went out: they collect the opponent's rack value, the opponent loses it (Z = 10)
+    const a = db.states[0]
+    const b = db.states[1]
+    expect(a.rack).toEqual([])
+    expect((a.score as number) - (b.score as number)).toBeGreaterThan(10)
+    expect(db.session.winner_player_id).toBe('A')
+  })
+
+  it('a stalemate (everyone passed twice around) finishes with the rack penalties applied', async () => {
+    const db = setup({ session: { bag: [], consecutive_passes: 3 }, racks: [['A'], ['Q']], scores: [10, 10] })
+    await processScrabblePass(db.supabase, 'G', 'A')
+    expect(db.rpcCalls.map((c) => c.name)).toEqual(['finish_scrabble_session'])
+    expect(db.session.phase).toBe('finished')
+    expect(db.states[0].score).toBe(9) // A = 1
+    expect(db.states[1].score).toBe(0) // Q = 10
+    expect(db.session.winner_player_id).toBe('A')
+  })
+
+  it('a tie has no winner', async () => {
+    const db = setup({ session: { bag: [], consecutive_passes: 3 }, racks: [[], []], scores: [10, 10] })
+    await processScrabblePass(db.supabase, 'G', 'A')
+    expect(db.session.is_tie).toBe(true)
+    expect(db.session.winner_player_id).toBeNull()
+  })
+
+  it('the chess-clock flag-out of the last clock finishes through the function with the flagged seat written in the same call', async () => {
+    const db = setup({
+      session: {
+        bag: [],
+        clock_mode: 'chess',
+        current_turn_index: 1,
+        turn_started_at: new Date(Date.now() - 60_000).toISOString(),
+      },
+      game: { scrabble_clock_mode: 'chess', scrabble_clock_seconds: 300 },
+      states: [
+        scrabbleState('sa', 'A', 0, { rack: [], score: 40, clock_ms_remaining: 0, timed_out: true }),
+        scrabbleState('sb', 'B', 1, { rack: [], score: 12, clock_ms_remaining: 2_000 }),
+      ],
+    })
+    await processScrabbleExpireTurn(db.supabase, 'G')
+    expect(db.rpcCalls.map((c) => c.name)).toEqual(['finish_scrabble_session'])
+    expect(db.states[1]).toMatchObject({ timed_out: true, clock_ms_remaining: 0 })
+    expect(db.session.winner_player_id).toBe('A')
+    expect(db.game.status).toBe('finished')
+  })
+
+  it('a finish that lost the claim to another action publishes nothing and is skipped', async () => {
+    const db = setup({ session: { bag: [], consecutive_passes: 3 }, racks: [['A'], ['Q']] })
+    db.hooks.beforeRpc = () => {
+      db.session.updated_at = 'someone-else'
+    }
+    const result = await processScrabblePass(db.supabase, 'G', 'A')
+    expect(result).toEqual({ skipped: true })
+    expect(db.session.phase).toBe('playing')
+    expect(db.game.status).toBe('active')
+    expect(bookkeeping.calls).toBe(0)
+  })
+
+  it('a bookkeeping failure after the flip is logged, not a failed finish', async () => {
+    const db = setup({ session: { bag: [], consecutive_passes: 3 }, racks: [['A'], ['Q']] })
+    bookkeeping.error = 'lease renewal failed'
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const result = await processScrabblePass(db.supabase, 'G', 'A')
+    expect(result).toEqual({})
+    expect(db.game.status).toBe('finished')
+    expect(spy).toHaveBeenCalled()
+    spy.mockRestore()
+  })
+
+  it('the tiles of the round are the same before and after a finish', async () => {
+    const db = setup({ session: { bag: [], consecutive_passes: 3 }, racks: [['A', 'B'], ['Q']] })
+    const before = totalTiles(db.session, db.states)
+    await processScrabblePass(db.supabase, 'G', 'A')
+    expect(totalTiles(db.session, db.states)).toBe(before)
+  })
+
+  it('with no seated player there is nothing to rank: an error, never a round published without a winner', async () => {
+    const db = setup({ session: { bag: [], consecutive_passes: 3, turn_order: ['A', 'B'] }, states: [] })
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const result = await processScrabblePass(db.supabase, 'G', 'A')
+    spy.mockRestore()
+    expect(result).toEqual({ error: INTERNAL_ERROR_MESSAGE })
+    expect(db.session.phase).toBe('playing')
+  })
+})
+
+describe('the timer expiry carries the identity it observed', () => {
+  const started = new Date(Date.now() - 2 * 3600 * 1000).toISOString()
+  const expiredGame = { status: 'active', session_started_at: started, game_duration_seconds: 1800, sessions_played: 2 }
+
+  it('an expired game is finished through the function bound to the round and the limit it was decided with', async () => {
+    const db = setup({ game: expiredGame })
+    const result = await finishExpiredScrabbleGame(db.supabase, { id: 'G', ...expiredGame } as never)
+    expect(result).toEqual({ finished: true })
+    expect(db.rpcCalls).toHaveLength(1)
+    expect(db.rpcCalls[0].args.p_round).toEqual({
+      session_started_at: started,
+      sessions_played: 2,
+      game_duration_seconds: 1800,
+    })
+    expect(db.session.phase).toBe('finished')
+    expect(db.session.status_message).toContain("Time's up!")
+    expect(db.game.status).toBe('finished')
+  })
+
+  it('a rematch after the snapshot is another round: nothing is finished (skipped), the new round is untouched', async () => {
+    const db = setup({ game: { ...expiredGame, sessions_played: 3 } })
+    const result = await finishExpiredScrabbleGame(db.supabase, { id: 'G', ...expiredGame } as never)
+    expect(result).toEqual({ finished: false })
+    expect(db.session.phase).toBe('playing')
+    expect(db.game.status).toBe('active')
+  })
+
+  it('an extension after the snapshot changed the limit: the expiry loses', async () => {
+    const db = setup({ game: { ...expiredGame, game_duration_seconds: 3600 } })
+    const result = await finishExpiredScrabbleGame(db.supabase, { id: 'G', ...expiredGame } as never)
+    expect(result).toEqual({ finished: false })
+    expect(db.session.phase).toBe('playing')
+  })
+
+  it('a play that moved the session first wins: the expiry is skipped and the round keeps running', async () => {
+    const db = setup({ game: expiredGame })
+    db.hooks.beforeRpc = () => {
+      db.session.updated_at = 'a-play-moved-it'
+    }
+    const result = await finishExpiredScrabbleGame(db.supabase, { id: 'G', ...expiredGame } as never)
+    expect(result).toEqual({ finished: false })
+    expect(db.session.phase).toBe('playing')
+    expect(db.game.status).toBe('active')
+  })
+
+  it('a round someone else already finished is not finished again: nothing is re-tallied', async () => {
+    const db = setup({ game: expiredGame, session: { phase: 'finished', status_message: 'result' } })
+    const result = await finishExpiredScrabbleGame(db.supabase, { id: 'G', ...expiredGame } as never)
+    expect(result).toEqual({ finished: true })
+    expect(db.session.status_message).toBe('result')
+    expect(db.states.map((s) => s.score)).toEqual([10, 20])
+    // only the games flip was completed
+    expect(db.game.status).toBe('finished')
+  })
+
+  it('a database failure is an error, not a skipped expiry', async () => {
+    const db = setup({ game: expiredGame })
+    db.hooks.rpcError = 'down'
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const result = await finishExpiredScrabbleGame(db.supabase, { id: 'G', ...expiredGame } as never)
+    spy.mockRestore()
+    expect(result).toEqual({ finished: false, error: INTERNAL_ERROR_MESSAGE })
+  })
+
+  it('a game that is not expired is not touched', async () => {
+    const db = setup({
+      game: { status: 'active', session_started_at: new Date().toISOString(), game_duration_seconds: 3600 },
+    })
+    const result = await finishExpiredScrabbleGame(db.supabase, {
+      id: 'G',
+      status: 'active',
+      session_started_at: new Date().toISOString(),
+      game_duration_seconds: 3600,
+    } as never)
+    expect(result).toEqual({ finished: false })
+    expect(db.rpcCalls).toEqual([])
+  })
+})
+
+describe('the host ending the game', () => {
+  it('tallies and finishes through the function, bound to the round the host was authorized against', async () => {
+    const db = setup({ game: { sessions_played: 4 } })
+    const result = await finishScrabbleGameEarly(db.supabase, 'G', {
+      sessionStartedAt: '2026-01-01T00:00:00.000Z',
+      sessionsPlayed: 4,
+    })
+    expect(result).toEqual({ error: null })
+    expect(db.rpcCalls.map((c) => c.name)).toEqual(['finish_scrabble_session'])
+    expect(db.rpcCalls[0].args.p_round).toEqual({ session_started_at: '2026-01-01T00:00:00.000Z', sessions_played: 4 })
+    expect(db.session.phase).toBe('finished')
+    expect(db.session.status_message).toContain('Host ended the game.')
+  })
+
+  it('a play that won the session race leaves the round running: skipped, so the route answers 409', async () => {
+    const db = setup()
+    db.hooks.beforeRpc = () => {
+      db.session.updated_at = 'a-play-moved-it'
+    }
+    const result = await finishScrabbleGameEarly(db.supabase, 'G')
+    expect(result).toEqual({ error: null, skipped: true })
+    expect(db.session.phase).toBe('playing')
+  })
+
+  it('a rematch started meanwhile is not read as "someone finished it"', async () => {
+    const db = setup({ game: { sessions_played: 5 } })
+    const result = await finishScrabbleGameEarly(db.supabase, 'G', {
+      sessionStartedAt: '2026-01-01T00:00:00.000Z',
+      sessionsPlayed: 4,
+    })
+    expect(result).toEqual({ error: null, skipped: true })
+    expect(db.session.phase).toBe('playing')
+  })
+
+  it('a finished round is not re-tallied; the games flip is completed', async () => {
+    const db = setup({ session: { phase: 'finished', status_message: 'result' } })
+    const result = await finishScrabbleGameEarly(db.supabase, 'G')
+    expect(result).toEqual({ error: null })
+    expect(db.session.status_message).toBe('result')
+    expect(db.game.status).toBe('finished')
+  })
+})
+
+describe('the turn expiry', () => {
+  it('an overdue standard turn is a pass through the move function', async () => {
+    const db = setup({ session: { turn_deadline_at: new Date(Date.now() - 1000).toISOString() } })
+    expect(await processScrabbleExpireTurn(db.supabase, 'G')).toEqual({})
+    expect(db.rpcCalls.map((c) => c.name)).toEqual(['apply_scrabble_move'])
+    expect(db.session.current_turn_index).toBe(1)
+  })
+
+  it('a turn that is not overdue is left alone', async () => {
+    const db = setup({ session: { turn_deadline_at: new Date(Date.now() + 60_000).toISOString() } })
+    expect(await processScrabbleExpireTurn(db.supabase, 'G')).toEqual({})
+    expect(db.rpcCalls).toEqual([])
+  })
+
+  it('an expiry that lost its claim to a move is skipped (409), not reported as an expiry that happened', async () => {
+    const db = setup({ session: { turn_deadline_at: new Date(Date.now() - 1000).toISOString() } })
+    db.hooks.beforeRpc = () => {
+      db.session.updated_at = 'a-play-moved-it'
+    }
+    expect(await processScrabbleExpireTurn(db.supabase, 'G')).toEqual({ skipped: true })
+    expect(db.session.current_turn_index).toBe(0)
+  })
+
+  it('an already finished round is a no-op', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    expect(await processScrabbleExpireTurn(db.supabase, 'G')).toEqual({})
+    expect(db.rpcCalls).toEqual([])
+  })
+})
