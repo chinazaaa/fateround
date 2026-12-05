@@ -2147,6 +2147,26 @@ async function finishRoomEndedByRemoval(gameId: string, gameType: string, finish
 }
 
 /**
+ * The seat delete COMMITTED but its reply was lost, and the seat is gone: if the delete trigger ended the room (the last nominee of a
+ * hostless room left), nobody holds the finish's identity and the leaver's token can no longer retry, so it is read back from the
+ * game row instead and the finish work runs bound to THAT finish (both the bookkeeping and the session-bound cleanup are idempotent,
+ * and bound to `finished_at`, so a finish whose work already ran loses nothing). Returns whether the room is ended that way.
+ */
+async function recoverRoomEndedByRemoval(gameId: string, gameType: string): Promise<boolean> {
+  const { data, error } = await getSupabaseAdmin()
+    .from('games')
+    .select('status, result_reason, finished_at')
+    .eq('id', gameId)
+    .maybeSingle()
+  if (error || !data || data.status !== 'finished' || data.result_reason !== 'host_ended' || !data.finished_at) {
+    if (error) console.error(`players: could not read the game to recover the finish work for ${gameId}`, error)
+    return false
+  }
+  await finishRoomEndedByRemoval(gameId, gameType, data.finished_at as string)
+  return true
+}
+
+/**
  * A host who leaves while nobody else is eligible ends the game BEFORE the removal, so the finished game keeps their
  * seat. `end_game_if_host_alone` reads the roster and finishes under FOR UPDATE on the game row (a join holds KEY SHARE
  * on it through its foreign key, so a joiner either is seen or waits), bound to the session the leave inspected, with
@@ -2231,31 +2251,6 @@ async function retainedLeaveResponse(gameId: string, playerId: string) {
     getSupabaseAdmin().from('mobile_push_tokens').delete().eq('game_id', gameId).eq('player_id', playerId),
   ]).catch(() => {})
   return NextResponse.json({ success: true, retained: true })
-}
-
-/**
- * A per-game engine's seat removal found the game finished and kept the seat. When that finish is the host-ended one the database
- * wrote for THIS leave (the host's seat was the leaver's and nobody else was eligible), it owes what any host-left finish owes: its
- * bookkeeping and the session-bound cleanup. A removal made without a host handoff (the host token) still owes them.
- */
-async function answerFinishedSeatRemoval(
-  ctx: LeaveContext,
-  removal: { hostEnded?: { finishedAt: string } },
-  game: { gameId: string; gameType: string | undefined; playerId: string }
-) {
-  if (removal.hostEnded) {
-    const handoff: HostHandoff = ctx.handoff ?? {
-      gameId: game.gameId,
-      gameType: game.gameType ?? '',
-      playerId: game.playerId,
-      hostUserId: null,
-      session: { startedAt: null, sessionsPlayed: null },
-    }
-    if (await completeHostEndedByRemoval(handoff, removal.hostEnded.finishedAt)) {
-      return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
-    }
-  }
-  return retainedLeaveResponse(game.gameId, game.playerId)
 }
 
 async function removePlayer(req: NextRequest, ctx: LeaveContext) {
@@ -2384,7 +2379,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       .eq('id', id)
       .maybeSingle()
     // Whether this seat is the host's cannot be told without this read, and every removal path below would delete it
-    // blind (a waiting Chess host's lobby fallback included, with nobody left to nominate): fail before deleting anything.
+    // blind (with nobody left to nominate): fail before deleting anything.
     if (gameRowError) {
       console.error('players: host state read failed before a leave', gameRowError)
       return NextResponse.json({ error: 'Could not read the game — try again' }, { status: 503 })
@@ -2525,7 +2520,11 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       // repairs it); still there: the removal error stands and the leave can be repeated; unreadable: neither can be claimed.
       if (!ctx.handoff) {
         const seatNow = await seatPresence(id, playerId)
-        if (seatNow === 'absent') return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
+        if (seatNow === 'absent') {
+          // The delete may have ended the room too (the last nominee left): its finish work is recovered from the committed finish.
+          if (await recoverRoomEndedByRemoval(id, gameType)) return NextResponse.json({ success: true, left: true })
+          return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
+        }
         if (seatNow === 'unknown') {
           return NextResponse.json(
             {
@@ -2539,7 +2538,13 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       return NextResponse.json({ error }, { status: 500 })
     }
 
-    if (roomEnded && !ctx.handoff) await finishRoomEndedByRemoval(id, gameType, roomEnded.finishedAt)
+    // The removal itself ended the room (the last nominee of a hostless room left): the finish's work is run here (or by the host
+    // settlement that follows), and no team is reconciled: the roster check would find an empty team on a finished room and write a
+    // forfeit winner over the host-ended finish.
+    if (roomEnded) {
+      if (!ctx.handoff) await finishRoomEndedByRemoval(id, gameType, roomEnded.finishedAt)
+      return NextResponse.json({ success: true })
+    }
 
     // Keep the round playable (or end it) when the departure breaks a team's roster.
     const { error: reconcileError, outcome } = await reconcileCodewordsTeamAfterRemoval(
@@ -2630,44 +2635,34 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
   }
 
   if (isChessGame(gameType)) {
-    const removal = await removeChessPlayer(getSupabaseAdmin(), id, playerId, player.name)
-    if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
-    // The game finished after this request read it (a normal finish, or this host's own ended room): the seat belongs to the result.
-    if (removal.gameFinished) return answerFinishedSeatRemoval(ctx, removal, { gameId: id, gameType, playerId })
+    const { error } = await removeChessPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    if (error) return NextResponse.json({ error }, { status: 500 })
     return NextResponse.json({ success: true })
   }
 
   if (isCheckersGame(gameType)) {
-    const removal = await removeCheckersPlayer(getSupabaseAdmin(), id, playerId, player.name)
-    if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
-    // The game finished after this request read it (a normal finish, or this host's own ended room): the seat belongs to the result.
-    if (removal.gameFinished) return answerFinishedSeatRemoval(ctx, removal, { gameId: id, gameType, playerId })
+    const { error } = await removeCheckersPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    if (error) return NextResponse.json({ error }, { status: 500 })
     return NextResponse.json({ success: true })
   }
 
   if (isDraughts10Game(gameType)) {
-    const removal = await removeDraughts10Player(getSupabaseAdmin(), id, playerId, player.name)
-    if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
-    // The game finished after this request read it (a normal finish, or this host's own ended room): the seat belongs to the result.
-    if (removal.gameFinished) return answerFinishedSeatRemoval(ctx, removal, { gameId: id, gameType, playerId })
+    const { error } = await removeDraughts10Player(getSupabaseAdmin(), id, playerId, player.name)
+    if (error) return NextResponse.json({ error }, { status: 500 })
     return NextResponse.json({ success: true })
   }
 
   if (isAyoGame(gameType)) {
-    const removal = await removeAyoPlayer(getSupabaseAdmin(), id, playerId, player.name)
-    if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
-    // The game finished after this request read it (a normal finish, or this host's own ended room): the seat belongs to the result.
-    if (removal.gameFinished) return answerFinishedSeatRemoval(ctx, removal, { gameId: id, gameType, playerId })
+    const { error } = await removeAyoPlayer(getSupabaseAdmin(), id, playerId, player.name)
+    if (error) return NextResponse.json({ error }, { status: 500 })
     return NextResponse.json({ success: true })
   }
 
   if (isTicTacToeGame(gameType)) {
     // Tic-Tac-Toe tables are RLS-locked to anon writes — remove via service role.
     // (Caller authority — host, or the player removing themselves — is enforced above.)
-    const removal = await removeTicTacToePlayer(getSupabaseAdmin(), id, playerId, player.name)
-    if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
-    // The game finished after this request read it (a normal finish, or this host's own ended room): the seat belongs to the result.
-    if (removal.gameFinished) return answerFinishedSeatRemoval(ctx, removal, { gameId: id, gameType, playerId })
+    const { error } = await removeTicTacToePlayer(getSupabaseAdmin(), id, playerId, player.name)
+    if (error) return NextResponse.json({ error }, { status: 500 })
     return NextResponse.json({ success: true })
   }
 
@@ -2743,8 +2738,12 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     return retainedLeaveResponse(id, playerId)
   }
 
-  // The delete trigger ended the room (the last nominee of a hostless room left): nothing else will run the finish's work.
-  if (removal.roomEnded && !ctx.handoff) await finishRoomEndedByRemoval(id, gameType, removal.roomEnded.finishedAt)
+  // The delete trigger ended the room (the last nominee of a hostless room left): nothing else will run the finish's work. When the reply
+  // of the delete was lost, the finish's identity is read back from the game row (the seat is confirmed gone).
+  if (!ctx.handoff) {
+    if (removal.roomEnded) await finishRoomEndedByRemoval(id, gameType, removal.roomEnded.finishedAt)
+    else if (removal.error) await recoverRoomEndedByRemoval(id, gameType)
+  }
 
   if (isSudokuGame(gameType)) {
     // The leaver may have been the last player still solving — with them gone,

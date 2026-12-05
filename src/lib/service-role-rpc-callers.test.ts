@@ -15,14 +15,13 @@ const ALLOWED: Record<string, Record<string, number>> = {
   settle_host_leave: { 'src/app/api/players/route.ts': 1 },
   end_game_if_host_alone: { 'src/app/api/players/route.ts': 1 },
   remove_player_if_game_open: { 'src/lib/codewords.ts': 1 },
-  delete_seat_if_game_open: { 'src/lib/seat-removal.ts': 1 },
   claim_host_transfer: { 'src/app/api/games/[code]/claim-host/route.ts': 1 },
 }
 
 /**
  * The number of `<expr>.rpc('fn', …)` call expressions per function name in `source`, found with the TypeScript parser, so formatting
  * does not matter (a comment or line break between the parts of the call is still one call; the text of a comment or a string that
- * merely contains `.rpc('fn')` is not a call) and an escaped literal (`'delete_seat_if_game_\u006fpen'`) counts under its DECODED
+ * merely contains `.rpc('fn')` is not a call) and an escaped literal (`'remove_player_if_game_\u006fpen'`) counts under its DECODED
  * name. Every file is parsed (no text prefilter: an escape hides the name from a text search), with the grammar its extension
  * selects (a `.ts` file must not be read as TSX: `<T>x` is a type assertion there). The name must be a string literal (a template
  * without substitutions counts).
@@ -35,7 +34,9 @@ const unwrap = (node: ts.Expression): ts.Expression => {
     ts.isNonNullExpression(n) ||
     ts.isAsExpression(n) ||
     ts.isTypeAssertionExpression(n) ||
-    ts.isSatisfiesExpression(n)
+    ts.isSatisfiesExpression(n) ||
+    // An instantiation expression (TS 4.7): `(client.rpc<T>)('f')` calls rpc with the literal name too.
+    ts.isExpressionWithTypeArguments(n)
   )
     n = n.expression
   return n
@@ -93,6 +94,9 @@ describe('the RPC call matcher', () => {
     `c.rpc(('f'), {})`,
     `(c.rpc)(('f'))`,
     `(c?.rpc)('f')`,
+    `(c.rpc<Args>)('f', {})`,
+    `(c.rpc<Args, Res>)?.('f')`,
+    `((c.rpc<Args>))('f')`,
     `c[('rpc')]('f')`,
   ])('counts %j as a call of f', (src) => {
     expect(countRpcCalls(src, 'f')).toBe(1)
@@ -108,7 +112,7 @@ describe('the RPC call matcher', () => {
     expect(countRpcCalls(src, 'f')).toBe(0)
   })
   it('counts an escaped literal under its decoded name', () => {
-    expect(countRpcCalls(`client.rpc('delete_seat_if_game_\\u006fpen', args)`, 'delete_seat_if_game_open')).toBe(1)
+    expect(countRpcCalls(`client.rpc('remove_player_if_game_\\u006fpen', args)`, 'remove_player_if_game_open')).toBe(1)
   })
   it('reads a .ts file as TypeScript, not TSX (a type assertion does not swallow the next call)', () => {
     const src = `const typed = <Client>client\ntyped.rpc('f')`

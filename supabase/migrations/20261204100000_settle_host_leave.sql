@@ -38,10 +38,13 @@
 -- every other game's side effects run inline in the caller, exactly as for any other finish. Writing the marker for
 -- games whose Play Again does not honour it would let the cron sweep run a finish's bookkeeping against a replayed game.
 --
--- LOCK ORDER (one rule for everything in this migration): the GAMES row first, then PLAYERS rows. Every function below that locks a
--- seat (settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open, delete_seat_if_game_open) and
--- the BEFORE DELETE trigger on players takes the games row before it touches any seat, and each statement locks at most ONE seat
--- besides the one being deleted: the nominee being checked, or the elected successor, chosen by the total order (joined_at, id).
+-- LOCK ORDER (one rule for the functions in this migration): the GAMES row first, then PLAYERS rows. Every function below that locks a
+-- seat (settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open) takes the games row before it
+-- touches any seat, and each statement locks at most ONE seat besides the one being deleted: the nominee being checked, or the elected
+-- successor, chosen by the total order (joined_at, id). The BEFORE DELETE trigger on players follows the same order only for a GUARDED
+-- delete (remove_player_if_game_open holds the games row before it deletes): a BARE `DELETE` of a seat already holds that seat's row lock
+-- when the trigger then asks for the games row (see the exception below), and the trigger's own later seat reads (the nominee, the
+-- successor) come after the games row either way.
 -- The locked row decides: the nominee / successor is read WITH the lock, and a locking read re-evaluates its filter on the row it
 -- waited for, so a seat that stopped being eligible while the lock was awaited is simply not returned.
 --   * A spectator / bot UPDATE of a seat takes NO games lock (and must not: PostgreSQL locks the row before a BEFORE ROW trigger
@@ -50,9 +53,9 @@
 --     commits first and is seen by the locking read. It can never be part of a wait cycle: it holds one lock and waits on none.
 --   * A BARE `DELETE` of a seat locks the seat first and then needs the games row (the trigger, ON DELETE SET NULL): against a
 --     transaction that holds the games row and wants that seat it is the one inversion left, and PostgreSQL aborts one of the two
---     (a transient, retryable error, never a wrong outcome). The open-game seat removals of Chess, Checkers, Draughts, Ayo and
---     Tic-Tac-Toe delete through delete_seat_if_game_open (games row first) so they are not exposed; every other bare delete (their
---     forfeits, Rummy, Whot, UNO, Ludo, Yahtzee, ...) still is.
+--     (a transient, retryable error, never a wrong outcome). Only remove_player_if_game_open (the generic and Codewords removals)
+--     deletes with the games row first; every other bare delete (the per-game engines' seat deletes, their forfeits, Rummy, Whot, UNO,
+--     Ludo, Yahtzee, ...) is exposed to it. The engines' open-game seat delete stays bare in this change (see the PR description).
 --   * A spectator PROMOTION (spectator := false) is an UPDATE of the seat like any other: it takes no games lock and is not guarded here
 --     (promotion into a room a host-leave finished is deferred, see the PR description).
 
@@ -71,7 +74,7 @@
 -- No UPDATE trigger maintains the nomination (that would take the games row after the seat row, the inverse of the lock order above).
 
 -- What this migration changes, for deployers:
---   * new functions: settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open, delete_seat_if_game_open,
+--   * new functions: settle_host_leave, end_game_if_host_alone, lock_host_successor, remove_player_if_game_open,
 --     claim_host_transfer, end_room_without_host (internal), and the trigger functions players_hand_over_pending_host_before_delete /
 --     players_require_unfinished_game;
 --   * a new column word_rush_sessions.leavers (empty until the Word Rush leave lands; the election functions already exclude it);
@@ -160,8 +163,8 @@ begin
           and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and players.id = any (s.leavers))
           -- Locked, like the election below: a concurrent spectator / bot update of the nominee waits until this
           -- transaction commits, so a nominee judged eligible here is still eligible when the settlement lands.
-          -- Lock order: games row, then the nominee. remove_player_if_game_open and delete_seat_if_game_open (the open-game seat
-          -- delete of the five engines listed on it) follow it. A bare DELETE of a seat locks the player first and then
+          -- Lock order: games row, then the nominee. remove_player_if_game_open (a GUARDED delete: the games row is held before the seat is
+          -- deleted) follows it. A BARE DELETE of a seat (the per-game engines' seat deletes among them) locks the player first and then
           -- needs this games row (the BEFORE DELETE trigger, ON DELETE SET NULL): such a delete of the nominee, racing this
           -- settlement, is the one inversion left, and PostgreSQL aborts one of the two (the settle call is retried by the app;
           -- a leave reports an error and is repeatable). The deletes outside this change that still delete bare (forfeits, Rummy, Whot, UNO, ...)
@@ -377,7 +380,8 @@ revoke execute on function public.end_room_without_host(text) from public, anon,
 
 -- The seat of the game's HOST or of its pending host NOMINEE is removed: whoever deletes it (leave, kick, per-engine helpers,
 -- cascades), the decision is made here, in the same statement as the removal, UNDER THE GAMES ROW LOCK (FOR NO KEY UPDATE, the
--- level every removal uses; lock order: games row, then players). Two removals that race each other (the host's seat and the
+-- level every removal uses; lock order: games row, then players for a guarded delete; a bare DELETE of the seat already holds that
+-- seat when this trigger asks for the games row, see the LOCK ORDER note at the top). Two removals that race each other (the host's seat and the
 -- nominee's) therefore serialise on that lock and the second one decides against what the first COMMITTED:
 --   * the NOMINEE leaves while the host is still seated: the nomination is simply cleared (nominating the host would open a
 --     transfer to the player who already is host). If the host is gone (or their own removal is the one that just committed),
@@ -388,7 +392,7 @@ revoke execute on function public.end_room_without_host(text) from public, anon,
 -- So a live room never outlives its host seat without a nominee, whatever happens to the caller's later settlement call (a lost
 -- response, a crash, three failed attempts): that call only releases the leaver's user linkage and runs the cleanup and bookkeeping
 -- of a finish. (A caller that wants the finished room to KEEP the host's seat finishes it first: end_game_if_host_alone,
--- remove_player_if_game_open, delete_seat_if_game_open.)
+-- remove_player_if_game_open.)
 -- Without the lock, a nominee removal could judge the host seated, the host's removal commit, and the nomination be cancelled
 -- anyway: a live game with no host and no nominee. The cheap unlocked screen only decides whether this seat matters at all; every
 -- decision below is taken after the lock, against the current row.
@@ -508,7 +512,7 @@ create trigger players_require_unfinished_game
   before insert on public.players
   for each row execute function public.players_require_unfinished_game();
 
--- Remove a player's seat only while the game is still open (the generic removal; the per-game engines that keep their own seat deletes are unchanged).
+-- Remove a player's seat only while the game is still open (the generic removal; the per-game engines keep their own, bare, seat deletes).
 -- The caller's own status read can be stale by the time it deletes (another request finishes the game in between), and
 -- deleting a seat of a FINISHED game erases that player's row from the result (the score tables cascade off it). The game
 -- row is locked FOR NO KEY UPDATE, which conflicts with the UPDATE that finishes a game AND serializes concurrent removals:
@@ -736,54 +740,3 @@ $$;
 
 revoke execute on function public.claim_host_transfer(text, uuid, text, integer) from public, anon, authenticated;
 grant execute on function public.claim_host_transfer(text, uuid, text, integer) to service_role;
-
-
--- The OPEN-GAME seat delete of the per-game engines that keep their own leave logic (Chess, Checkers, Draughts, Ayo, Tic-Tac-Toe):
--- ONE statement sequence under the games row lock (FOR UPDATE, lock order: games row, then the seat), so the engine's own earlier
--- read of the session or status cannot decide the delete.
---   * the game is FINISHED: the seat is KEPT ('game_finished'): a finish that committed between the engine's read and this delete owns
---     the result, and deleting the seat would erase the leaver's row and the score rows that cascade off it;
---   * the seat is the HOST's, the game is waiting or active and nobody else is eligible (the others switched to spectator after the
---     engine's and the route's checks): the room ends as a host-alone finish with the host's seat KEPT ('host_ended', with the finish's
---     finished_at), decided by this same locked check, never by a delete that the settlement would have to finish without the seat;
---   * otherwise the seat goes ('deleted'); the delete trigger hands the host seat or the nomination over under the same lock.
--- (The forfeit of a game in progress keeps its own, unchanged, seat delete: that surface is not part of this change.)
-create or replace function public.delete_seat_if_game_open(p_game_id text, p_player_id uuid)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public, pg_temp
-as $$
-declare
-  v_game public.games%rowtype;
-  v_deleted integer;
-  v_now timestamptz;
-begin
-  if p_game_id is null or p_player_id is null then
-    raise exception 'delete_seat_if_game_open: game id and player id are required';
-  end if;
-  -- FOR UPDATE (not NO KEY UPDATE): a host leave below may finish the game, and a join only takes KEY SHARE on the games row, so it
-  -- could otherwise commit between the successor check and the finish and leave an eligible player in a finished game.
-  select * into v_game from public.games where id = upper(p_game_id) for update;
-  if not found then
-    return jsonb_build_object('status', 'game_missing');
-  end if;
-  if v_game.status = 'finished' then
-    return jsonb_build_object('status', 'game_finished');
-  end if;
-  if v_game.status in ('waiting', 'active') and v_game.host_player_id = p_player_id
-     and public.lock_host_successor(v_game.id, p_player_id) is null then
-    v_now := clock_timestamp();
-    update public.games
-      set status = 'finished', finished_at = v_now, result_reason = 'host_ended', pending_host_player_id = null
-      where id = v_game.id;
-    return jsonb_build_object('status', 'host_ended', 'finished_at', v_now);
-  end if;
-  delete from public.players where id = p_player_id and game_id = v_game.id;
-  get diagnostics v_deleted = row_count;
-  return jsonb_build_object('status', 'deleted', 'deleted', v_deleted);
-end;
-$$;
-
-revoke execute on function public.delete_seat_if_game_open(text, uuid) from public, anon, authenticated;
-grant execute on function public.delete_seat_if_game_open(text, uuid) to service_role;

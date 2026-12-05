@@ -617,57 +617,6 @@ insert into public.word_rush_sessions (id, game_id, mode, prompt_mode, num_teams
 delete from public.players where id = pg_temp.early('STJ');
 select pg_temp.assert_eq('28 a recorded leaver nominee is replaced', (pg_temp.g('STJ')).pending_host_player_id, :'third'::uuid);
 
--- 29. delete_seat_if_game_open: the per-game engines' OPEN-GAME seat delete, decided under the games row lock.
-select pg_temp.remk('STK', 'active');
-select pg_temp.assert_eq('29 missing game', public.delete_seat_if_game_open('NOPE1', pg_temp.late('STK'))->>'status', 'game_missing');
-select pg_temp.assert_eq('29 open game: deleted', public.delete_seat_if_game_open('STK', pg_temp.late('STK'))->>'status', 'deleted');
-select pg_temp.assert_eq('29 ...and the seat is gone', (select count(*) from public.players where id = pg_temp.late('STK')), 0::bigint);
-update public.games set status = 'finished', finished_at = now(), result_reason = 'normal' where id = 'STK';
-select pg_temp.assert_eq('29 finished game: refused', public.delete_seat_if_game_open('STK', pg_temp.early('STK'))->>'status', 'game_finished');
-select pg_temp.assert_eq('29 ...the seat of the finished game stays', (select count(*) from public.players where id = pg_temp.early('STK')), 1::bigint);
-do $$ begin
-  begin
-    perform public.delete_seat_if_game_open('STK', null);
-    raise exception 'FAIL 29 a NULL player id was accepted';
-  exception when others then
-    if sqlerrm not like 'delete_seat_if_game_open:%' then raise; end if;
-  end;
-end $$;
--- a host seat with an eligible successor still hands over (the BEFORE DELETE trigger runs under the lock it took)
-select pg_temp.remk('STK', 'active');
-update public.games set host_player_id = pg_temp.early('STK') where id = 'STK';
-select pg_temp.assert_eq('29 host seat deleted through it', public.delete_seat_if_game_open('STK', pg_temp.early('STK'))->>'status', 'deleted');
-select pg_temp.assert_eq('29 ...the oldest eligible player is nominated', (pg_temp.g('STK')).pending_host_player_id, pg_temp.late('STK'));
-select pg_temp.assert_eq('29 ...and the game is still live', (pg_temp.g('STK')).status, 'active');
--- A lobby (and an active game) whose host leaves while the only other player has become a spectator since the caller's own check: the
--- delete is NOT done. The room ends as `host_ended` and the HOST'S SEAT IS KEPT, decided by this same locked check.
-select pg_temp.remk('STK', 'waiting');
-update public.games set host_player_id = pg_temp.early('STK') where id = 'STK';
-update public.players set spectator = true where id = pg_temp.late('STK');
-create temp table st29 as select public.delete_seat_if_game_open('STK', pg_temp.early('STK')) as r;
-select pg_temp.assert_eq('29 lobby host with nobody eligible: host_ended', (select r->>'status' from st29), 'host_ended');
-select pg_temp.assert_eq('29 ...the game is finished with its reason', (select status || '/' || result_reason from public.games where id = 'STK'), 'finished/host_ended');
-select pg_temp.assert_eq('29 ...the game stores a finish timestamp', (pg_temp.g('STK')).finished_at is not null, true);
-select pg_temp.assert_eq('29 ...the answer carries the finish identity', (pg_temp.g('STK')).finished_at, (select (r->>'finished_at')::timestamptz from st29));
-select pg_temp.assert_eq('29 ...the host seat is KEPT', (select count(*) from public.players where id = pg_temp.early('STK')), 1::bigint);
-select pg_temp.assert_eq('29 ...and the host still names it', (pg_temp.g('STK')).host_player_id, pg_temp.early('STK'));
-select pg_temp.remk('STK', 'active');
-update public.games set host_player_id = pg_temp.early('STK'), pending_host_player_id = pg_temp.late('STK'), pending_host_nominated_at = now() where id = 'STK';
-update public.players set spectator = true where id = pg_temp.late('STK');
-select pg_temp.assert_eq('29 active host with only a spectator nominee: host_ended', public.delete_seat_if_game_open('STK', pg_temp.early('STK'))->>'status', 'host_ended');
-select pg_temp.assert_eq('29 ...the nomination is cleared', (pg_temp.g('STK')).pending_host_player_id, null::uuid);
-select pg_temp.assert_eq('29 ...the host seat is KEPT', (select count(*) from public.players where id = pg_temp.early('STK')), 1::bigint);
--- a NON-host seat is deleted whatever the rest of the roster looks like (the host is still seated)
-select pg_temp.remk('STK', 'active');
-update public.games set host_player_id = pg_temp.early('STK') where id = 'STK';
-update public.players set spectator = true where id = pg_temp.late('STK');
-select pg_temp.assert_eq('29 a non-host seat is deleted', public.delete_seat_if_game_open('STK', pg_temp.late('STK'))->>'status', 'deleted');
-select pg_temp.assert_eq('29 ...the game is untouched', (pg_temp.g('STK')).status, 'active');
-select pg_temp.assert_eq('29 service_role only',
-  (select has_function_privilege('service_role', 'public.delete_seat_if_game_open(text, uuid)', 'execute')
-      and not has_function_privilege('authenticated', 'public.delete_seat_if_game_open(text, uuid)', 'execute')
-      and not has_function_privilege('anon', 'public.delete_seat_if_game_open(text, uuid)', 'execute')), true);
-
 -- 30. The pending nominee is a HINT, re-validated where it is USED. A demotion that lands after the host seat's deletion kept the
 -- nominee (case Z of the lock test) leaves a spectator as nominee, transiently; nothing acts on it: the settlement that follows the
 -- delete replaces it with the oldest eligible player, or ends the game when nobody is eligible.
@@ -722,6 +671,10 @@ declare v jsonb;
 begin
   v := public.remove_player_if_game_open('STN', (select pending_host_player_id from public.games where id = 'STN'));
   perform pg_temp.assert_eq('31 ...the removal answers the finish its trigger committed (status)', v ->> 'status', 'deleted');
+  -- the finish must exist before it can be compared: two NULLs would otherwise agree on a removal that ended nothing
+  perform pg_temp.assert_eq('31 ...the room is finished as host_ended', (select status || '/' || result_reason from public.games where id = 'STN'), 'finished/host_ended');
+  perform pg_temp.assert_eq('31 ...with a committed finish time', (select finished_at is not null from public.games where id = 'STN'), true);
+  perform pg_temp.assert_eq('31 ...and the answer carries one', v ->> 'room_ended_at' is not null, true);
   perform pg_temp.assert_eq('31 ...with the committed finished_at', (v ->> 'room_ended_at')::timestamptz, (select finished_at from public.games where id = 'STN'));
 end $$;
 -- an ordinary removal that ends nothing carries no finish

@@ -770,6 +770,12 @@ export async function removePlayerIfGameOpen(
   // The seat was renamed after the caller read its name: nothing was deleted; the leave can simply be repeated.
   if (status === 'seat_renamed') return { error: SEAT_RENAMED_MESSAGE, gameFinished: false, seatRenamed: true }
   if (status === 'session_changed') return { error: null, gameFinished: false, sessionChanged: true }
+  // A host leave whose generation is not the one the finished game belongs to (a Play Again opened and finished another since): the
+  // finish is another session's, so nothing of it is retained or cleaned by this stale leave (it would unsubscribe the seat from the
+  // new game): the caller retries against the current one.
+  if (status === 'game_finished' && hostLeave && answer?.generation_matches === false) {
+    return { error: null, gameFinished: false, sessionChanged: true }
+  }
   return {
     error: null,
     // `host_ended`: the game was finished instead of removing the host's seat, so nothing was deleted either.

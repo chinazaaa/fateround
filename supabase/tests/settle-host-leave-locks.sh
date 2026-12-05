@@ -47,9 +47,9 @@
 # that player that is in flight makes the leave WAIT, and the leave then sees nobody eligible and ends the game with the host's
 # seat intact (instead of deleting the seat and finishing without it afterwards).
 #
-# Case V (the same through the per-game engines' open-game seat delete, a LOBBY host leave): delete_seat_if_game_open locks the games row and
-# then the successor, so a spectate update of the only other player that is in flight makes it WAIT, and it then ends the room with
-# `host_ended` and the host's seat KEPT, instead of deleting the host seat from a room that the settlement would then finish without it.
+# Case V (the same for a LOBBY host leave): remove_player_if_game_open(p_host_leave) locks the games row and then the successor, so a
+# spectate update of the only other player that is in flight makes it WAIT, and it then ends the room with `host_ended` and the host's
+# seat KEPT, instead of deleting the host seat from a room that the settlement would then finish without it.
 #
 # Case T (the HOST's seat removal in flight vs the NOMINEE's removal): the nominee's delete waits for the host's and, once it has
 # committed, decides against that: the nomination is not just cancelled (the host looked seated before the commit) but moves to the
@@ -63,7 +63,7 @@
 #
 # Case X (lock order: games row first, everywhere): a HOST LEAVE and the delete of the NOMINEE'S seat are both queued on the games
 # row (held by a third session) with the nominee the oldest eligible successor, the host leave first. The nominee's seat goes through
-# delete_seat_if_game_open (the per-game engines' delete), which takes the games row BEFORE the seat, so it queues behind the host
+# remove_player_if_game_open (a GUARDED delete), which takes the games row BEFORE the seat, so it queues behind the host
 # leave without holding the seat; the host leave then locks its successor (that same nominee) and neither waits for the other. A bare
 # DELETE of the nominee would hold the seat first and wait for the games row: PostgreSQL would abort one of the two as a deadlock.
 # Both complete, the host's seat and the nominee's are gone, and the room is left with the third player as the nominee.
@@ -87,9 +87,17 @@ DB="${DB:-postgresql://postgres:postgres@127.0.0.1:54322/postgres}"
 psqlq() { psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
 # A worker session: its name is set IN the session (not through PGAPPNAME, which an application_name in $DB would override), so the
 # waits and the exit cleanup that find it by name keep working with any connection string. The extra -c runs first, before any lock.
+# Every worker except the gate holder has a statement deadline (WORKER_TIMEOUT_S, longer than the longest expected wait for the gate, which
+# the test itself opens): a worker that meets ANOTHER lock after the gate opens (the successor lock, then a seat lock) would otherwise make
+# `reap` wait forever and the fixtures would never be cleaned. A timed-out worker exits non-zero and `reap` reports its status.
+WORKER_TIMEOUT_S="${WORKER_TIMEOUT_S:-60}"
 worker() { # name, then psql arguments
   local name="$1"; shift
-  psql "$DB" -c "set application_name = '$APP-$name'" "$@"
+  if [ "$name" = "gate" ]; then
+    psql "$DB" -c "set application_name = '$APP-$name'" "$@"
+  else
+    psql "$DB" -c "set application_name = '$APP-$name'" -c "set statement_timeout = '${WORKER_TIMEOUT_S}s'" "$@"
+  fi
 }
 
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
@@ -121,7 +129,9 @@ wait_for() { # description, sql returning t when satisfied
 }
 # Wait for a worker process and require it to have exited cleanly.
 reap() { # pid, description
-  if ! wait "$1"; then fail "worker failed: $2"; fi
+  local status=0
+  wait "$1" || status=$?
+  if [ "$status" -ne 0 ]; then fail "worker failed (exit status $status; a statement deadline of ${WORKER_TIMEOUT_S}s means it never got its lock): $2"; fi
 }
 
 # The gate: held by a separate session for the whole case; a session that wants to keep its locks open does so by
@@ -390,7 +400,7 @@ reap "$HL_PID" "host leave (case S)"
 [ "$(tr -d '[:space:]' <"$OUT_S")" = "host_ended" ] || fail "case S: expected host_ended (nobody eligible once the spectate committed), got '$(cat "$OUT_S")'"
 [ "$(psqlq -c "select count(*) from public.players where id = '$SHOST'")" = "1" ] || fail "case S: the host's seat was deleted"
 
-# ---- Case V: the lobby host leaves through delete_seat_if_game_open while the only other player sits out ----------------------
+# ---- Case V: the lobby host leaves through remove_player_if_game_open while the only other player sits out ----------------------
 psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('$GV', 'lock test V', 'tok-$RUN-v', 'chess', 'waiting');
 insert into public.players (id, game_id, name, joined_at) values ('$VHOST', '$GV', 'Host', now() - interval '2 minutes'), ('$VSUCC', '$GV', 'Succ', now() - interval '1 minute');
@@ -405,7 +415,7 @@ worker "vspec" -v ON_ERROR_STOP=1 -X -q -c "
 VSPEC_PID=$!
 wait_for "the spectate holds its uncommitted update (case V)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-vspec' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT_V="$OUT_DIR/out_v"
-worker "vleave" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.delete_seat_if_game_open('$GV', '$VHOST')->>'status'" >"$OUT_V" 2>&1 &
+worker "vleave" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GV', '$VHOST', p_host_leave => true, p_sessions_played => (select sessions_played from public.games where id = '$GV'))->>'status'" >"$OUT_V" 2>&1 &
 VLEAVE_PID=$!
 wait_blocked "the lobby host's seat delete waits for the successor's spectate update (the successor lock)" vleave vspec
 open_gate
@@ -475,7 +485,7 @@ OUT_XH="$OUT_DIR/out_xh"; OUT_XN="$OUT_DIR/out_xn"
 worker "xleave" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GX', '$XH', p_host_leave => true, p_sessions_played => (select sessions_played from public.games where id = '$GX'))->>'status'" >"$OUT_XH" 2>&1 &
 XLEAVE_PID=$!
 wait_blocked "the host leave waits for the games row (case X)" xleave holdx
-worker "xdel" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.delete_seat_if_game_open('$GX', '$XN')->>'status'" >"$OUT_XN" 2>&1 &
+worker "xdel" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.remove_player_if_game_open('$GX', '$XN')->>'status'" >"$OUT_XN" 2>&1 &
 XDEL_PID=$!
 wait_blocked "the nominee's seat delete queues behind the host leave on the games row, holding no seat lock (case X)" xdel xleave
 open_gate
