@@ -133,6 +133,8 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
     sessionRef.current = merged
     return prev != null
   }, [])
+  // The effective Team-Up rule (off in No Mercy), computed once so the hooks below depend on the Boolean, not on `game`.
+  const teamModeEnabled = unoTeamModeEnabled(game)
   const applyHandRow = useCallback(
     (row: Record<string, unknown>): boolean => {
       const next = row as unknown as UnoPlayerHand
@@ -142,8 +144,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
       // common path, not an edge case. Re-fetch through the authorized route instead. Team-Up
       // partner too — the host is allowed to see that hand, and it would blank the same way.
       const hostId = hostPlayerIdRef.current
-      const mateId =
-        unoTeamModeEnabled(game) && hostId ? unoTeammateId(sessionRef.current?.turn_order ?? [], hostId) : null
+      const mateId = teamModeEnabled && hostId ? unoTeammateId(sessionRef.current?.turn_order ?? [], hostId) : null
       const isHostOrMate = !!hostId && (next.player_id === hostId || next.player_id === mateId)
       if (isHostOrMate && !Array.isArray(next.cards)) {
         void fetchUnoHands(gameCode, {
@@ -169,7 +170,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
       setHands((prev) => mergeHandRow(prev, next))
       return pushedCardCount(next) !== null
     },
-    [gameCode, hostToken, game?.uno_team_mode, game?.uno_mode]
+    [gameCode, hostToken, teamModeEnabled]
   )
 
   const connected = useGameTableSync(
@@ -326,7 +327,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   }
 
   const cfg = gameTypeConfig('uno')
-  const teamMode = unoTeamModeEnabled(game)
+  const teamMode = teamModeEnabled
   const seatedCount = players.filter((p) => p.spectator !== true).length
   // Team-Up needs exactly 4 (2v2); classic UNO needs the usual minimum.
   const canStart = teamMode ? seatedCount === UNO_TEAM_PLAYERS : seatedCount >= UNO_MIN_PLAYERS
@@ -348,7 +349,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
 
   // Team-Up: the host (when playing) sees their teammate's hand read-only.
   const partner = useMemo(() => {
-    if (!unoTeamModeEnabled(game) || !session || !hostPlayerId || !hostPlays) return null
+    if (!teamModeEnabled || !session || !hostPlayerId || !hostPlays) return null
     const mateId = unoTeammateId(session.turn_order ?? [], hostPlayerId)
     if (!mateId) return null
     // A teammate who left mid-round is no longer a partner (their seat stays for parity).
@@ -356,7 +357,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
     const mateCards = hands.find((h) => h.player_id === mateId)?.cards ?? []
     const mateName = players.find((p) => p.id === mateId)?.name ?? 'Partner'
     return { id: mateId, name: mateName, cards: mateCards }
-  }, [game?.uno_team_mode, game?.uno_mode, session, hostPlayerId, hostPlays, hands, players])
+  }, [teamModeEnabled, session, hostPlayerId, hostPlays, hands, players])
 
   // Team-Up quick messages — a host who plays inside a team gets the same
   // partner-private emote channel as a regular player.

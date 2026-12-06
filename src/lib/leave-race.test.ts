@@ -2471,3 +2471,174 @@ describe('the apply_uno_move fake mirrors the next-seat-has-hand rule', () => {
     expect((await move(u, { uno_called: true }, [{ player_id: 'A', stats: {} }])).data).toEqual({ status: 'applied' })
   })
 })
+
+// Review thread audit (routes may report success after a lost claim): EVERY UNO processor, in every branch family that
+// writes, answers `{ skipped: true }` (the route answers 409 and sends no notification) when its claim is lost, and never `{}`
+// (success) and never an error. A lost claim writes only the lost RPC (no direct write, no stats).
+describe('every UNO processor reports a lost claim as skipped, never as success', () => {
+  const drawPile = () => Array.from({ length: 12 }, (_, i) => num(`p${i}`, 'green', (i % 9) + 1))
+  const base = (extra: Record<string, unknown> = {}, session: Record<string, unknown> = {}) => {
+    const t = going(extra)
+    Object.assign(t.uno_sessions[0], { draw_pile: drawPile(), discard_pile: [], ...session })
+    return t
+  }
+  type Result = { error?: string; skipped?: boolean }
+  const cases: [string, () => Tables, (db: ReturnType<typeof makeDb>) => Promise<Result>][] = [
+    [
+      'play (the round goes on)',
+      () => {
+        const t = base()
+        t.uno_player_hands[0].cards = [num('A1', 'red', 5), num('A2', 'blue', 7)]
+        return t
+      },
+      (db) => processUnoPlay(db.supabase, 'G', 'A', 'A1'),
+    ],
+    ['play (the last card)', () => base(), (db) => processUnoPlay(db.supabase, 'G', 'A', 'A1')],
+    [
+      'play (a Draw Two with a draw penalty landing on the next seat)',
+      () => {
+        const t = base()
+        t.uno_player_hands[0].cards = [{ ...num('A1', 'red', 0), kind: 'draw2' }, num('A2', 'blue', 7)]
+        return t
+      },
+      (db) => processUnoPlay(db.supabase, 'G', 'A', 'A1'),
+    ],
+    [
+      'jump-in',
+      () => {
+        const t = base({ uno_jump_in: true })
+        t.uno_player_hands[1].cards = [num('B1', 'red', 3), num('B2', 'blue', 7)]
+        return t
+      },
+      (db) => processUnoJumpIn(db.supabase, 'G', 'B', 'B1'),
+    ],
+    [
+      'play-multi',
+      () => {
+        const t = base({ uno_multi_play_mode: 'same_number' })
+        t.uno_player_hands[0].cards = [num('A1', 'red', 5), num('A2', 'blue', 5), num('A3', 'blue', 7)]
+        return t
+      },
+      (db) => processUnoPlayMulti(db.supabase, 'G', 'A', ['A1', 'A2']),
+    ],
+    ['draw', () => base(), (db) => processUnoDraw(db.supabase, 'G', 'A')],
+    ['pass', () => base({}, { drawn_card_id: 'A1' }), (db) => processUnoPass(db.supabase, 'G', 'A')],
+    [
+      'challenge',
+      () =>
+        base(
+          { uno_wd4_challenge: true, uno_stacking: false },
+          {
+            phase: 'challenge_window',
+            current_turn_index: 1,
+            wd4_player_id: 'A',
+            challenge_prev_color: 'red',
+            draw_penalty: 4,
+            top_card: num('top', 'red', 3),
+          }
+        ),
+      (db) => processUnoChallenge(db.supabase, 'G', 'B', true),
+    ],
+    [
+      'choose (Wild colour)',
+      () => base({}, { phase: 'choose_color', pending_wild: 'wild', draw_penalty: 0 }),
+      (db) => processUnoChoose(db.supabase, 'G', 'A', 'blue'),
+    ],
+    [
+      'choose (Colour Roulette)',
+      () =>
+        base({ uno_mode: 'no_mercy' }, { phase: 'choose_color', pending_wild: 'wild_color_roulette', draw_penalty: 0 }),
+      (db) => processUnoChoose(db.supabase, 'G', 'A', 'blue'),
+    ],
+    [
+      'choose (Draw Six, No Mercy)',
+      () => base({ uno_mode: 'no_mercy' }, { phase: 'choose_color', pending_wild: 'draw6', draw_penalty: 0 }),
+      (db) => processUnoChoose(db.supabase, 'G', 'A', 'blue'),
+    ],
+    [
+      'choose (Wild Draw Four challenge window)',
+      () =>
+        base(
+          { uno_wd4_challenge: true, uno_stacking: false },
+          { phase: 'choose_color', pending_wild: 'wild_draw4', draw_penalty: 0 }
+        ),
+      (db) => processUnoChoose(db.supabase, 'G', 'A', 'blue'),
+    ],
+    ['swap', () => base({}, { phase: 'swap_target' }), (db) => processUnoSwap(db.supabase, 'G', 'A', 'B')],
+    ['call-uno', () => base({}, { uno_pending_player: 'A' }), (db) => processUnoCall(db.supabase, 'G', 'A')],
+    [
+      'team-leave (continue)',
+      () => base({ uno_team_mode: true }, { phase: 'team_leave_decision', team_decider_id: 'A' }),
+      (db) => processUnoTeamLeaveDecision(db.supabase, 'G', 'A', 'continue'),
+    ],
+    [
+      'team-leave (forfeit)',
+      () => base({ uno_team_mode: true }, { phase: 'team_leave_decision', team_decider_id: 'A' }),
+      (db) => processUnoTeamLeaveDecision(db.supabase, 'G', 'A', 'forfeit'),
+    ],
+    [
+      'expire-turn (a due turn)',
+      () => base({}, { turn_deadline_at: '2020-01-01T00:00:00.000Z' }),
+      (db) => processUnoExpireTurn(db.supabase, 'G'),
+    ],
+    [
+      'expire-turn (nobody left to move)',
+      () => {
+        const t = base({}, { turn_deadline_at: '2020-01-01T00:00:00.000Z' })
+        for (const h of t.uno_player_hands) h.cards = []
+        return t
+      },
+      (db) => processUnoExpireTurn(db.supabase, 'G'),
+    ],
+  ]
+
+  it.each(cases)('%s', async (_name, world, act) => {
+    const t = world()
+    const db = lostClaim(t)
+    const rec = recordWrites(db)
+    const result = await act(db)
+    expect(result.error).toBeUndefined()
+    expect(result.skipped).toBe(true)
+    expect(result).not.toEqual({})
+    // a lost claim writes only the (lost) RPC: no direct write, no stats, no flip
+    expect(rec.mutations).toEqual([])
+    expect(t.games[0].status).toBe('active')
+    expect(t.uno_sessions[0].phase).not.toBe('finished')
+  })
+
+  it('the table covers every action processor the routes call', () => {
+    const covered = cases.map(([name]) => name.split(' ')[0])
+    for (const route of [
+      'play',
+      'jump-in',
+      'play-multi',
+      'draw',
+      'pass',
+      'challenge',
+      'choose',
+      'swap',
+      'call-uno',
+      'team-leave',
+      'expire-turn',
+    ]) {
+      expect(covered).toContain(route)
+    }
+  })
+
+  it('the game timer finish (expire-uno) that loses its claim is a lost finish, never a won one', async () => {
+    const t = base()
+    Object.assign(t.games[0], { game_duration_seconds: 60, session_started_at: '2020-01-01T00:00:00.000Z' })
+    const db = lostClaim(t)
+    const result = await finishExpiredUnoGame(db.supabase, {
+      id: 'G',
+      status: 'active',
+      session_started_at: '2020-01-01T00:00:00.000Z',
+      game_duration_seconds: 60,
+      uno_team_mode: false,
+      sessions_played: 1,
+    } as never)
+    expect(result.error).toBeUndefined()
+    expect(result.won).toBe(false)
+    expect(t.games[0].status).toBe('active')
+  })
+})

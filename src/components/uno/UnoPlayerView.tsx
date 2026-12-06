@@ -171,6 +171,8 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     sessionRef.current = merged
     return prev != null
   }, [])
+  // The effective Team-Up rule (off in No Mercy), computed once so the hooks below depend on the Boolean, not on `game`.
+  const teamModeEnabled = unoTeamModeEnabled(game)
   const applyHandRow = useCallback(
     (row: Record<string, unknown>): boolean => {
       const next = row as unknown as UnoPlayerHand
@@ -182,7 +184,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // either our own or our teammate's redacted row, re-fetch through the authorized route
       // instead of applying the payload.
       const teammateId =
-        unoTeamModeEnabled(game) && myPlayerId ? unoTeammateId(sessionRef.current?.turn_order ?? [], myPlayerId) : null
+        teamModeEnabled && myPlayerId ? unoTeammateId(sessionRef.current?.turn_order ?? [], myPlayerId) : null
       const isSelfOrTeammate = next.player_id === myPlayerId || next.player_id === teammateId
       if (isSelfOrTeammate && myPlayerId && !Array.isArray(next.cards)) {
         void fetchUnoHands(gameCode, {
@@ -200,7 +202,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // is disabled while realtime is connected), so "UNO!" would never show.
       return pushedCardCount(next) !== null
     },
-    [gameCode, myPlayerId, game?.uno_team_mode, game?.uno_mode]
+    [gameCode, myPlayerId, teamModeEnabled]
   )
 
   const connected = useGameTableSync(
@@ -352,7 +354,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
 
   // Team-Up: your teammate's hand is visible to you (read-only), never to opponents.
   const partner = useMemo(() => {
-    if (!unoTeamModeEnabled(game) || !session || !myPlayerId || isWatching) return null
+    if (!teamModeEnabled || !session || !myPlayerId || isWatching) return null
     const mateId = unoTeammateId(session.turn_order ?? [], myPlayerId)
     if (!mateId) return null
     // A teammate who left mid-round is no longer a partner (their seat stays for parity).
@@ -360,7 +362,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     const mateCards = hands.find((h) => h.player_id === mateId)?.cards ?? []
     const mateName = players.find((p) => p.id === mateId)?.name ?? 'Partner'
     return { id: mateId, name: mateName, cards: mateCards }
-  }, [game?.uno_team_mode, game?.uno_mode, session, myPlayerId, isWatching, hands, players])
+  }, [teamModeEnabled, session, myPlayerId, isWatching, hands, players])
 
   // Team-Up quick messages — a partner-private "emote" channel (colours / values /
   // actions). Ephemeral broadcast, only active while a live partner exists.
