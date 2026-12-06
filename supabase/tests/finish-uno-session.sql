@@ -726,6 +726,31 @@ begin
     '{"status_message":"x"}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(961), 'cards', '[]'::jsonb)))->>'reason', 'turn_seat_without_hand');
 end $$;
 
+-- 6ar. A move cannot give the turn to a seat the same move eliminates (the seat still holds cards, so the hand check alone passes): the
+-- patch is refused whether it moves the turn onto the eliminated seat or eliminates the seat the turn already stays on; a move that
+-- eliminates ANOTHER seat is applied, and the standalone UNO call (turn, phase and elimination list untouched) is not affected.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXE1', 60, false);
+  v_out jsonb;
+begin
+  v_out := public.apply_uno_move('GXE1', v_v,
+    jsonb_build_object('current_turn_index', 1, 'eliminated_player_ids', jsonb_build_array(pg_temp.pid(602)::text)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6ar the turn moved onto a seat eliminated by the same move', v_out->>'reason', 'turn_seat_eliminated');
+  perform pg_temp.assert_eq('6ar refused: the turn stayed', (pg_temp.sess('GXE1')).current_turn_index, 0);
+  v_out := public.apply_uno_move('GXE1', v_v,
+    jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(601)::text)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6ar the seat the turn stays on eliminated', v_out->>'reason', 'turn_seat_eliminated');
+  perform pg_temp.assert_eq('6ar refused: nothing written', (pg_temp.sess('GXE1')).updated_at, v_v);
+  -- another seat knocked out while the turn moves to a living one
+  v_out := public.apply_uno_move('GXE1', v_v,
+    jsonb_build_object('current_turn_index', 1, 'eliminated_player_ids', jsonb_build_array(pg_temp.pid(603)::text)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6ar a different seat eliminated', v_out->>'status', 'applied');
+  -- the standalone call leaves turn, phase and the list alone
+  v_out := public.apply_uno_move('GXE1', (pg_temp.sess('GXE1')).updated_at, '{"uno_called":true}'::jsonb, '[]'::jsonb, null, false, true);
+  perform pg_temp.assert_eq('6ar the standalone call is unaffected', v_out->>'status', 'applied');
+end $$;
+
 -- 6aq. last_play_cards is an array of card objects with string ids (the web client reads c.id of every entry): a null or id-less entry is
 -- rejected on both the move and the finish path; JSON null and a valid array are accepted.
 do $$

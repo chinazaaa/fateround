@@ -20,6 +20,7 @@ vi.mock('@/lib/supabase-admin', () => ({
   }),
 }))
 
+import { DB_UPDATING_MESSAGE } from '@/lib/api-errors'
 import { POST } from './route'
 
 const call = () =>
@@ -41,6 +42,13 @@ describe('POST /api/uno/jump-in', () => {
     const res = await call()
     expect(res.status).toBe(409)
     expect(state.notified).toBe(0)
+  })
+
+  it('answers a database that is behind the app (migration not applied) with a retryable 503', async () => {
+    state.result = { error: DB_UPDATING_MESSAGE }
+    const res = await call()
+    expect(res.status).toBe(503)
+    expect(await res.json()).toEqual({ error: DB_UPDATING_MESSAGE })
   })
 
   it('answers a validation error with 400', async () => {

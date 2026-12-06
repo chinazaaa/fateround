@@ -376,7 +376,8 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   useTurnExpiryTimer({
     deadlineAt: session?.turn_deadline_at,
     enabled: bootstrap.game?.status === 'active' && session?.phase !== 'finished',
-    onExpire: () => postUnoExpireTurn(bootstrap.code).then(() => bootstrap.load()),
+    // reload whatever the answer (a refused or conflicting expiry leaves a stale turn on screen; the timer does not re-arm)
+    onExpire: () => postUnoExpireTurn(bootstrap.code).finally(() => void bootstrap.load()),
   })
 
   const handCounts = useMemo(() => {

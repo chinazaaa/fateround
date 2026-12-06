@@ -5,6 +5,7 @@ vi.mock('server-only', () => ({}))
 const state = vi.hoisted(() => ({
   finished: false,
   finishError: false,
+  finishErrorText: 'x',
   roundMismatch: false,
   afterStatus: 'active' as string,
   afterRound: 3 as number,
@@ -15,7 +16,7 @@ const state = vi.hoisted(() => ({
 vi.mock('@/lib/uno', () => ({
   finishExpiredUnoGame: async () =>
     state.finishError
-      ? { won: false, error: 'x' }
+      ? { won: false, error: state.finishErrorText }
       : state.roundMismatch
         ? { won: false, roundMismatch: true }
         : { won: state.finished },
@@ -58,6 +59,7 @@ vi.mock('@/lib/supabase-admin', () => {
   }
 })
 
+import { DB_UPDATING_MESSAGE } from '@/lib/api-errors'
 import { POST } from './route'
 
 const call = () =>
@@ -69,6 +71,7 @@ describe('POST /api/games/[code]/expire-uno', () => {
   beforeEach(() => {
     state.reads = 0
     state.finishError = false
+    state.finishErrorText = 'x'
     state.roundMismatch = false
     state.afterRound = 3
     state.afterStartedAt = 'x'
@@ -122,6 +125,14 @@ describe('POST /api/games/[code]/expire-uno', () => {
     state.afterRound = 3
     state.afterStartedAt = 'y'
     expect((await call()).status).toBe(409)
+  })
+
+  it('a database without finish_uno_session (migration not applied yet) is a retryable 503, not a 500', async () => {
+    state.finishError = true
+    state.finishErrorText = DB_UPDATING_MESSAGE
+    const res = await call()
+    expect(res.status).toBe(503)
+    expect(await res.json()).toEqual({ error: DB_UPDATING_MESSAGE })
   })
 
   it('a finish that errored is a 500 even if the game row already reads finished', async () => {

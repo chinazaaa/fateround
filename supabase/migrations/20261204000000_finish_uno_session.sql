@@ -541,6 +541,16 @@ begin
   ) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_without_hand');
   end if;
+  -- ... and it must not be a seat the RESULTING elimination list knocked out: a patch that hands the turn to B and adds B to
+  -- `eliminated_player_ids` in the same move passes the hand check while B still holds cards, and would leave a playing round whose
+  -- seat on turn is watching (in an untimed round nobody can advance it). Judged when the move changes the turn, the phase or the
+  -- elimination list, so the standalone UNO call (which keeps all three) stays valid during a Team-Up leave pause.
+  if (v_next.current_turn_index is distinct from v_session.current_turn_index
+      or v_next.phase is distinct from v_session.phase
+      or v_next.eliminated_player_ids is distinct from v_session.eliminated_player_ids)
+     and v_next.turn_order[v_next.current_turn_index + 1]::text = any (coalesce(v_next.eliminated_player_ids, array[]::text[])) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_eliminated');
+  end if;
 
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     if v_elem ? 'cards' then

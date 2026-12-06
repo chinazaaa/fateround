@@ -45,4 +45,19 @@ describe('POST /api/tournaments/[code]/rounds/start: reconciling finished rooms'
     expect(resolveH2H).toHaveBeenCalledTimes(2) // both rooms were visited
     expect(resolveKnockout).toHaveBeenCalledTimes(2)
   })
+
+  it('reports how many rooms failed to reconcile, so the host sees something to retry (a 200 with zero counts reads as done)', async () => {
+    resolveKnockout.mockRejectedValue(new Error('resolveKnockoutGroupRoom: failed to load scoring data'))
+    resolveH2H.mockRejectedValue(new Error('h2h down'))
+    const res = await POST(jsonRequest('/api/tournaments/T/rounds/start', { hostToken: HOST_TOKEN }), codeParams('t'))
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ started: 0, waiting: 0, failed: 2 })
+  })
+
+  it('a clean reconcile reports no failed rooms', async () => {
+    resolveKnockout.mockResolvedValue(undefined)
+    resolveH2H.mockResolvedValue(undefined)
+    const res = await POST(jsonRequest('/api/tournaments/T/rounds/start', { hostToken: HOST_TOKEN }), codeParams('t'))
+    expect(await res.json()).toEqual({ started: 0, waiting: 0, failed: 0 })
+  })
 })

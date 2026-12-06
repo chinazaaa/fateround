@@ -4,7 +4,7 @@ vi.mock('server-only', () => ({}))
 const recover = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/game-finish', () => ({ recoverFinishBookkeeping: recover }))
 
-import { INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
+import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
 import { callFinishRpc, roundPayload } from './finish-session'
 
 const call = (rpcResult: { data?: unknown; error?: unknown }, gameRow?: { data?: unknown; error?: unknown }) =>
@@ -79,6 +79,14 @@ describe('callFinishRpc', () => {
     expect(await call({ data: { status: 'invalid', reason: 'x' } })).toEqual(internal)
     expect(await call({ error: { message: 'boom' } })).toEqual(internal)
     expect(await call({ data: null })).toEqual(internal)
+    expect(recover).not.toHaveBeenCalled()
+  })
+
+  it('a finish function that is not installed yet (PGRST202 / 42883) is the retryable DB_UPDATING error, not the internal one', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const updating = { won: false, error: DB_UPDATING_MESSAGE }
+    expect(await call({ error: { code: 'PGRST202', message: 'Could not find the function' } })).toEqual(updating)
+    expect(await call({ error: { code: '42883', message: 'function does not exist' } })).toEqual(updating)
     expect(recover).not.toHaveBeenCalled()
   })
 

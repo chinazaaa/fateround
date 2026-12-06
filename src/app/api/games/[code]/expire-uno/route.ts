@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { parseGameType, isUnoGame } from '@/lib/game-types'
 import { finishExpiredUnoGame, unoGameSessionExpired } from '@/lib/uno'
+import { DB_UPDATING_MESSAGE } from '@/lib/api-errors'
 import { getSupabaseAdmin } from '@/lib/supabase-admin'
 
 export async function POST(_req: NextRequest, { params }: { params: Promise<{ code: string }> }) {
@@ -29,7 +30,11 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ co
   }
 
   const finish = await finishExpiredUnoGame(supabase, game)
-  if (finish.error) return NextResponse.json({ error: 'Failed to end game' }, { status: 500 })
+  if (finish.error) {
+    // a database that is behind the app (finish function not installed yet) is the retryable 503 with its own line
+    if (finish.error === DB_UPDATING_MESSAGE) return NextResponse.json({ error: finish.error }, { status: 503 })
+    return NextResponse.json({ error: 'Failed to end game' }, { status: 500 })
+  }
   // The expiry was decided about an earlier round (a rematch started): nothing was finished for it.
   if (finish.roundMismatch) {
     return NextResponse.json({ error: 'Game changed, please try again.' }, { status: 409 })

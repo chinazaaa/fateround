@@ -1,5 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { INTERNAL_ERROR_MESSAGE, internalErrorMessage } from '@/lib/api-errors'
+import {
+  DB_UPDATING_MESSAGE,
+  INTERNAL_ERROR_MESSAGE,
+  internalErrorMessage,
+  isMissingDbFunction,
+} from '@/lib/api-errors'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
 import { callFinishRpc, roundPayload, type FinishResult, type FinishRound } from '@/lib/finish-session'
@@ -1466,7 +1471,14 @@ async function persistSession(
     p_best_effort_stats: writes?.bestEffortStats === true,
   })
   // A database failure is not a lost race: reporting it as one would answer 200 for a write that never landed.
-  if (error) return { won: false, error: internalErrorMessage('uno', error) }
+  if (error) {
+    // The image went live before migration 20261204000000: a retryable "updating" answer, not an internal error.
+    if (isMissingDbFunction(error)) {
+      internalErrorMessage('uno', `apply_uno_move is not installed yet: ${error.message}`)
+      return { won: false, error: DB_UPDATING_MESSAGE }
+    }
+    return { won: false, error: internalErrorMessage('uno', error) }
+  }
   const outcome = data as { status?: string; reason?: string } | null
   if (outcome?.status === 'applied') return { won: true }
   if (outcome?.status === 'lost') return { won: false }
@@ -2760,7 +2772,7 @@ export async function processUnoDraw(
         ...(missed ? [{ player_id: missed.playerId, cards: missed.hand }] : []),
       ]
       // the setter is credited with the knockout it caused; a seat without a hand row (it left) takes no stats write
-      if (setter && hands.some((h) => h.player_id === setter.id)) {
+      if (setter && creditableSeat(session, hands, setter.id)) {
         writes.push({
           player_id: setter.id,
           stats: { ...setter.stats, uno_hs_knockouts: (setter.stats.uno_hs_knockouts ?? 0) + 1 },
@@ -3766,7 +3778,7 @@ async function expireUnoTurn(
       return { skipped: true, idle: true }
     }
     // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200
-    if (result.error && result.error !== INTERNAL_ERROR_MESSAGE) {
+    if (result.error && result.error !== INTERNAL_ERROR_MESSAGE && result.error !== DB_UPDATING_MESSAGE) {
       const { data: now, error: phaseError } = await supabase
         .from('uno_sessions')
         .select('phase')

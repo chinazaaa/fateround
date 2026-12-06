@@ -14,7 +14,7 @@ vi.mock('@/lib/supabase-admin', () => ({
   }),
 }))
 
-import { INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
+import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
 import { POST } from './route'
 
 const call = () =>
@@ -34,11 +34,20 @@ describe('POST /api/uno/expire-turn', () => {
     expect((await call()).status).toBe(400)
   })
 
-  it('answers a lost claim with 409 while a not-yet-due skip stays 200', async () => {
+  it('answers a lost claim with a 200 skipped (installed mobile clients reload only after a 2xx), flagged as a conflict', async () => {
     state.result = { skipped: true, conflict: true }
-    expect((await call()).status).toBe(409)
+    const res = await call()
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ ok: true, skipped: true, conflict: true })
     state.result = { skipped: true }
     expect((await call()).status).toBe(200)
+  })
+
+  it('answers a database that is behind the app (migration not applied) with a retryable 503', async () => {
+    state.result = { error: DB_UPDATING_MESSAGE }
+    const res = await call()
+    expect(res.status).toBe(503)
+    expect(await res.json()).toEqual({ error: DB_UPDATING_MESSAGE })
   })
 
   it('reports a skip as a 200 skipped body', async () => {

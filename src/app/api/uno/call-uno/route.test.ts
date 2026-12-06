@@ -15,7 +15,7 @@ vi.mock('@/lib/supabase-admin', () => ({
   }),
 }))
 
-import { INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
+import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
 import { POST } from './route'
 
 const call = () =>
@@ -36,6 +36,13 @@ describe('POST /api/uno/call-uno', () => {
   it('answers a database failure with 500', async () => {
     state.result = { error: INTERNAL_ERROR_MESSAGE }
     expect((await call()).status).toBe(500)
+  })
+
+  it('answers a database that is behind the app (migration not applied) with a retryable 503', async () => {
+    state.result = { error: DB_UPDATING_MESSAGE }
+    const res = await call()
+    expect(res.status).toBe(503)
+    expect(await res.json()).toEqual({ error: DB_UPDATING_MESSAGE })
   })
 
   it('answers a validation error with 400', async () => {

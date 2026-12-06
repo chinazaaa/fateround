@@ -9,6 +9,7 @@ import {
   processUnoJumpIn,
   processUnoDraw,
   processUnoChoose,
+  processUnoColorRoulette,
   processUnoChallenge,
   processUnoPass,
   processUnoCall,
@@ -16,7 +17,7 @@ import {
   processUnoTeamLeaveDecision,
   finishExpiredUnoGame,
 } from './uno'
-import { INTERNAL_ERROR_MESSAGE } from './api-errors'
+import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from './api-errors'
 
 /**
  * Every way a Uno round ends is ONE finish_uno_session call. These tests run the real functions against a tiny stateful in-memory
@@ -231,6 +232,8 @@ function makeDb(
     failSingle?: (table: string) => boolean
     failDeletes?: (table: string) => boolean
     failRpc?: (name: string) => boolean
+    /** the database is behind the app: the function is not installed (PostgREST `PGRST202`) */
+    missingRpc?: boolean
   } = {}
 ) {
   function builder(table: string) {
@@ -300,9 +303,11 @@ function makeDb(
       from: (t: string) => builder(t),
       rpc: (name: string, args: Record<string, unknown>) =>
         Promise.resolve(
-          hooks.failRpc?.(name)
-            ? { data: null, error: { message: 'boom' } }
-            : { data: finishRpc(tables, name, args), error: null }
+          hooks.missingRpc
+            ? { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${name}` } }
+            : hooks.failRpc?.(name)
+              ? { data: null, error: { message: 'boom' } }
+              : { data: finishRpc(tables, name, args), error: null }
         ),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any,
@@ -664,6 +669,22 @@ describe('every Uno finish site is one finish_uno_session call', () => {
       t.uno_player_hands[1].cards = [num('B1', 'blue', 9)]
       return t
     }
+
+    it('a penalty setter who has already left the turn order (hand row still there) takes no knockout credit, so the finish payload stays valid', async () => {
+      const t = duel()
+      // B set the penalty, then left: out of the turn order and marked left, its hand row not yet deleted; C stays seated
+      t.players = names.filter((p) => ['A', 'B', 'C'].includes(p.id)).map((p) => ({ ...p }))
+      t.uno_player_hands = going().uno_player_hands.filter((h) => ['A', 'B', 'C'].includes(h.player_id as string))
+      t.uno_player_hands[0].cards = Array.from({ length: 24 }, (_, i) => num(`a${i}`, 'blue', 1))
+      Object.assign(t.uno_sessions[0], { turn_order: ['A', 'C'], left_player_ids: ['B'], last_play_player_id: 'B' })
+      const db = makeDb(t)
+      const rec = recordWrites(db)
+      expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
+      const calls = finishCalls(rec)
+      expect(calls).toHaveLength(1)
+      const writes = calls[0].args.p_hand_writes as { player_id: string }[]
+      expect(writes.map((w) => w.player_id)).not.toContain('B')
+    })
 
     it('the draw, the knockout, the zeroed hand, the credit, the spectator flag, the series award and the games flip are ONE finish call', async () => {
       const t = duel()
@@ -2551,6 +2572,17 @@ describe('every UNO processor reports a lost claim as skipped, never as success'
       (db) => processUnoChoose(db.supabase, 'G', 'A', 'blue'),
     ],
     [
+      // the LIVE Colour Roulette pick (the target names the colour), not the fallback above that opens the Roulette
+      'choose (live Colour Roulette pick)',
+      () =>
+        base(
+          { uno_mode: 'no_mercy' },
+          { phase: 'color_roulette', color_roulette_player_id: 'A', pending_wild: null, draw_penalty: 0 }
+        ),
+      // processUnoChoose dispatches here after its own load (which would consume the injected race), so the pick is driven directly
+      (db) => processUnoColorRoulette(db.supabase, 'G', 'A', 'blue'),
+    ],
+    [
       'choose (Draw Six, No Mercy)',
       () => base({ uno_mode: 'no_mercy' }, { phase: 'choose_color', pending_wild: 'draw6', draw_penalty: 0 }),
       (db) => processUnoChoose(db.supabase, 'G', 'A', 'blue'),
@@ -2604,6 +2636,37 @@ describe('every UNO processor reports a lost claim as skipped, never as success'
     expect(rec.mutations).toEqual([])
     expect(t.games[0].status).toBe('active')
     expect(t.uno_sessions[0].phase).not.toBe('finished')
+  })
+
+  // The image can go live before migration 20261204000000: every processor answers the retryable "database is updating" line
+  // (the routes map it to 503), never the generic internal error (500), never a lost claim (409), never a success.
+  it.each(cases)(
+    '%s: a missing apply_uno_move / finish_uno_session is the retryable DB_UPDATING error',
+    async (_name, world, act) => {
+      const t = world()
+      const db = makeDb(t, { missingRpc: true })
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const result = await act(db)
+      expect(result.error).toBe(DB_UPDATING_MESSAGE)
+      expect(result.skipped).toBeUndefined()
+      expect(t.games[0].status).toBe('active')
+    }
+  )
+
+  it('the game timer finish (expire-uno) against a database without finish_uno_session is the retryable error', async () => {
+    const t = base()
+    Object.assign(t.games[0], { game_duration_seconds: 60, session_started_at: '2020-01-01T00:00:00.000Z' })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const result = await finishExpiredUnoGame(makeDb(t, { missingRpc: true }).supabase, {
+      id: 'G',
+      status: 'active',
+      session_started_at: '2020-01-01T00:00:00.000Z',
+      game_duration_seconds: 60,
+      uno_team_mode: false,
+      sessions_played: 1,
+    } as never)
+    expect(result.error).toBe(DB_UPDATING_MESSAGE)
+    expect(result.won).toBe(false)
   })
 
   it('the table covers every action processor the routes call', () => {

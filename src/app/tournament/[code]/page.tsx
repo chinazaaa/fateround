@@ -955,12 +955,18 @@ export default function TournamentLobbyPage() {
       const data = await res.json()
       if (!res.ok) setError(data.error ?? 'Failed to start matches')
       else {
-        if (data.waiting > 0 || data.resolved > 0) {
+        if (data.waiting > 0 || data.resolved > 0 || data.failed > 0) {
           const parts = [`${data.started} started`]
           if (data.resolved > 0) parts.push(`${data.resolved} cleared (too few players)`)
           if (data.waiting > 0) parts.push(`${data.waiting} still waiting for everyone to join`)
+          if (data.failed > 0) parts.push(`${data.failed} could not be finalised yet`)
           setError(
-            parts.join(', ') + (data.waiting > 0 ? " — try again once they're all in, or remove a no-show." : '.')
+            parts.join(', ') +
+              (data.failed > 0
+                ? ' — press Start again to retry.'
+                : data.waiting > 0
+                  ? " — try again once they're all in, or remove a no-show."
+                  : '.')
           )
         }
         fetchState()

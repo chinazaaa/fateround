@@ -36,6 +36,7 @@ vi.mock('@/lib/supabase-admin', () => ({
   }),
 }))
 
+import { DB_UPDATING_MESSAGE } from '@/lib/api-errors'
 import { POST as play } from './play/route'
 import { POST as playMulti } from './play-multi/route'
 import { POST as jumpIn } from './jump-in/route'
@@ -78,13 +79,36 @@ describe('every UNO action route answers a lost claim with 409, no success body 
     state.notified = 0
   })
 
-  it.each(routes)('%s', async (name, handler, body) => {
-    state.result = name === 'expire-turn' ? { skipped: true, conflict: true } : { skipped: true }
+  // expire-turn is the timer poke: a lost claim answers a 200 `skipped` + `conflict` instead (installed mobile clients reload
+  // only after a 2xx and their timer does not re-arm for the same deadline; the web timer retries a skip). It is covered below.
+  it.each(routes.filter(([name]) => name !== 'expire-turn'))('%s', async (name, handler, body) => {
+    state.result = { skipped: true }
     const res = await call(name, handler, body)
     expect(res.status).toBe(409)
     expect(await res.json()).toEqual({ error: 'Game changed, please try again.' })
     expect(state.notified).toBe(0)
   })
+
+  it('expire-turn: a lost claim is a 200 skipped conflict (so installed clients reload and reconcile), never a notification', async () => {
+    state.result = { skipped: true, conflict: true }
+    const res = await call('expire-turn', expireTurn, { gameId: 'abcd' })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ ok: true, skipped: true, conflict: true })
+    expect(state.notified).toBe(0)
+  })
+
+  // The image can go live before migration 20261204000000 applies: EVERY action route answers a retryable 503 with the
+  // "database is updating" line (not a 500, not a 409), and sends no notification.
+  it.each(routes)(
+    '%s: a database without apply_uno_move / finish_uno_session is a retryable 503',
+    async (name, handler, body) => {
+      state.result = { error: DB_UPDATING_MESSAGE }
+      const res = await call(name, handler, body)
+      expect(res.status).toBe(503)
+      expect(await res.json()).toEqual({ error: DB_UPDATING_MESSAGE })
+      expect(state.notified).toBe(0)
+    }
+  )
 
   it.each(routes)(
     '%s: an error stays an error (never success), and success still succeeds',
