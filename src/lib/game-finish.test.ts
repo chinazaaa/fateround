@@ -111,6 +111,20 @@ describe('markGameFinished', () => {
     expect(res.won).toBe(false)
   })
 
+  it('onlyIfWaiting flips only a still-waiting room (a lobby that started meanwhile is left unchanged, no award)', async () => {
+    const won = makeSupabase([{ id: 'GAME' }])
+    const res = await markGameFinished(won.supabase, 'GAME', undefined, { onlyIfWaiting: true })
+    expect(res.won).toBe(true)
+    expect(won.calls.eqs).toContainEqual(['status', 'waiting'])
+    expect(won.calls.eqs).not.toContainEqual(['status', 'active'])
+    expect(won.calls.selected).toBe(true)
+    award.mockClear()
+    const lost = makeSupabase([])
+    const lostRes = await markGameFinished(lost.supabase, 'GAME', undefined, { onlyIfWaiting: true })
+    expect(lostRes.won).toBe(false)
+    expect(award).not.toHaveBeenCalled()
+  })
+
   it('awards unconditionally when onlyIfActive is not set (unchanged default)', async () => {
     const { supabase, calls } = makeSupabase(null)
     const res = await markGameFinished(supabase, 'GAME')

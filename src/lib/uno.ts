@@ -3719,8 +3719,26 @@ async function expireUnoTurn(
       .eq('id', gameId)
       .maybeSingle()
     if (gameError) return { error: internalErrorMessage('uno', gameError) }
-    if (!gameNow || !unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds)) break
-    last = { skipped: true }
+    if (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds)) {
+      last = { skipped: true }
+      continue
+    }
+    // The answer is decided from the LAST read: the turn deadline can pass during the reads above (the attempt checked it
+    // once, before them), and an idle answer for an overdue turn leaves it unexpired until another poke. Read it again at the
+    // moment of answering; an overdue turn goes round again (a conflict once the attempts run out), never idle.
+    const { data: latest, error: latestError } = await supabase
+      .from('uno_sessions')
+      .select('phase, turn_deadline_at')
+      .eq('game_id', gameId)
+      .maybeSingle()
+    if (latestError) return { error: internalErrorMessage('uno', latestError) }
+    if (!latest) return { skipped: true }
+    if (latest.phase === 'finished') break
+    if (latest.turn_deadline_at && new Date(latest.turn_deadline_at as string) <= new Date()) {
+      last = { skipped: true }
+      continue
+    }
+    break
   }
   const { retry: _retry, ...answer } = last
   return answer
@@ -3778,7 +3796,11 @@ async function expireUnoTurnOnce(supabase: SupabaseClient, gameId: string): Prom
     const result = await pending
     if (result.error === UNO_TIMES_UP_ERROR) return {}
     if (result.already) return { skipped: true, idle: true }
-    if (result.stale) {
+    // A lost claim (skipped without stale) takes the same fresh-state check: an UNO call can commit between the due read and the
+    // delegated write, which leaves the same turn overdue and must be retried here, not left for the next poke.
+    if (result.stale || result.skipped) {
+      // A lost claim only upgrades to a retry or an overdue conflict; where the stale read would answer idle, it keeps its own answer.
+      const idleAnswer: UnoExpiryAttempt = result.stale ? { skipped: true, idle: true } : result
       // The version moved after the due check. A move, handoff or deadline restart replaced the turn (nothing is due); but a
       // deadline-preserving write (an UNO call keeps the deadline and does not need the turn) changes the version and leaves
       // the SAME turn overdue, and a replacement turn can already be overdue itself: neither is idle.
@@ -3790,7 +3812,7 @@ async function expireUnoTurnOnce(supabase: SupabaseClient, gameId: string): Prom
       if (nowError) return { error: internalErrorMessage('uno', nowError) }
       // No row at all: Play Again cleared the session after the due check. That is a lost claim (skipped, not idle), never a refusal.
       if (!now) return { skipped: true }
-      if (now.phase === 'finished') return { skipped: true, idle: true }
+      if (now.phase === 'finished') return idleAnswer
       // A deadline-preserving write (an UNO call) left the SAME seat, phase and deadline observed at the due check, still
       // overdue: retry the expiry here with a fresh read of that same pair (never hand it to the client, which pokes once per
       // deadline). A turn that moved on or a different deadline falls through to the answers below.
@@ -3828,9 +3850,9 @@ async function expireUnoTurnOnce(supabase: SupabaseClient, gameId: string): Prom
       if (latestError) return { error: internalErrorMessage('uno', latestError) }
       // a session cleared meanwhile is a lost claim, never idle
       if (!latest) return { skipped: true }
-      if (latest.phase === 'finished') return { skipped: true, idle: true }
+      if (latest.phase === 'finished') return idleAnswer
       if (latest.turn_deadline_at && new Date(latest.turn_deadline_at as string) <= new Date()) return { skipped: true }
-      return { skipped: true, idle: true }
+      return idleAnswer
     }
     // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200
     if (result.error && result.error !== INTERNAL_ERROR_MESSAGE && result.error !== DB_UPDATING_MESSAGE) {

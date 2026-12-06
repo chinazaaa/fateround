@@ -149,3 +149,21 @@ describe('rummy toast-prone keys', () => {
     expect(RUMMY_SESSION_SELECT.split(',')).toContain('discard_count')
   })
 })
+
+describe('isOlderUnoSession', () => {
+  it('is true only for a session strictly older than the one on screen (never regress a reload to an older turn)', async () => {
+    const { isOlderUnoSession } = await import('./supabase-selects')
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.000Z' }, { updated_at: '2026-01-01T00:00:02.000Z' })
+    ).toBe(true)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:02.000Z' }, { updated_at: '2026-01-01T00:00:02.000Z' })
+    ).toBe(false)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:03.000Z' }, { updated_at: '2026-01-01T00:00:02.000Z' })
+    ).toBe(false)
+    // nothing on screen yet, or no row fetched: nothing to regress
+    expect(isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.000Z' }, null)).toBe(false)
+    expect(isOlderUnoSession(null, { updated_at: '2026-01-01T00:00:02.000Z' })).toBe(false)
+  })
+})

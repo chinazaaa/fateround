@@ -22,7 +22,7 @@ import {
   UNO_MIN_PLAYERS,
   UNO_TEAM_PLAYERS,
 } from '@/lib/uno'
-import { UNO_SESSION_SELECT, isCompleteUnoSessionRow } from '@/lib/supabase-selects'
+import { UNO_SESSION_SELECT, isCompleteUnoSessionRow, isOlderUnoSession } from '@/lib/supabase-selects'
 import { ReplayReadyRing } from '@/components/ReplayReadyRing'
 import { supabase } from '@/lib/supabase'
 import { fetchUnoHands } from '@/lib/hands-client'
@@ -94,8 +94,10 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
         resumeToken: getPlayerSession(gameCode)?.resumeToken ?? myResumeTokenRef.current ?? undefined,
       }),
     ])
-    const sessionData = supabasePollOk(sessionRes) ? (sessionRes.data as UnoSession | null) : null
-    if (sessionData) setSession(sessionData)
+    const fetched = supabasePollOk(sessionRes) ? (sessionRes.data as UnoSession | null) : null
+    // Never regress to an older turn than a realtime row that landed while the hands request was pending.
+    const sessionData = isOlderUnoSession(fetched, sessionRef.current) ? sessionRef.current : fetched
+    if (sessionData && sessionData !== sessionRef.current) setSession(sessionData)
     // null = the fetch failed. Leave the previous hands in place rather than clearing them —
     // an empty hand is meaningful state here ("you are out"), so a transport blip must not
     // masquerade as one.
@@ -159,7 +161,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const applySessionRow = useCallback((row: Record<string, unknown>): boolean => {
     const next = row as unknown as UnoSession
     const prev = sessionRef.current
-    if (prev && next.updated_at < prev.updated_at) return true
+    if (isOlderUnoSession(next, prev)) return true
     // Realtime UPDATE payloads drop unchanged TOAST-ed columns — once the piles grow,
     // updates that touch only draw_penalty / current_turn_index arrive with
     // draw_pile/discard_pile/turn_order = null. Applying that wipes the session on

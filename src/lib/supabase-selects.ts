@@ -156,6 +156,18 @@ export function isCompleteUnoSessionRow(row: Record<string, unknown>): boolean {
 }
 
 /**
+ * True when `next` is an OLDER version of the session than `prev` (by `updated_at`), so applying it would regress the
+ * view. A reload reads the session before its hands request resolves, so a realtime row that landed in between is
+ * newer and schedules no reload of its own; every apply path uses this one ordering.
+ */
+export function isOlderUnoSession(
+  next: { updated_at?: string | null } | null | undefined,
+  prev: { updated_at?: string | null } | null | undefined
+): boolean {
+  return !!(next && prev && next.updated_at && prev.updated_at && next.updated_at < prev.updated_at)
+}
+
+/**
  * Same TOAST-truncation hazard as {@link UNO_SESSION_NOT_NULL_KEYS}, for Whot.
  *
  * Both columns are `uuid[] NOT NULL` in the schema (`0064_whot.sql`,

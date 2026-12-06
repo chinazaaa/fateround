@@ -2696,6 +2696,27 @@ describe('every UNO processor reports a lost claim as skipped, never as success'
     expect(result.won).toBe(false)
   })
 
+  it('the live Colour Roulette pick through processUnoChoose: a claim lost inside the helper is skipped, never success', async () => {
+    const t = base(
+      { uno_mode: 'no_mercy' },
+      { phase: 'color_roulette', color_roulette_player_id: 'A', pending_wild: null, draw_penalty: 0 }
+    )
+    // processUnoChoose's own load is session read 1 and dispatches to the helper, whose load is read 2: the version bump
+    // lands right after that second read, so the helper's claim is the one that loses
+    let sessionReads = 0
+    const db = makeDb(t, {
+      afterSessionRead: (table) => {
+        if (table !== 'uno_sessions') return
+        if (++sessionReads === 2) t.uno_sessions[0].updated_at = '2026-01-01T00:00:07.000Z'
+      },
+    })
+    const rec = recordWrites(db)
+    expect(await processUnoChoose(db.supabase, 'G', 'A', 'blue')).toEqual({ skipped: true })
+    expect(sessionReads).toBe(2)
+    expect(rec.mutations).toEqual([])
+    expect(t.uno_sessions[0].required_color).toBeFalsy()
+  })
+
   it('the table covers every action processor the routes call', () => {
     const covered = cases.map(([name]) => name.split(' ')[0])
     for (const route of [

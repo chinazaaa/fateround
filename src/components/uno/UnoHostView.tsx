@@ -28,7 +28,13 @@ import {
 import { supabase } from '@/lib/supabase'
 import { fetchUnoHands } from '@/lib/hands-client'
 import { mergeHandRow, pushedCardCount } from '@/lib/hand-rows'
-import { GAME_SELECT, PLAYER_SELECT, UNO_SESSION_SELECT, isCompleteUnoSessionRow } from '@/lib/supabase-selects'
+import {
+  GAME_SELECT,
+  PLAYER_SELECT,
+  UNO_SESSION_SELECT,
+  isCompleteUnoSessionRow,
+  isOlderUnoSession,
+} from '@/lib/supabase-selects'
 import { appOrigin } from '@/lib/site'
 import { useHostAutoReady } from '@/hooks/useHostAutoReady'
 import { useHostRemovePlayer } from '@/hooks/useHostRemovePlayer'
@@ -105,7 +111,9 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
     if (!supabasePollOk(gameRes, plrsRes, sessionRes) || handsRes === null) return false
     setGame(gameRes.data)
     setPlayers(plrsRes.data ?? [])
-    setSession(sessionRes.data as UnoSession | null)
+    // never regress to an older turn than a realtime row that landed while the reads were pending
+    const fetched = sessionRes.data as UnoSession | null
+    if (!isOlderUnoSession(fetched, sessionRef.current)) setSession(fetched)
     setHands(handsRes)
     return true
   }, [gameCode, hostToken])
@@ -122,7 +130,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   const applySessionRow = useCallback((row: Record<string, unknown>): boolean => {
     const next = row as unknown as UnoSession
     const prev = sessionRef.current
-    if (prev && next.updated_at < prev.updated_at) return true
+    if (isOlderUnoSession(next, prev)) return true
     // Realtime UPDATE payloads drop unchanged TOAST-ed columns (draw_pile, discard_pile,
     // turn_order once they grow) — arrive as null and would wipe local state, leaving
     // canPlayCard() to read a stale/blank session and every card looks unplayable.

@@ -159,13 +159,34 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // Word Rush's Play Again deletes the rows the post-finish bookkeeping reads, so the host's finish takes
   // the same durable lease as every other Word Rush finish (see markGameFinished's `trackBookkeeping`).
   // A UNO move can finish the round (publishing its own finished_at and bookkeeping marker, atomically) between the status
-  // check above and this write: the host's finish is then a compare-and-set on the still-active round, so it never replaces
-  // that finish identity. A lobby has no round to finish, so it keeps the plain write.
+  // check above and this write, and a lobby can start (and finish) a round in that window too: both writes are compare-and-sets
+  // on the status the handler observed, so the host's finish never replaces that finish identity.
+  const isUno = isUnoGame(gameType)
   const { error, won } = await markGameFinished(admin, gameId, now, {
     trackBookkeeping: isWordRushGame(gameType),
-    ...(isUnoGame(gameType) && !inLobby ? { onlyIfActive: true } : {}),
+    ...(isUno ? (inLobby ? { onlyIfWaiting: true } : { onlyIfActive: true }) : {}),
   })
   if (error) return NextResponse.json({ error: internalErrorMessage('games/code/finish-game', error) }, { status: 500 })
+
+  // A lost UNO compare-and-set is not this request's game end: answer from the row as it is now, with a non-2xx status so
+  // `withGameNotification` sends no `game_ended`, and skip every finish side effect below. The same round already finished
+  // (a natural finish) is the "already ended" answer; a room that moved on (started, or Play Again reopened it) is a conflict.
+  if (isUno && !won) {
+    const { data: current, error: nowError } = await admin
+      .from('games')
+      .select('status, session_started_at, sessions_played')
+      .eq('id', gameId)
+      .maybeSingle()
+    if (nowError)
+      return NextResponse.json({ error: internalErrorMessage('games/code/finish-game', nowError) }, { status: 500 })
+    const sameRound =
+      !!current &&
+      current.status === 'finished' &&
+      (inLobby ||
+        (current.session_started_at === game.session_started_at && current.sessions_played === game.sessions_played))
+    if (sameRound) return NextResponse.json({ error: 'Game already ended' }, { status: 400 })
+    return NextResponse.json({ error: 'Game state changed, please refresh' }, { status: 409 })
+  }
 
   // Host force-ended without a natural winner → tag as an aborted finish so the
   // trophy/coin pass skips "play N games" / streak / first-mode credit. A game

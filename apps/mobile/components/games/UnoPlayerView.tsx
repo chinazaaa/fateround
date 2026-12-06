@@ -68,7 +68,7 @@ import {
 import { getPlayerSession } from '@/lib/secure-session'
 import { playSound } from '@/lib/sounds'
 import { getSupabase } from '@/lib/supabase'
-import { UNO_SESSION_SELECT, isCompleteUnoSessionRow } from '@/lib/supabase-selects'
+import { UNO_SESSION_SELECT, isCompleteUnoSessionRow, isOlderUnoSession } from '@/lib/supabase-selects'
 import { usePlayerSessionActions } from '@/lib/player-session'
 import { cardHandLeaderboard } from '@/lib/finish-leaderboards'
 import { useUnoQuickChat } from '@/hooks/useUnoQuickChat'
@@ -132,8 +132,12 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
         ),
       ])
       if (sessionRes.error || !handsRes) return { state: null, ok: false }
-      const sessionData = sessionRes.data as UnoSession | null
-      setSession(sessionData)
+      const fetched = sessionRes.data as UnoSession | null
+      // The session was read before the hands request resolved: a realtime row that landed meanwhile is newer (and schedules
+      // no reload), so a reload must never regress the view to the older turn. Same `updated_at` ordering as applySessionRow.
+      const live = sessionRef.current
+      const sessionData = isOlderUnoSession(fetched, live) ? live : fetched
+      if (sessionData !== live) setSession(sessionData)
       setHands(handsRes.hands ?? [])
       return { state: sessionData, ok: true }
     },
@@ -188,7 +192,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const applySessionRow = useCallback((row: Record<string, unknown>): boolean => {
     const next = row as unknown as UnoSession
     const prev = sessionRef.current
-    if (prev && next.updated_at && prev.updated_at && next.updated_at < prev.updated_at) return true
+    if (isOlderUnoSession(next, prev)) return true
     // TOAST-column trap: a partial realtime update carrying null for the piles /
     // turn order would blank the board — fall back to reload for those.
     if (!isCompleteUnoSessionRow(row)) return false

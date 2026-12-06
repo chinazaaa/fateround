@@ -26,30 +26,36 @@ vi.mock('@/lib/supabase-admin', () => {
   return {
     getSupabaseAdmin: () => ({
       from: () => ({
-        select: () => ({
+        select: (columns: string) => ({
           eq: () => ({
             maybeSingle: async () => {
               state.reads += 1
+              // The stub answers only the columns the route asked for, so a read that drops one (e.g. the round identity)
+              // sees it missing, exactly as the database would.
+              const pick = (row: Record<string, unknown>) => {
+                const wanted = columns.split(',').map((c) => c.trim())
+                return Object.fromEntries(Object.entries(row).filter(([key]) => wanted.includes(key)))
+              }
               // First read: the active, expired game; later reads: its status after the failed finish.
               return state.reads % 2 === 1
                 ? {
-                    data: {
+                    data: pick({
                       id: 'ABCD',
                       status: 'active',
                       game_type: 'uno',
                       session_started_at: 'x',
                       game_duration_seconds: 1,
                       sessions_played: 3,
-                    },
+                    }),
                   }
                 : state.rereadError
                   ? { data: null, error: { message: 'boom' } }
                   : {
-                      data: {
+                      data: pick({
                         status: state.afterStatus,
                         sessions_played: state.afterRound,
                         session_started_at: state.afterStartedAt,
-                      },
+                      }),
                     }
             },
           }),
@@ -76,6 +82,15 @@ describe('POST /api/games/[code]/expire-uno', () => {
     state.afterRound = 3
     state.afterStartedAt = 'x'
     state.rereadError = false
+  })
+
+  it('both reads select the round identity (round count and start time)', async () => {
+    state.finished = false
+    state.afterStatus = 'finished'
+    state.afterRound = 4
+    const res = await call()
+    // a different finished round (round count differs) must not read as this round's finish
+    expect(res.status).toBe(409)
   })
 
   it('a landed finish answers success', async () => {

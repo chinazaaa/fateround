@@ -138,6 +138,18 @@ export function isCompleteUnoSessionRow(row: Record<string, unknown>): boolean {
   return UNO_SESSION_NOT_NULL_KEYS.every((key) => row[key] != null)
 }
 
+/**
+ * True when `next` is an OLDER version of the session than `prev` (by `updated_at`), so applying it would regress the
+ * view. A reload reads the session before its hands request resolves, so a realtime row that landed in between is
+ * newer and schedules no reload of its own; every apply path uses this one ordering.
+ */
+export function isOlderUnoSession(
+  next: { updated_at?: string | null } | null | undefined,
+  prev: { updated_at?: string | null } | null | undefined
+): boolean {
+  return !!(next && prev && next.updated_at && prev.updated_at && next.updated_at < prev.updated_at)
+}
+
 // `lie_index` is deliberately absent: it is revoked from the anon role (a bulk read of this
 // table handed over every player's lie). This roster read only needs to know WHO submitted;
 // the caller's own row, with its lie, comes from POST /api/two-truths/my-statement.

@@ -16,6 +16,9 @@ vi.mock('next/server', async (importOriginal) => ({
 vi.mock('server-only', () => ({}))
 
 let game: Record<string, unknown> = gameRow({ status: 'active', game_type: 'word_rush' })
+// the games row as read AFTER a lost compare-and-set (the second games select of one request)
+let reread: Record<string, unknown> | null = null
+let gameSelects = 0
 const resultReasonUpdates: unknown[] = []
 const supabase = makeSupabaseStub({
   games: ({ op, payload }) => {
@@ -23,7 +26,8 @@ const supabase = makeSupabaseStub({
       resultReasonUpdates.push(payload)
       return { data: null, error: null }
     }
-    return { data: game, error: null }
+    gameSelects += 1
+    return { data: gameSelects > 1 && reread ? reread : game, error: null }
   },
   rounds: () => ({ data: null, error: null }),
 })
@@ -43,6 +47,8 @@ beforeAll(async () => {
 
 beforeEach(() => {
   game = gameRow({ status: 'active', game_type: 'word_rush' })
+  reread = null
+  gameSelects = 0
   deferred.length = 0
   resultReasonUpdates.length = 0
   markGameFinished.mockReset()
@@ -85,6 +91,55 @@ describe('POST /api/games/[code]/finish-game — Word Rush bookkeeping', () => {
   it('a UNO lobby keeps the plain host finish', async () => {
     game = gameRow({ status: 'waiting', game_type: 'uno' })
     await post()
-    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: false })
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: false, onlyIfWaiting: true })
+  })
+})
+
+describe('POST /api/games/[code]/finish-game — a lost UNO compare-and-set is not a game end', () => {
+  const round = { session_started_at: '2026-06-01T12:00:00.000Z', sessions_played: 2 }
+  beforeEach(() => {
+    markGameFinished.mockResolvedValue({ error: null, won: false })
+  })
+  const settle = () => Promise.all(deferred)
+
+  it('answers "already ended" for the same finished round, with no notification and no host_ended stamp', async () => {
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    reread = { status: 'finished', ...round }
+    const res = await post()
+    await settle()
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: 'Game already ended' })
+    expect(deferred).toHaveLength(0)
+    expect(resultReasonUpdates).toEqual([])
+  })
+
+  it('is a conflict when Play Again reopened the room, and when a different round finished', async () => {
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    reread = { status: 'waiting', ...round }
+    expect((await post()).status).toBe(409)
+    gameSelects = 0
+    reread = { status: 'finished', ...round, sessions_played: 3 }
+    expect((await post()).status).toBe(409)
+    await settle()
+    expect(deferred).toHaveLength(0)
+  })
+
+  it('a lobby finish that lost to a started room is a conflict, to a finished one "already ended"; neither notifies', async () => {
+    game = gameRow({ status: 'waiting', game_type: 'uno' })
+    reread = { status: 'active', ...round }
+    expect((await post()).status).toBe(409)
+    gameSelects = 0
+    reread = { status: 'finished', ...round }
+    expect((await post()).status).toBe(400)
+    await settle()
+    expect(deferred).toHaveLength(0)
+  })
+
+  it('a won UNO finish still succeeds and notifies', async () => {
+    markGameFinished.mockResolvedValue({ error: null, won: true })
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    expect((await post()).status).toBe(200)
+    await settle()
+    expect(deferred).toHaveLength(1)
   })
 })
