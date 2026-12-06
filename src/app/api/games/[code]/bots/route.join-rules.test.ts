@@ -11,13 +11,16 @@ vi.mock('@/lib/game-admin', async (importOriginal) => ({
   assertHostGame: async () => ({
     error: null,
     status: 200,
-    game: { game_type: 'whot', status: 'waiting', max_players: 6 },
+    game: { game_type: GAME_TYPE, status: 'waiting', max_players: 6 },
   }),
 }))
 
+let GAME_TYPE = 'whot'
+let ON_RPC: (() => void) | null = null
 let RPC_ERRORS: ({ code?: string; message: string } | null)[] = []
-let ROSTER: { id: string; name: string; is_bot: boolean; spectator: boolean }[] = []
+let ROSTER: { id: string; name: string; is_bot: boolean; spectator: boolean; monopoly_token?: string | null }[] = []
 const rpcNames: string[] = []
+const rpcTokens: (string | null)[] = []
 
 const client = {
   from: () => {
@@ -33,8 +36,10 @@ const client = {
     }
     return chain
   },
-  rpc: async (_fn: string, args: { p_name: string }) => {
+  rpc: async (_fn: string, args: { p_name: string; p_monopoly_token: string | null }) => {
     rpcNames.push(args.p_name)
+    rpcTokens.push(args.p_monopoly_token)
+    ON_RPC?.()
     const error = RPC_ERRORS.length > 1 ? RPC_ERRORS.shift()! : (RPC_ERRORS[0] ?? null)
     return { data: error ? null : { outcome: 'ok', player_id: 'b1' }, error }
   },
@@ -60,6 +65,9 @@ beforeEach(async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
   ROSTER = []
   rpcNames.length = 0
+  rpcTokens.length = 0
+  GAME_TYPE = 'whot'
+  ON_RPC = null
   RPC_ERRORS = [null]
 })
 
@@ -96,5 +104,49 @@ describe('POST /api/games/[code]/bots — the trigger refuses the bot row', () =
     RPC_ERRORS = [{ code: '57014', message: 'canceling statement' }]
     const res = await addBot()
     expect(res.status).toBe(500)
+  })
+
+  describe('monopoly token on retry', () => {
+    const tokenTaken = {
+      code: '23505',
+      message: 'duplicate key value violates unique constraint "players_game_monopoly_token_unique"',
+    }
+
+    it('recomputes the token from the refreshed roster when a racing join takes it', async () => {
+      GAME_TYPE = 'monopoly'
+      RPC_ERRORS = [{ code: 'PJ002', message: 'players_join_name_taken' }, null]
+      ON_RPC = () => {
+        // Between attempts a human takes the token the first attempt picked.
+        if (rpcTokens.length === 1) {
+          ROSTER = [{ id: 'h1', name: 'Ann', is_bot: false, spectator: false, monopoly_token: rpcTokens[0] }]
+        }
+      }
+      const res = await addBot()
+      expect(res.status).toBe(200)
+      expect(rpcTokens).toHaveLength(2)
+      expect(rpcTokens[1]).not.toBeNull()
+      expect(rpcTokens[1]).not.toBe(rpcTokens[0])
+    })
+
+    it('a token collision is retried with a fresh roster, never a 500', async () => {
+      GAME_TYPE = 'monopoly'
+      RPC_ERRORS = [tokenTaken, null]
+      ON_RPC = () => {
+        if (rpcTokens.length === 1) {
+          ROSTER = [{ id: 'h1', name: 'Ann', is_bot: false, spectator: false, monopoly_token: rpcTokens[0] }]
+        }
+      }
+      const res = await addBot()
+      expect(res.status).toBe(200)
+      expect(rpcTokens[1]).not.toBe(rpcTokens[0])
+    })
+
+    it('exhausted token retries are the retryable 409', async () => {
+      GAME_TYPE = 'monopoly'
+      RPC_ERRORS = [tokenTaken]
+      const res = await addBot()
+      expect(res.status).toBe(409)
+      expect(rpcTokens).toHaveLength(3)
+    })
   })
 })

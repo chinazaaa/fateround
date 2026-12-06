@@ -59,6 +59,11 @@ function pickBotName(existing: Set<string>): string {
   return `Bot ${Date.now() % 1000}` // extraordinarily unlikely fallback
 }
 
+// A racing join took the Monopoly token this attempt picked (players_game_monopoly_token_unique).
+function isTokenTaken(error: { code?: string; message?: string; details?: string } | null): boolean {
+  return error?.code === '23505' && /monopoly_token/.test(`${error.message ?? ''} ${error.details ?? ''}`)
+}
+
 export async function POST(req: NextRequest, { params }: { params: Promise<{ code: string }> }) {
   const { code: raw } = await params
   const { data: body, error: bodyError } = await parseJsonBody(req, addSchema)
@@ -107,15 +112,6 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
     return NextResponse.json({ error: 'At least one seat must be reserved for a human' }, { status: 400 })
   }
 
-  let botName = pickBotName(new Set((roster ?? []).map((p) => p.name.toLowerCase())))
-
-  // Monopoly requires each seated player to carry a token (car/hat/dog/…) so
-  // the board can render their piece. Human joiners pick one in the join form;
-  // for bots we auto-pick the first unused token. If somehow the game already
-  // has all 10 tokens taken (impossible given max 6 players), we fall through
-  // to null — the engine tolerates it and the UI falls back to an ordinal glyph.
-  const monopolyToken = parseGameType(game.game_type) === 'monopoly' ? firstAvailableMonopolyToken(seated) : null
-
   // Phase 3 coin gate: first bot free, every subsequent bot costs
   // EXTRA_BOT_COST per bot per room (plan §"Inline (contextual)" and
   // §"Decisions" #6). The count+pricing+spend is delegated to the
@@ -136,15 +132,26 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   }
 
   // A join that committed between the roster read and the RPC's insert can take the name just picked
-  // (PJ002). The RPC rolls back whole (no charge), so re-read the roster and pick again rather than
-  // leaving the host at a dead end.
+  // (PJ002) or the Monopoly token just picked (unique index, 23505). The RPC rolls back whole (no charge),
+  // so re-read the roster and derive EVERYTHING from it again (name and token) rather than leaving the
+  // host at a dead end or resubmitting a stale value.
   let rpcResult: unknown
   let rpcErr: { code?: string; message: string } | null = null
+  let botName = ''
   for (let attempt = 0; attempt < BOT_NAME_ATTEMPTS; attempt += 1) {
+    let current = roster ?? []
     if (attempt > 0) {
       const { data: fresh } = await readRoster()
-      botName = pickBotName(new Set((fresh ?? roster ?? []).map((p) => p.name.toLowerCase())))
+      current = fresh ?? current
     }
+    botName = pickBotName(new Set(current.map((p) => p.name.toLowerCase())))
+    // Monopoly requires each seated player to carry a token (car/hat/dog/…) so the board can render
+    // their piece. Humans pick one in the join form; bots get the first unused token. If all are taken
+    // (impossible given max 6 players) we fall through to null — the engine tolerates it.
+    const monopolyToken =
+      parseGameType(game.game_type) === 'monopoly'
+        ? firstAvailableMonopolyToken(current.filter((p) => !p.spectator))
+        : null
     const res = await supabase.rpc('add_extra_bot', {
       p_game_id: code,
       p_profile_id: profileId,
@@ -156,7 +163,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
     })
     rpcResult = res.data
     rpcErr = res.error
-    if (playerJoinRejection(rpcErr) !== 'name_taken') break
+    if (playerJoinRejection(rpcErr) !== 'name_taken' && !isTokenTaken(rpcErr)) break
   }
   if (rpcErr) {
     // The players_enforce_join_rules trigger is the authority on seats and names: a human join that
@@ -165,8 +172,11 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
     if (rejection === 'lobby_full') {
       return NextResponse.json({ error: 'Room is already full — remove a player first' }, { status: 400 })
     }
-    if (rejection === 'name_taken') {
-      return NextResponse.json({ error: 'A player just took that bot name — try again' }, { status: 409 })
+    if (rejection === 'name_taken' || isTokenTaken(rpcErr)) {
+      return NextResponse.json(
+        { error: 'A player just joined and took that name or token — try again' },
+        { status: 409 }
+      )
     }
     return NextResponse.json({ error: internalErrorMessage('bots', rpcErr) }, { status: 500 })
   }
