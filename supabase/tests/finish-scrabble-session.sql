@@ -159,6 +159,31 @@ begin
   perform pg_temp.assert_eq('3b the valid retry still repairs', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,true');
 end $$;
 
+-- 3d. A state write naming a player WITHOUT a state row in this game (nobody, or a player of ANOTHER game) against a finished
+--     session whose games row is still active is `invalid` before the repair writes anything: no games flip, no bookkeeping marker,
+--     no score applied. The same request with only this game's players (or none) still repairs.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GS3D', 35);
+  v_out jsonb;
+begin
+  perform pg_temp.mk('GS3E', 36);
+  update public.scrabble_sessions set phase = 'finished' where game_id = 'GS3D';
+  v_out := public.finish_scrabble_session('GS3D', v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(999), 'score', 5)));
+  perform pg_temp.assert_eq('3d unknown player', v_out->>'status' || ',' || (v_out->>'reason') || ',' || (v_out->>'games_flipped'), 'invalid,state_write,false');
+  v_out := public.finish_scrabble_session('GS3D', v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(361), 'score', 5)));
+  perform pg_temp.assert_eq('3d player of another game', v_out->>'status' || ',' || (v_out->>'reason') || ',' || (v_out->>'games_flipped'), 'invalid,state_write,false');
+  v_out := public.finish_scrabble_session('GS3D', v_v, '{}'::jsonb, jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(351), 'score', 5), jsonb_build_object('player_id', pg_temp.pid(361), 'score', 5)));
+  perform pg_temp.assert_eq('3d one foreign write among valid ones', v_out->>'status', 'invalid');
+  perform pg_temp.assert_eq('3d the game was not flipped', (pg_temp.g('GS3D')).status, 'active');
+  perform pg_temp.assert_eq('3d no marker was left', (pg_temp.g('GS3D')).finish_bookkeeping is null, true);
+  perform pg_temp.assert_eq('3d no score was applied', (pg_temp.st('GS3D', 35, 1)).score, 10);
+  v_out := public.finish_scrabble_session('GS3D', v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(351), 'score', -1)));
+  perform pg_temp.assert_eq('3d a valid retry still repairs', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,true');
+  perform pg_temp.assert_eq('3d the repair never reapplies a score', (pg_temp.st('GS3D', 35, 1)).score, 10);
+end $$;
+
 -- 3c. A finished session whose game was ALREADY published (a leave or another finish got there first): the repair flips nothing,
 --     leaves the published finished_at and marker alone, and reports that finished_at.
 do $$

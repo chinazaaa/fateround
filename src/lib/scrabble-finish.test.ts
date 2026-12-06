@@ -527,3 +527,49 @@ describe('a leave that ends the round never publishes a finish another writer al
     expect(db.game.finished_at).not.toBeNull()
   })
 })
+
+describe('a lost or repeated finish is only a success once the game is published as finished', () => {
+  it('a leave that finished the session but has not published the game yet: skipped, never success', async () => {
+    const db = setup()
+    db.hooks.rpcResult = { status: 'lost', games_flipped: false }
+    db.hooks.beforeRpc = () => {
+      // the leave wrote phase `finished`; its games update has not happened
+      db.session.phase = 'finished'
+    }
+    const result = await finishScrabbleGameEarly(db.supabase, 'G')
+    expect(result).toEqual({ error: null, skipped: true })
+    expect(db.game.status).toBe('active')
+    expect(db.game.finished_at).toBeNull()
+    expect(bookkeeping.calls).toBe(0)
+  })
+
+  it('the same for the timer expiry (whole-game expiry never reports a finished game that is still active)', async () => {
+    const expiredGame = { timer_seconds: 0, game_duration_seconds: 60, session_started_at: '2026-01-01T00:00:00.000Z' }
+    const db = setup({ game: expiredGame })
+    db.hooks.rpcResult = { status: 'lost', games_flipped: false }
+    db.hooks.beforeRpc = () => {
+      db.session.phase = 'finished'
+    }
+    const result = await finishExpiredScrabbleGame(db.supabase, { id: 'G', ...expiredGame } as never)
+    expect(result).toEqual({ finished: false })
+    expect(db.game.status).toBe('active')
+  })
+
+  it('an already-finished answer while the game row is not finished is skipped as well', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    db.hooks.rpcResult = { status: 'already_finished', games_flipped: false }
+    const result = await finishScrabbleGameEarly(db.supabase, 'G')
+    expect(result).toEqual({ error: null, skipped: true })
+  })
+
+  it('a lost finish whose game another writer published as finished is a success', async () => {
+    const db = setup()
+    db.hooks.rpcResult = { status: 'lost', games_flipped: false }
+    db.hooks.beforeRpc = () => {
+      db.session.phase = 'finished'
+      db.game.status = 'finished'
+      db.game.finished_at = '2026-01-01T00:00:05.000Z'
+    }
+    expect(await finishScrabbleGameEarly(db.supabase, 'G')).toEqual({ error: null })
+  })
+})

@@ -161,36 +161,53 @@ async function finalizeScrabbleSession(
     })
   }
   if (finished.error) return { error: finished.error }
-  if (finished.won || finished.already) return { error: null }
+  if (finished.won) return { error: null }
   // The finish was decided about another round (a rematch happened): never read the retained finished session of
   // the earlier round as "someone finished it".
   if (finished.roundMismatch) return { error: null, skipped: true }
-  // Lost the claim. If the SAME round is finished now, someone else ended it (success). If it is still running, a play /
-  // pass moved the session first; if the round differs (a rematch was started, even finished, meanwhile) or cannot be
-  // confirmed, this request did not end its round: skipped.
+  // Not this call's own finish (lost claim, or the session was already finished). Success is only reported for a round whose RESULT
+  // is published: the session of the SAME round is finished AND its games row is finished (same round identity, same finished_at).
+  // A session that is finished while the games row is still active (a leave wrote the session and has not published the game yet,
+  // or its publication failed) is not a finished game: skipped (the route answers 409), nothing is claimed. If the round is still
+  // running, a play / pass moved the session first; if the round differs (a rematch was started, even finished, meanwhile) or cannot
+  // be confirmed, this request did not end its round: skipped.
   const { session: after, error: rereadError } = await loadSession(supabase, gameId)
   if (rereadError) return { error: rereadError }
   if (after?.phase !== 'finished') return { error: null, skipped: true }
   const nowRound = await loadRoundIdentity(supabase, gameId)
   if (nowRound.error) return { error: nowRound.error }
-  const same = nowRound.sessionsPlayed === claimedRound.sessionsPlayed && nowRound.startedAt === claimedRound.startedAt
+  const same =
+    nowRound.sessionsPlayed === claimedRound.sessionsPlayed &&
+    nowRound.startedAt === claimedRound.startedAt &&
+    nowRound.status === 'finished' &&
+    nowRound.finishedAt !== null &&
+    (claimedRound.finishedAt === null || claimedRound.finishedAt === nowRound.finishedAt)
   return same ? { error: null } : { error: null, skipped: true }
 }
 
-/** The identity of the round currently in the games row (`sessions_played` + `session_started_at`). */
+/** The identity of the round currently in the games row (`sessions_played` + `session_started_at`) and its publication
+ *  (`status` + `finished_at`). */
 async function loadRoundIdentity(
   supabase: SupabaseClient,
   gameId: string
-): Promise<{ error?: string; sessionsPlayed: number | null; startedAt: string | null }> {
+): Promise<{
+  error?: string
+  sessionsPlayed: number | null
+  startedAt: string | null
+  status: string | null
+  finishedAt: string | null
+}> {
   const { data, error } = await supabase
     .from('games')
-    .select('sessions_played, session_started_at')
+    .select('sessions_played, session_started_at, status, finished_at')
     .eq('id', gameId)
     .maybeSingle()
   return {
     error: error ? internalErrorMessage('scrabble', error) : undefined,
     sessionsPlayed: (data?.sessions_played as number | null | undefined) ?? null,
     startedAt: (data?.session_started_at as string | null | undefined) ?? null,
+    status: (data?.status as string | null | undefined) ?? null,
+    finishedAt: (data?.finished_at as string | null | undefined) ?? null,
   }
 }
 

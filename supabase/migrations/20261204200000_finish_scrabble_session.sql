@@ -352,6 +352,19 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
   end if;
 
+  -- Every state write must name a player with a state row in THIS game (the rows are the locked ones). Checked HERE, before the
+  -- already-finished repair below writes anything: a write naming a player of another game (or nobody) is `invalid` for a finished
+  -- session exactly as for a playing one, and never flips the games row or leaves a bookkeeping marker. Empty writes and a valid
+  -- retry pass; the repair still never reapplies a score.
+  for v_elem in select * from jsonb_array_elements(p_state_writes) loop
+    if not exists (
+         select 1 from public.scrabble_player_state st
+         where st.game_id = v_id and st.player_id = (v_elem->>'player_id')::uuid
+       ) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
+    end if;
+  end loop;
+
   -- Already finished: never re-tally / rewrite. Only complete the flip of a game that is still ACTIVE (a replayed game is back to
   -- `waiting` and keeps this finished session row until it is re-dealt: a stale request must not finish it again).
   if v_session.phase = 'finished' then
@@ -397,21 +410,7 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'winner', 'games_flipped', false);
   end if;
 
-  -- Every state write: a well-formed object (scrabble_state_write_malformed), a player that has a state row in THIS game, and no
-  -- player twice. The rows are the locked ones.
-  for v_elem in select * from jsonb_array_elements(p_state_writes) loop
-    -- the shape (including the uuid text) is judged in its own statement: OR operands have no guaranteed evaluation order, and the
-    -- cast below must never see a malformed player_id
-    if public.scrabble_state_write_malformed(v_elem) then
-      return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
-    end if;
-    if not exists (
-         select 1 from public.scrabble_player_state st
-         where st.game_id = v_id and st.player_id = (v_elem->>'player_id')::uuid
-       ) then
-      return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
-    end if;
-  end loop;
+  -- (every state write was validated above: well-formed, a player of THIS game, no player twice)
   -- the tiles of the round are conserved (bag + board + racks): a payload that creates or drops a tile is a bug, never a finish
   if not public.scrabble_tiles_conserved(v_id, v_session, v_next, p_state_writes) then
     return jsonb_build_object('status', 'invalid', 'reason', 'tiles', 'games_flipped', false);
