@@ -21,9 +21,8 @@ type InsertResult = { data: Record<string, unknown> | null; error: { code?: stri
 let GAME: Record<string, unknown> = {}
 // Applied to GAME when a `players` insert runs: the game moving on between the route's read and the refusal.
 let FLIP_ON_INSERT: Record<string, unknown> | null = null
-// Makes every games read after the first players insert fail (the refusal-time re-read).
-let REREAD_FAILS = false
-let insertRan = false
+// Head count the roster count queries report (the route's own seat pre-check).
+let PLAYER_COUNT = 0
 // One entry is consumed per `players` insert; the last one repeats.
 let INSERT_RESULTS: InsertResult[] = []
 const inserts: Record<string, unknown>[] = []
@@ -46,14 +45,10 @@ function makeClient() {
         delete: () => chain,
         order: () => chain,
         limit: () => chain,
-        maybeSingle: async () =>
-          table === 'games' && REREAD_FAILS && insertRan
-            ? { data: null, error: { message: 'read failed' } }
-            : { data: table === 'games' ? GAME : null, error: null },
+        maybeSingle: async () => ({ data: table === 'games' ? GAME : null, error: null }),
         insert: (row: Record<string, unknown>) => {
           if (table === 'players') {
             inserts.push(row)
-            insertRan = true
             if (FLIP_ON_INSERT) GAME = { ...GAME, ...FLIP_ON_INSERT }
           }
           return {
@@ -63,7 +58,7 @@ function makeClient() {
             }),
           }
         },
-        then: (resolve: (v: unknown) => unknown) => resolve({ data: [], count: 0, error: null }),
+        then: (resolve: (v: unknown) => unknown) => resolve({ data: [], count: PLAYER_COUNT, error: null }),
       }
       return chain
     },
@@ -94,8 +89,7 @@ beforeEach(async () => {
   POST ??= (await import('./route')).POST
   inserts.length = 0
   FLIP_ON_INSERT = null
-  REREAD_FAILS = false
-  insertRan = false
+  PLAYER_COUNT = 0
   INSERT_RESULTS = [{ data: null, error: FULL }]
   vi.spyOn(console, 'error').mockImplementation(() => {})
 })
@@ -126,8 +120,8 @@ describe('POST /api/players — a join the database trigger refuses', () => {
     INSERT_RESULTS = [{ data: null, error: FULL }]
     const res = await join({ monopolyToken: 'car' })
     expect(res.status).toBe(400)
-    // allow_viewers defaults on, so the "watch instead" flag is present, as seatFullGate returns it.
-    await expect(res.json()).resolves.toEqual({ error: full, full: true })
+    // A race loser never gets the watch flag, even though allow_viewers defaults on.
+    await expect(res.json()).resolves.toEqual({ error: full })
     expect(inserts).toHaveLength(1)
   })
 
@@ -139,39 +133,35 @@ describe('POST /api/players — a join the database trigger refuses', () => {
     await expect(res.json()).resolves.toEqual({ error: taken })
   })
 
-  it('active codewords: a race loser gets the plain full 400 (a watch retry would be rejected)', async () => {
-    game('codewords', { status: 'active' })
+  // A race loser (refused by the trigger after the route's pre-checks passed) can never be promised a
+  // working "watch instead": the later viewer request depends on state that may change in between.
+  // [label, game type, state of the game when the route read it, state it is in when the insert is refused]
+  const states: [string, string, Record<string, unknown>, Record<string, unknown>][] = [
+    ['waiting', 'uno', {}, {}],
+    ['waiting codewords', 'codewords', {}, {}],
+    ['started meanwhile', 'uno', {}, { status: 'active' }],
+    ['codewords started meanwhile', 'codewords', {}, { status: 'active' }],
+    ['finished meanwhile', 'uno', {}, { status: 'finished' }],
+    ['viewers disabled', 'uno', { allow_viewers: false }, {}],
+    ['viewers disabled meanwhile', 'uno', {}, { allow_viewers: false }],
+  ]
+
+  it.each(states)('%s: a race loser never gets the watch offer', async (_label, type, extra, flip) => {
+    game(type, extra)
+    FLIP_ON_INSERT = flip
     const res = await join({ joinAsViewer: false })
     expect(res.status).toBe(400)
     await expect(res.json()).resolves.toEqual({ error: 'This game is full' })
+    expect(inserts).toHaveLength(1)
   })
 
-  it('waiting codewords: a race loser still gets the watch-instead flag', async () => {
-    game('codewords')
+  it('a pre-check refusal (no seat before the insert) still offers watch instead', async () => {
+    game('uno', { max_players: 1 })
+    PLAYER_COUNT = 99
     const res = await join()
+    expect(res.status).toBe(400)
     await expect(res.json()).resolves.toEqual({ error: 'This game is full', full: true })
-  })
-
-  it('codewords that started after the route read it: the race loser gets the plain full 400', async () => {
-    game('codewords')
-    FLIP_ON_INSERT = { status: 'active' }
-    const res = await join()
-    expect(res.status).toBe(400)
-    await expect(res.json()).resolves.toEqual({ error: 'This game is full' })
-  })
-
-  it('codewords still waiting at refusal time keeps the watch offer', async () => {
-    game('codewords')
-    FLIP_ON_INSERT = { status: 'waiting' }
-    await expect((await join()).json()).resolves.toEqual({ error: 'This game is full', full: true })
-  })
-
-  it('no watch offer when the refusal-time game re-read fails', async () => {
-    game('codewords')
-    REREAD_FAILS = true
-    const res = await join()
-    expect(res.status).toBe(400)
-    await expect(res.json()).resolves.toEqual({ error: 'This game is full' })
+    expect(inserts).toHaveLength(0)
   })
 
   it('omits the watch-instead flag when the game does not allow viewers (plain full error)', async () => {
