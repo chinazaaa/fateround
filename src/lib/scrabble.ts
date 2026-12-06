@@ -1276,7 +1276,10 @@ export async function removeScrabblePlayer(
     if (sessionError) return { error: internalErrorMessage('scrabble', sessionError) }
 
     await supabase.from('scrabble_player_state').delete().eq('game_id', gameId).eq('player_id', playerId)
-    if (finishing) await markGameFinished(supabase, gameId)
+    // The leave's finish is a compare-and-set: a host / timer finish that repaired the (now finished) session and published the game
+    // in the gap since the session write above has already stamped `finished_at` and owns the bookkeeping; this must not publish the
+    // same round a second time.
+    if (finishing) await markGameFinished(supabase, gameId, undefined, { onlyIfActive: true })
     const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
     return { error: error?.message ?? null }
   }

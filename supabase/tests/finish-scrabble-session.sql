@@ -151,10 +151,30 @@ begin
   perform pg_temp.assert_eq('3b a malformed state write', pg_temp.finish('GS3B', v_v, '{}', '[{"player_id":"nope"}]'), 'invalid');
   perform pg_temp.assert_eq('3b a duplicated state write', pg_temp.finish('GS3B', v_v, '{}', jsonb_build_array(
     jsonb_build_object('player_id', pg_temp.pid(331), 'score', 1), jsonb_build_object('player_id', pg_temp.pid(331), 'score', 2))), 'invalid');
+  perform pg_temp.assert_eq('3b an unconvertible winner', pg_temp.finish('GS3B', v_v, '{"winner_player_id":"not-a-uuid"}', '[]'), 'invalid');
+  perform pg_temp.assert_eq('3b an unconvertible turn_order', pg_temp.finish('GS3B', v_v, '{"turn_order":"nope"}', '[]'), 'invalid');
   perform pg_temp.assert_eq('3b the game was not flipped', (pg_temp.g('GS3B')).status, 'active');
   perform pg_temp.assert_eq('3b no marker was left', (pg_temp.g('GS3B')).finish_bookkeeping is null, true);
   v_out := public.finish_scrabble_session('GS3B', v_v, '{}'::jsonb, '[]'::jsonb);
   perform pg_temp.assert_eq('3b the valid retry still repairs', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,true');
+end $$;
+
+-- 3c. A finished session whose game was ALREADY published (a leave or another finish got there first): the repair flips nothing,
+--     leaves the published finished_at and marker alone, and reports that finished_at.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GS3C', 34);
+  v_pub timestamptz := '2026-01-02T03:04:05Z';
+  v_out jsonb;
+begin
+  update public.scrabble_sessions set phase = 'finished' where game_id = 'GS3C';
+  update public.games set status = 'finished', finished_at = v_pub, finish_bookkeeping = jsonb_build_object('finished_at', v_pub, 'attempts', 0) where id = 'GS3C';
+  v_out := public.finish_scrabble_session('GS3C', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('3c status', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,false');
+  perform pg_temp.assert_eq('3c reported finished_at', (v_out->>'finished_at')::timestamptz, v_pub);
+  perform pg_temp.assert_eq('3c finished_at kept', (pg_temp.g('GS3C')).finished_at, v_pub);
+  perform pg_temp.assert_eq('3c marker kept', (pg_temp.g('GS3C')).finish_bookkeeping->>'attempts', '0');
+  perform pg_temp.assert_eq('3c marker time kept', ((pg_temp.g('GS3C')).finish_bookkeeping->>'finished_at')::timestamptz, v_pub);
 end $$;
 
 -- 4. Stale version: lost, nothing written.
@@ -312,6 +332,9 @@ begin
   perform pg_temp.assert_eq('9 the game stays active', (pg_temp.g('GM1')).status, 'active');
   perform pg_temp.assert_eq('9 no marker', (pg_temp.g('GM1')).finish_bookkeeping is null, true);
   -- integer columns are validated before the cast; negative scores and a null clock stay valid
+  -- a malformed player_id is `invalid` (a shape check in its own statement), never a raised uuid cast error
+  perform pg_temp.assert_eq('9 malformed player id', pg_temp.move('GM1', (pg_temp.sess('GM1')).updated_at, '{}', '[{"player_id":"x","score":1}]'), 'invalid');
+  perform pg_temp.assert_eq('9 malformed player id (reason)', public.apply_scrabble_move('GM1', (pg_temp.sess('GM1')).updated_at, '{}'::jsonb, '[{"player_id":"x","score":1}]'::jsonb)->>'reason', 'state_write');
   perform pg_temp.assert_eq('9 fractional score', pg_temp.move('GM1', (pg_temp.sess('GM1')).updated_at, '{}', jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'score', 1.5))), 'invalid');
   perform pg_temp.assert_eq('9 huge score', pg_temp.move('GM1', (pg_temp.sess('GM1')).updated_at, '{}', jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'score', 99999999999))), 'invalid');
   perform pg_temp.assert_eq('9 fractional clock', pg_temp.move('GM1', (pg_temp.sess('GM1')).updated_at, '{}', jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'clock_ms_remaining', 2.5))), 'invalid');

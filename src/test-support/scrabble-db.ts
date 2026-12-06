@@ -63,6 +63,8 @@ export function makeScrabbleDb(init: {
   const directWrites: string[] = []
   const hooks: {
     beforeRpc?: (name: string, args: Row) => void
+    /** Runs after a direct write to the session row (the leave path's own update), before its next statement. */
+    afterSessionWrite?: () => void
     rpcError?: string
     rpcErrorCode?: string
     rpcResult?: Row
@@ -217,8 +219,21 @@ export function makeScrabbleDb(init: {
       if (op === 'select' && table === 'players') return { data: players.map((p) => ({ ...p })), error: null }
       if (op !== 'select') directWrites.push(`${op} ${table}`)
       if (op === 'update' && table === 'games') {
+        // a `.eq('status', ...)` compare-and-set only matches while the row still has that value
+        if (Object.entries(filters).some(([col, val]) => col !== 'id' && game[col] !== val))
+          return { data: [], error: null }
         Object.assign(game, payload as Row)
         return { data: [{ id: game.id }], error: null }
+      }
+      if (op === 'update' && table === 'scrabble_sessions') {
+        Object.assign(session, payload as Row)
+        hooks.afterSessionWrite?.()
+        return { data: [{ id: session.id }], error: null }
+      }
+      if (op === 'delete' && table === 'scrabble_player_state') {
+        const keep = states.filter((st) => st.player_id !== filters.player_id)
+        states.splice(0, states.length, ...keep)
+        return { data: [], error: null }
       }
       return { data: [], error: null }
     }

@@ -6,6 +6,7 @@ import {
   processScrabbleExpireTurn,
   processScrabblePass,
   processScrabblePlay,
+  removeScrabblePlayer,
 } from './scrabble'
 import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from './api-errors'
 import { makeScrabbleDb, scrabbleSession, scrabbleState, totalTiles, type Row } from '@/test-support/scrabble-db'
@@ -84,6 +85,11 @@ describe('a non-finishing move is ONE apply_scrabble_move call', () => {
     expect(db.session.current_turn_index).toBe(1)
     expect(db.session.phase).toBe('playing')
     expect(db.states[0].rack).toHaveLength(7) // two played, two drawn
+    // the tile changes were stored, not only the score and the turn: A and T are on the board, X and Y left the bag and joined the rack
+    const board = db.session.board as ({ letter: string } | null)[][]
+    expect([board[7][7]?.letter, board[7][8]?.letter]).toEqual(['A', 'T'])
+    expect(db.session.bag).toEqual(['Z', 'Q', 'J'])
+    expect(db.states[0].rack).toEqual(['E', 'S', 'R', 'N', 'O', 'X', 'Y'])
     expect(db.states[0].score).toBeGreaterThan(10)
     expect(db.states[1].rack).toEqual(['D', 'I', 'L', 'K', 'M', 'P', 'U'])
     expect(totalTiles(db.session, db.states)).toBe(before)
@@ -482,5 +488,42 @@ describe('the turn expiry', () => {
     const db = setup({ session: { phase: 'finished' } })
     expect(await processScrabbleExpireTurn(db.supabase, 'G')).toEqual({})
     expect(db.rpcCalls).toEqual([])
+  })
+})
+
+describe('a leave that ends the round never publishes a finish another writer already published', () => {
+  it("a finish that lands between the leave's session write and its games write keeps its finished_at and marker", async () => {
+    const db = setup()
+    const published = '2026-01-01T00:00:05.000Z'
+    // the host / timer finish repairs the finished session and publishes the game inside the gap
+    db.hooks.afterSessionWrite = () => {
+      db.hooks.afterSessionWrite = undefined
+      void db.supabase.rpc('finish_scrabble_session', {
+        p_game_id: 'G',
+        p_expected_updated_at: 'x',
+        p_session_patch: {},
+        p_state_writes: [],
+        p_round: null,
+      })
+      db.game.finished_at = published
+      db.game.finish_bookkeeping = { finished_at: published, attempts: 0 }
+    }
+
+    const result = await removeScrabblePlayer(db.supabase, 'G', 'B', 'Bob')
+
+    expect(result).toEqual({ error: null })
+    expect(db.session.phase).toBe('finished')
+    expect(db.game.status).toBe('finished')
+    // exactly one finish was published for the round: the leave's compare-and-set lost and replaced nothing
+    expect(db.game.finished_at).toBe(published)
+    expect(db.game.finish_bookkeeping).toEqual({ finished_at: published, attempts: 0 })
+  })
+
+  it('a leave that is the only writer still publishes the finish', async () => {
+    const db = setup()
+    expect(await removeScrabblePlayer(db.supabase, 'G', 'B', 'Bob')).toEqual({ error: null })
+    expect(db.session.phase).toBe('finished')
+    expect(db.game.status).toBe('finished')
+    expect(db.game.finished_at).not.toBeNull()
   })
 })

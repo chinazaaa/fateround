@@ -336,6 +336,22 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'state_write_duplicate', 'games_flipped', false);
   end if;
 
+  -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error. It is checked HERE,
+  -- before the already-finished repair below publishes anything: an unconvertible patch must never flip the games row or leave a
+  -- bookkeeping marker. (The checks that depend on the current board, racks and rotation stay after the repair, so a valid retry of
+  -- a finish still repairs.)
+  begin
+    v_next := jsonb_populate_record(v_session, p_session_patch);
+  exception when others then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end;
+  -- the rotation is one-dimensional AND one-based (a `[2:3]={..}` array literal keeps its lower bound through jsonb_populate_record,
+  -- and the turn logic indexes it from 1)
+  if p_session_patch ? 'turn_order'
+     and (array_ndims(v_next.turn_order) > 1 or array_lower(v_next.turn_order, 1) is distinct from 1) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end if;
+
   -- Already finished: never re-tally / rewrite. Only complete the flip of a game that is still ACTIVE (a replayed game is back to
   -- `waiting` and keeps this finished session row until it is re-dealt: a stale request must not finish it again).
   if v_session.phase = 'finished' then
@@ -347,7 +363,9 @@ begin
           finish_bookkeeping = jsonb_build_object('finished_at', v_now, 'attempts', 0)
       where id = v_id and status = 'active';
     v_flipped := found;
-    return jsonb_build_object('status', 'already_finished', 'games_flipped', v_flipped);
+    -- a game this call did not flip (a leave or another finish already published it) keeps the finished_at it was published with
+    return jsonb_build_object('status', 'already_finished', 'games_flipped', v_flipped,
+      'finished_at', case when v_flipped then v_now else (select g.finished_at from public.games g where g.id = v_id) end);
   end if;
 
   if v_session.updated_at <> p_expected_updated_at then
@@ -366,19 +384,7 @@ begin
     return jsonb_build_object('status', 'lost', 'reason', 'game_ended', 'games_flipped', false);
   end if;
 
-  -- ---- validation continues (nothing is written until all of it passes) ----
-  -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
-  begin
-    v_next := jsonb_populate_record(v_session, p_session_patch);
-  exception when others then
-    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
-  end;
-  -- the rotation is one-dimensional AND one-based (a `[2:3]={..}` array literal keeps its lower bound through jsonb_populate_record,
-  -- and the turn logic indexes it from 1)
-  if p_session_patch ? 'turn_order'
-     and (array_ndims(v_next.turn_order) > 1 or array_lower(v_next.turn_order, 1) is distinct from 1) then
-    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
-  end if;
+  -- ---- validation continues (nothing is written until all of it passes; the patch's type conversion already ran above) ----
   -- A finish never changes the round's rotation (compared with the session row LOCKED above, not the caller's earlier read): a
   -- supplied rotation could add, substitute, duplicate or drop a seat. A patch without a rotation is the normal case.
   if p_session_patch ? 'turn_order' and v_next.turn_order is distinct from v_session.turn_order then
@@ -394,8 +400,12 @@ begin
   -- Every state write: a well-formed object (scrabble_state_write_malformed), a player that has a state row in THIS game, and no
   -- player twice. The rows are the locked ones.
   for v_elem in select * from jsonb_array_elements(p_state_writes) loop
-    if public.scrabble_state_write_malformed(v_elem)
-       or not exists (
+    -- the shape (including the uuid text) is judged in its own statement: OR operands have no guaranteed evaluation order, and the
+    -- cast below must never see a malformed player_id
+    if public.scrabble_state_write_malformed(v_elem) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
+    end if;
+    if not exists (
          select 1 from public.scrabble_player_state st
          where st.game_id = v_id and st.player_id = (v_elem->>'player_id')::uuid
        ) then
@@ -554,8 +564,12 @@ begin
   end if;
 
   for v_elem in select * from jsonb_array_elements(p_state_writes) loop
-    if public.scrabble_state_write_malformed(v_elem)
-       or not exists (
+    -- the shape (including the uuid text) is judged in its own statement: OR operands have no guaranteed evaluation order, and the
+    -- cast below must never see a malformed player_id
+    if public.scrabble_state_write_malformed(v_elem) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'state_write');
+    end if;
+    if not exists (
          select 1 from public.scrabble_player_state st
          where st.game_id = v_id and st.player_id = (v_elem->>'player_id')::uuid
        ) then
