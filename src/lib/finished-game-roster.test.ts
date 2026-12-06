@@ -30,6 +30,19 @@ const deleteHandler = (() => {
 })()
 
 /**
+ * Whether a finished-status guard `if` ENDS with an unconditional `return retainedLeaveResponse(...)`: the last statement of its own
+ * block (not one nested in an `if`, a loop or a `try`, which a finished leave could skip), and no `else` that could bypass it.
+ */
+function endsWithUnconditionalRetainedReturn(guard: ts.IfStatement): boolean {
+  if (guard.elseStatement || !ts.isBlock(guard.thenStatement)) return false
+  const last = guard.thenStatement.statements[guard.thenStatement.statements.length - 1]
+  if (!last || !ts.isReturnStatement(last) || !last.expression) return false
+  let e: ts.Expression = last.expression
+  while (ts.isAwaitExpression(e) || ts.isParenthesizedExpression(e)) e = e.expression
+  return ts.isCallExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === 'retainedLeaveResponse'
+}
+
+/**
  * The call expressions of the two functions that make up the leave (the `DELETE` handler and `removePlayer`), found with the TypeScript
  * parser, so a comment or a string that merely contains a call's text is not a call, the quote style of a literal does not matter, and a
  * helper declared elsewhere in the file (never called by the leave) does not count.
@@ -96,6 +109,8 @@ const deleteCalls = (() => {
     guardAt: guard ? guard.getStart(file) : -1,
     /** The guard statement's own source text. */
     guardText: guard ? guard.getText(file) : '',
+    /** Whether the guard ends with an unconditional `return retainedLeaveResponse(...)` (AST, not text). */
+    guardEndsWithRetainedReturn: guard ? endsWithUnconditionalRetainedReturn(guard) : false,
     /** Start offsets of the `if (isXGame(gameType))` branches of `removePlayer`. */
     branchStarts,
     /** Start offsets of calls to the plain function `name(...)` in the executable body of `removePlayer`. */
@@ -141,9 +156,43 @@ describe('removal from a finished game', () => {
     expect(deleteHandler).toMatch(/return NextResponse\.json\(\{ success: true, retained: true \}\)/)
     // ...and that the guard itself RETURNS it (the helper's declaration alone proves nothing: a finished seat would fall through to the
     // engine's bare delete if the guard stopped returning it).
-    expect(deleteCalls.guardText, 'the finished branch returns the retained response').toMatch(
-      /return\s+retainedLeaveResponse\(/
-    )
+    expect(
+      deleteCalls.guardEndsWithRetainedReturn,
+      'the finished branch ends with an unconditional retained response (a finished leave never reaches an engine seat delete)'
+    ).toBe(true)
+  })
+
+  it('the retained-return matcher rejects a conditional, nested or bypassable return', () => {
+    const guardOf = (src: string) => {
+      const f = ts.createSourceFile('x.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+      return f.statements[0] as ts.IfStatement
+    }
+    const finished = "game.status === 'finished'"
+    expect(
+      endsWithUnconditionalRetainedReturn(guardOf(`if (${finished}) { a(); return retainedLeaveResponse(id, p) }`))
+    ).toBe(true)
+    expect(
+      endsWithUnconditionalRetainedReturn(guardOf(`if (${finished}) { return await retainedLeaveResponse(id, p) }`))
+    ).toBe(true)
+    // Nested in an extra condition that can exclude a game type.
+    expect(
+      endsWithUnconditionalRetainedReturn(
+        guardOf(`if (${finished}) { if (!isMahjongGame(t)) { return retainedLeaveResponse(id, p) } }`)
+      )
+    ).toBe(false)
+    // A conditional return followed by something else.
+    expect(
+      endsWithUnconditionalRetainedReturn(
+        guardOf(`if (${finished}) { if (x) return retainedLeaveResponse(id, p); return NextResponse.json({}) }`)
+      )
+    ).toBe(false)
+    // An else branch, or a different return.
+    expect(
+      endsWithUnconditionalRetainedReturn(
+        guardOf(`if (${finished}) { return retainedLeaveResponse(id, p) } else { go() }`)
+      )
+    ).toBe(false)
+    expect(endsWithUnconditionalRetainedReturn(guardOf(`if (${finished}) { go() }`))).toBe(false)
   })
 
   it('answers 200, because the client navigates away either way', () => {

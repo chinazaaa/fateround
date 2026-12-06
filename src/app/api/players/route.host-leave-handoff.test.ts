@@ -64,15 +64,32 @@ vi.mock('@/lib/codewords', async (importOriginal) => ({
 }))
 // Word Rush's own per-player bookkeeping (roster / prompt setter) is not what these tests are about: the sync before the removal
 // is scripted (`rollback` is what it would undo) and the undo is recorded.
-const wordRushSync = vi.hoisted(() => ({ rollback: null as unknown, reverts: [] as unknown[], syncCalls: 0 }))
+// `store`, when set, is the game's live Word Rush session row (one row per game, written by game id, as the real helpers do): the sync
+// removes the player from it and the undo writes the snapshot back, so a test can see what a write did to whichever generation is current.
+type WordRushRow = { roster: string[]; prompt_setter_player_id: string | null }
+const wordRushSync = vi.hoisted(() => ({
+  rollback: null as unknown,
+  reverts: [] as unknown[],
+  syncCalls: 0,
+  store: null as { current: { roster: string[]; prompt_setter_player_id: string | null } } | null,
+}))
 vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/word-rush-server')>()),
-  syncWordRushAfterPlayerRemoved: async () => (
-    wordRushSync.syncCalls++,
-    wordRushSync.rollback ? { rollback: wordRushSync.rollback } : {}
-  ),
-  revertWordRushRosterAfterFailedPlayerDelete: async (_s: unknown, _g: string, snapshot: unknown) => {
+  ...(await importOriginal()),
+  syncWordRushAfterPlayerRemoved: async (_s: unknown, _g: string, playerId: string) => {
+    wordRushSync.syncCalls++
+    const store = wordRushSync.store
+    if (store) {
+      const before = store.current
+      store.current = { ...before, roster: before.roster.filter((id) => id !== playerId) }
+      return {
+        rollback: { roster: before.roster, prompt_setter_player_id: before.prompt_setter_player_id } as WordRushRow,
+      }
+    }
+    return wordRushSync.rollback ? { rollback: wordRushSync.rollback } : {}
+  },
+  revertWordRushRosterAfterFailedPlayerDelete: async (_s: unknown, _g: string, snapshot: WordRushRow) => {
     wordRushSync.reverts.push(snapshot)
+    if (wordRushSync.store) wordRushSync.store.current = { ...snapshot }
   },
 }))
 // The bookkeeping a finish owes (the route runs it for the finish THIS call committed, like any other finish).
@@ -744,6 +761,8 @@ beforeEach(() => {
   settleCalls = []
   wipeFailBudget = 0
   wordRushSync.rollback = null
+  wordRushSync.store = null
+  wordRushSync.syncCalls = 0
   wordRushSync.reverts = []
   bookkeeping.calls = []
   bookkeeping.fail = false
@@ -1925,6 +1944,26 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
     expect(res.status).toBe(409)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     expect(wordRushSync.reverts).toEqual([])
+  })
+
+  it("a replay started after the roster sync keeps its own Word Rush roster and prompt setter through the stale leave's 409", async () => {
+    setup('word_rush')
+    // The session row the leave's sync writes (generation A), then the replay (generation B) replaces it before the seat delete.
+    const replay: WordRushRow = { roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: OTHER_PID }
+    wordRushSync.store = { current: { roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: HOST_PID } }
+    const store = wordRushSync.store
+    beforeSeatDelete = () => {
+      expect(store.current.roster).toEqual([OTHER_PID]) // the sync did write generation A
+      store.current = { ...replay, roster: [...replay.roster] }
+      Object.assign(tables.games[0], { sessions_played: 9 })
+    }
+    const res = await leave()
+    expect(res.status).toBe(409)
+    expect(wordRushSync.syncCalls).toBe(1)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    // Nothing the stale leave did afterwards (no undo, by game id) touched the replay's session.
+    expect(wordRushSync.reverts).toEqual([])
+    expect(store.current).toEqual(replay)
   })
 
   it('a Word Rush removal that failed with the seat still there undoes the roster change (as before)', async () => {
