@@ -825,6 +825,28 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       if (moveGame?.status === 'waiting')
         return Promise.resolve({ data: { status: 'invalid', reason: 'game_waiting' }, error: null })
       if (moveGame && moveGame.status !== 'active') return Promise.resolve({ data: { status: 'lost' }, error: null })
+      // The RPC's contract, judged before anything is written: one write per hand; the seat handed the turn holds cards and is
+      // not eliminated (a stats-only move that touches neither the turn, the phase nor that seat's hand is exempt).
+      const mvPatch = args.p_session_patch as Row
+      const mvWrites = args.p_hand_writes as Row[]
+      const invalid = (reason: string) => Promise.resolve({ data: { status: 'invalid', reason }, error: null })
+      if (new Set(mvWrites.map((w) => w.player_id)).size !== mvWrites.length) return invalid('hand_write_duplicate')
+      const mvOrder = (mvPatch.turn_order ?? sess.turn_order) as string[]
+      const mvSeat = mvOrder[Number(mvPatch.current_turn_index ?? sess.current_turn_index)]
+      const mvSeatWrite = mvWrites.find((w) => w.player_id === mvSeat && 'cards' in w)
+      if (
+        (mvPatch.current_turn_index !== undefined && mvPatch.current_turn_index !== sess.current_turn_index) ||
+        (mvPatch.phase !== undefined && mvPatch.phase !== sess.phase) ||
+        mvSeatWrite
+      ) {
+        const stored = (tables.uno_player_hands ?? []).find(
+          (r) => r.game_id === args.p_game_id && r.player_id === mvSeat
+        )
+        const cards = (mvSeatWrite ? mvSeatWrite.cards : stored?.cards) as unknown[] | undefined
+        if (!cards || cards.length === 0) return invalid('turn_seat_without_hand')
+        const out = (mvPatch.eliminated_player_ids ?? sess.eliminated_player_ids ?? []) as string[]
+        if (out.includes(mvSeat)) return invalid('turn_seat_eliminated')
+      }
       Object.assign(sess, args.p_session_patch as Row, { updated_at: `${String(sess.updated_at)}+m` })
       for (const w of args.p_hand_writes as Row[]) {
         const row = (tables.uno_player_hands ?? []).find(
@@ -1203,7 +1225,7 @@ describe('Multi-Play card conservation (every skip / reverse / draw-two sequence
           'A',
           played.map((c) => c.id)
         )
-        expect(res.error, label).toBeUndefined()
+        expect(res, label).toEqual({})
         const after = allIds(tables)
         expect(new Set(after).size, `${label}: duplicated card`).toBe(after.length)
         expect([...after].sort(), `${label}: cards created or lost`).toEqual(before)
@@ -1266,7 +1288,7 @@ describe('Multi-Play card conservation (every skip / reverse / draw-two sequence
       players: ['A', 'B'].map((id) => ({ id, name: id })),
     }
     const res = await processUnoPlayMulti(makeSupabase(tables), 'G', 'A', ['m0', 'm1', 'm2'], true)
-    expect(res.error).toBeUndefined()
+    expect(res).toEqual({})
     expect(handOf(tables, 'A')).toHaveLength(3)
     expect(sess(tables).uno_pending_player).toBeNull()
     expect(sess(tables).uno_called).toBe(false)

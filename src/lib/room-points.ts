@@ -505,10 +505,10 @@ export async function awardRoomGamePoints(
         })
       }
 
-      // A draw (no winner) awards nothing to anyone; the room-standings draw points are not defined yet.
-      for (const memberId of drawOut.draw ? [] : new Set(playerToMember.values())) {
+      // A draw (no winner) awards no points, but the game still counts as played: a zero-point entry increments games_played.
+      for (const memberId of new Set(playerToMember.values())) {
         if (rankedMembers.has(memberId)) continue
-        awards.set(memberId, (awards.get(memberId) ?? 0) + ROOM_POINTS.participation)
+        awards.set(memberId, (awards.get(memberId) ?? 0) + (drawOut.draw ? 0 : ROOM_POINTS.participation))
       }
 
       if (standings.length === 0 && !drawOut.draw) {

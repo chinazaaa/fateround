@@ -118,6 +118,9 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     // cards of the seat on turn (a stats-only UNO call), the seat on turn must still hold cards after the hand writes.
     const patch = args.p_session_patch as Row
     const writes = args.p_hand_writes as Row[]
+    // the RPC rejects two writes to one hand BEFORE any write lands
+    if (new Set(writes.map((w) => w.player_id)).size !== writes.length)
+      return { status: 'invalid', reason: 'hand_write_duplicate' }
     const order = ((patch.turn_order ?? sess.turn_order) as string[]) ?? []
     const nextSeat = order[Number(patch.current_turn_index ?? sess.current_turn_index)]
     const seatWrite = writes.find((w) => w.player_id === nextSeat && 'cards' in w)

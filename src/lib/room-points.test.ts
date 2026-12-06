@@ -306,10 +306,12 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
     expect(points.mB).toBeGreaterThan(points.mA)
   })
 
-  it('a competitive UNO DRAW (every seat knocked out, no winner) awards nobody anything, not even party completion', async () => {
+  it('a competitive UNO DRAW (every seat knocked out, no winner) awards no points (no placement, participation or party completion) but still counts the game as played for every member', async () => {
     const draw = world(null, handRows, { winner_player_id: null, eliminated_player_ids: ['A', 'B'] })
     expect(await awardRoomGamePoints(draw.client, 'g', 'lease-owner')).toBe('done')
-    expect((draw.awards[0] as { p_awards: unknown[] }).p_awards).toEqual([])
+    const awarded = (draw.awards[0] as { p_awards: { member_id: string; points: number }[] }).p_awards
+    expect(awarded.length).toBeGreaterThan(0)
+    expect(awarded.every((a) => a.points === 0)).toBe(true)
   })
 
   it.each([

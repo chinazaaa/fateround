@@ -3734,7 +3734,11 @@ async function expireUnoTurn(
     if (latestError) return { error: internalErrorMessage('uno', latestError) }
     if (!latest) return { skipped: true }
     if (latest.phase === 'finished') break
-    if (latest.turn_deadline_at && new Date(latest.turn_deadline_at as string) <= new Date()) {
+    // Both deadlines are rechecked after this last read: the whole-game deadline can run out during it too.
+    if (
+      (latest.turn_deadline_at && new Date(latest.turn_deadline_at as string) <= new Date()) ||
+      (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds))
+    ) {
       last = { skipped: true }
       continue
     }
@@ -3851,7 +3855,12 @@ async function expireUnoTurnOnce(supabase: SupabaseClient, gameId: string): Prom
       // a session cleared meanwhile is a lost claim, never idle
       if (!latest) return { skipped: true }
       if (latest.phase === 'finished') return idleAnswer
-      if (latest.turn_deadline_at && new Date(latest.turn_deadline_at as string) <= new Date()) return { skipped: true }
+      // Both deadlines are rechecked after this last read (the whole-game deadline can run out during it too).
+      if (
+        (latest.turn_deadline_at && new Date(latest.turn_deadline_at as string) <= new Date()) ||
+        (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds))
+      )
+        return { skipped: true }
       return idleAnswer
     }
     // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200

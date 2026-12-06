@@ -105,6 +105,8 @@ function makeCounting(opts: {
   rpcAnswer?: unknown
   /** per-call rpc answer (call index), when a test needs the first claim to lose */
   rpcAt?: (i: number) => unknown
+  /** runs while the n-th (0-based) uno_sessions read is in flight */
+  onSessionRead?: (n: number) => void
 }) {
   const rpcs: string[] = []
   let sessionReads = 0
@@ -125,6 +127,7 @@ function makeCounting(opts: {
     from(table: string) {
       if (table === 'uno_sessions') {
         const i = sessionReads++
+        opts.onSessionRead?.(i)
         const row = opts.sessionAt(i)
         const chain: Record<string, unknown> = {}
         for (const m of ['select', 'eq', 'order']) chain[m] = () => chain
@@ -224,6 +227,24 @@ describe('processUnoExpireTurn: no idle answer for a round past its game deadlin
     expect(result).toEqual({})
   })
 
+  it('a game deadline that runs out during the final session read is not idle (the turn deadline is later)', async () => {
+    const { client, rpcs } = makeCounting({
+      sessionAt: () => session({ turn_deadline_at: iso(60_000) }),
+      rpcAnswer: { status: 'finished' },
+      games: [
+        () => ({ data: gameEndsSoon, error: null }),
+        () => ({ data: gameEndsSoon, error: null }),
+        () => ({ data: gameEndsSoon, error: null }),
+      ],
+      // the clock passes the game deadline while the last session read is in flight
+      onSessionRead: (n: number) => {
+        if (n === 2) vi.setSystemTime(new Date(NOW.getTime() + 2000))
+      },
+    })
+    expect(await processUnoExpireTurn(client, 'G')).toEqual({})
+    expect(rpcs).toEqual(['finish_uno_session'])
+  })
+
   it('a finished round stays idle even when its game deadline has passed', async () => {
     const { client, rpcs } = makeCounting({
       sessionAt: () => session({ phase: 'finished' }),
@@ -271,12 +292,13 @@ describe('processUnoExpireTurn: a lost claim and a late-overdue idle answer', ()
 
   it('a lost claim stays a conflict once the attempts are exhausted', async () => {
     const { client, rpcs } = makeCounting({
-      sessionAt: (i) => session({ updated_at: `v${i}`, turn_deadline_at: D }),
+      // Attempt k reads v for the expiry load and the delegate reload, then v+1 at the post-loss reread (same seat, same deadline).
+      sessionAt: (i) => session({ updated_at: `v${Math.floor(i / 3) + (i % 3 === 2 ? 1 : 0)}`, turn_deadline_at: D }),
       rpcAt: () => ({ status: 'lost' }),
     })
     const result = await processUnoExpireTurn(client, 'G')
     expect(result).toEqual({ skipped: true, conflict: true })
-    expect(rpcs.length).toBeLessThanOrEqual(3)
+    expect(rpcs).toEqual(['apply_uno_move', 'apply_uno_move', 'apply_uno_move'])
   })
 
   it('an idle answer is decided from the LAST read: a turn that became overdue during the answer reads is expired, not idle', async () => {
