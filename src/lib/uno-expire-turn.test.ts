@@ -97,3 +97,134 @@ describe('processUnoExpireTurn: a replacement turn that becomes overdue while th
     expect(await run(paused, [() => ({ data: null, error: null })])).toEqual({ skipped: true, conflict: true })
   })
 })
+
+/** Counting stub: sessions are answered by a function of the read index, rpc calls are recorded. */
+function makeCounting(opts: {
+  sessionAt: (i: number) => Record<string, unknown> | null
+  games?: Array<() => unknown>
+  rpcAnswer?: unknown
+}) {
+  const rpcs: string[] = []
+  let sessionReads = 0
+  const games = opts.games ?? [
+    () => ({ data: { timer_seconds: 30, game_duration_seconds: 0, session_started_at: null }, error: null }),
+  ]
+  let gameReads = 0
+  const base = makeSupabase({
+    uno_player_hands: [
+      () => ({
+        data: [{ player_id: 'p1', cards: [{ id: 'c1', kind: 'number', color: 'red', value: 1 }] }],
+        error: null,
+      }),
+    ],
+    players: [() => ({ data: [{ id: 'p1', name: 'A' }], error: null })],
+  }) as unknown as { from: (t: string) => unknown }
+  const client = {
+    from(table: string) {
+      if (table === 'uno_sessions') {
+        const i = sessionReads++
+        const row = opts.sessionAt(i)
+        const chain: Record<string, unknown> = {}
+        for (const m of ['select', 'eq', 'order']) chain[m] = () => chain
+        chain.maybeSingle = async () => ({ data: row, error: null })
+        return chain
+      }
+      if (table === 'games') {
+        const answer = games[Math.min(gameReads++, games.length - 1)]!
+        const chain: Record<string, unknown> = {}
+        for (const m of ['select', 'eq', 'order']) chain[m] = () => chain
+        chain.maybeSingle = async () => answer()
+        chain.then = (ok: (v: unknown) => unknown, bad: (e: unknown) => unknown) =>
+          Promise.resolve(answer()).then(ok, bad)
+        return chain
+      }
+      return base.from(table)
+    },
+    rpc: async (name: string) => {
+      rpcs.push(name)
+      return { data: opts.rpcAnswer ?? { status: 'applied' }, error: null }
+    },
+  } as never
+  return { client, rpcs, sessionReads: () => sessionReads }
+}
+
+describe('processUnoExpireTurn: a deadline-preserving UNO call must not strand an overdue turn', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(NOW)
+  })
+  afterEach(() => vi.useRealTimers())
+
+  const D = iso(-1000)
+  // attempt k reads the session three times: the expiry's own load (version k), the action's reload (k+1, the UNO call landed
+  // in between) and the stale branch's check (k+1): same seat, same deadline, still overdue.
+  const bumped = (i: number) =>
+    session({ updated_at: `v${i % 3 === 0 ? Math.floor(i / 3) : Math.floor(i / 3) + 1}`, turn_deadline_at: D })
+
+  it('retries the expiry itself: the second internal attempt (re-observing the same turn and deadline) plays it', async () => {
+    const { client, rpcs } = makeCounting({
+      sessionAt: (i) => (i < 3 ? bumped(i) : session({ updated_at: 'v1', turn_deadline_at: D })),
+    })
+    expect(await processUnoExpireTurn(client, 'G')).toEqual({})
+    expect(rpcs).toEqual(['apply_uno_move'])
+  })
+
+  it('does not retry onto a turn that moved on: a replacement seat that is not due is idle', async () => {
+    const { client, rpcs } = makeCounting({
+      sessionAt: (i) =>
+        i === 0 ? session({}) : session({ updated_at: 'v2', current_turn_index: 1, turn_deadline_at: iso(5000) }),
+    })
+    expect(await processUnoExpireTurn(client, 'G')).toEqual({ skipped: true })
+    expect(rpcs).toEqual([])
+  })
+
+  it('stays a conflict once the attempts are exhausted (bounded, never a loop)', async () => {
+    const { client, rpcs, sessionReads } = makeCounting({ sessionAt: bumped })
+    expect(await processUnoExpireTurn(client, 'G')).toEqual({ skipped: true, conflict: true })
+    expect(rpcs).toEqual([])
+    expect(sessionReads()).toBe(9)
+  })
+})
+
+describe('processUnoExpireTurn: no idle answer for a round past its game deadline', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(NOW)
+  })
+  afterEach(() => vi.useRealTimers())
+
+  // the game timer runs out +1s from now; the turn deadline is later, so the round looks "not due"/idle until the clock moves
+  const gameEndsSoon = {
+    timer_seconds: 30,
+    game_duration_seconds: 60,
+    session_started_at: new Date(NOW.getTime() - 59_000).toISOString(),
+  }
+
+  it('a not-yet-due turn whose game deadline passes before the answer is finished by a second attempt, not idle', async () => {
+    const { client, rpcs, sessionReads } = makeCounting({
+      sessionAt: () => session({ turn_deadline_at: iso(60_000) }),
+      games: [
+        () => ({ data: gameEndsSoon, error: null }),
+        // the answer-time game read: the clock has moved past the game deadline
+        () => {
+          vi.setSystemTime(new Date(NOW.getTime() + 2000))
+          return { data: gameEndsSoon, error: null }
+        },
+        () => ({ data: gameEndsSoon, error: null }),
+      ],
+    })
+    const result = await processUnoExpireTurn(client, 'G')
+    expect(sessionReads()).toBeGreaterThan(2)
+    expect(rpcs.length).toBeGreaterThan(0)
+    expect(result).not.toEqual({ skipped: true })
+  })
+
+  it('a finished round stays idle even when its game deadline has passed', async () => {
+    const { client, rpcs } = makeCounting({
+      sessionAt: () => session({ phase: 'finished' }),
+      games: [() => ({ data: { ...gameEndsSoon, session_started_at: iso(-120_000) }, error: null })],
+    })
+    expect(await processUnoExpireTurn(client, 'G')).toEqual({ skipped: true })
+    expect(rpcs).toEqual([])
+  })
+})

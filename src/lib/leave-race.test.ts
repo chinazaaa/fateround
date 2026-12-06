@@ -1586,7 +1586,7 @@ describe('review round fixes (6178630509): a delegated timer action acts only on
       expect(t).toEqual(expected)
     })
 
-    it(`${c.name}: a deadline-preserving write (an UNO call) between the due check and the action leaves the turn overdue: a conflict, never idle`, async () => {
+    it(`${c.name}: a deadline-preserving write (an UNO call) between the due check and the action leaves the turn overdue: the server retries the expiry itself and it lands`, async () => {
       const t = dueTurn()
       let reads = 0
       const db = makeDb(t, {
@@ -1594,6 +1594,23 @@ describe('review round fixes (6178630509): a delegated timer action acts only on
           if (table !== 'uno_sessions' || ++reads !== 1) return
           // the call changes the version but keeps the seat and the (past) deadline
           t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+        },
+      })
+      const rec = recordWrites(db)
+      const result = await processUnoExpireTurn(db.supabase, 'G')
+      expect(result.error).toBeUndefined()
+      expect(result.conflict).toBeUndefined()
+      expect(result.skipped).toBeUndefined()
+      expect(rec.rpcs.length).toBeGreaterThan(0)
+    })
+
+    it(`${c.name}: a version bumped on every attempt (the same overdue turn each time) exhausts the bounded retries as a conflict, never idle`, async () => {
+      const t = dueTurn()
+      let n = 0
+      const db = makeDb(t, {
+        afterSessionRead: (table) => {
+          if (table !== 'uno_sessions') return
+          t.uno_sessions[0].updated_at = `2026-01-01T00:00:${String(10 + ++n).padStart(2, '0')}.000Z`
         },
       })
       const rec = recordWrites(db)
@@ -2626,7 +2643,17 @@ describe('every UNO processor reports a lost claim as skipped, never as success'
 
   it.each(cases)('%s', async (_name, world, act) => {
     const t = world()
-    const db = lostClaim(t)
+    // an expiry of a due turn that loses to a deadline-preserving bump retries itself (covered in its own tests), so its
+    // lost claim is one that keeps happening: every read sees a newer version
+    let n = 0
+    const db =
+      _name === 'expire-turn (a due turn)'
+        ? makeDb(t, {
+            afterSessionRead: (table) => {
+              if (table === 'uno_sessions') t.uno_sessions[0].updated_at = `2026-01-01T00:01:${String(10 + ++n)}.000Z`
+            },
+          })
+        : lostClaim(t)
     const rec = recordWrites(db)
     const result = await act(db)
     expect(result.error).toBeUndefined()

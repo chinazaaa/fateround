@@ -3680,10 +3680,53 @@ export async function processUnoExpireTurn(
   return result
 }
 
+const UNO_EXPIRY_MAX_ATTEMPTS = 3
+
+type UnoExpiryAttempt = { error?: string; skipped?: boolean; idle?: boolean; retry?: boolean }
+
+/**
+ * Bounded retry around one expiry attempt. Two things send it round again with a fresh read, never to the client (an installed
+ * mobile timer pokes once per deadline, so an all-mobile table would stall): (1) the claim was lost to a version bump that left
+ * the SAME seat on turn with the SAME still-overdue deadline (a stats-only UNO call); the retry re-observes that same
+ * turn+deadline pair, so it can never act on a turn it did not observe; (2) an idle answer for a round whose whole-game deadline
+ * has run out meanwhile (the idle answer hid it): the next attempt finishes the round. Anything else (turn moved on, round
+ * finished, deadline no longer due) is answered as it is; exhausted attempts stay a conflict.
+ */
 async function expireUnoTurn(
   supabase: SupabaseClient,
   gameId: string
 ): Promise<{ error?: string; skipped?: boolean; idle?: boolean }> {
+  let last: UnoExpiryAttempt = { skipped: true }
+  for (let attempt = 0; attempt < UNO_EXPIRY_MAX_ATTEMPTS; attempt++) {
+    last = await expireUnoTurnOnce(supabase, gameId)
+    if (last.retry) {
+      last = { skipped: true }
+      continue
+    }
+    if (!last.idle) break
+    // Every idle answer (finished, not due, stale, replaced) checks the whole-game deadline at the moment of answering.
+    const { data: row, error: rowError } = await supabase
+      .from('uno_sessions')
+      .select('phase')
+      .eq('game_id', gameId)
+      .maybeSingle()
+    if (rowError) return { error: internalErrorMessage('uno', rowError) }
+    if (!row) return { skipped: true }
+    if (row.phase === 'finished') break
+    const { data: gameNow, error: gameError } = await supabase
+      .from('games')
+      .select('session_started_at, game_duration_seconds')
+      .eq('id', gameId)
+      .maybeSingle()
+    if (gameError) return { error: internalErrorMessage('uno', gameError) }
+    if (!gameNow || !unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds)) break
+    last = { skipped: true }
+  }
+  const { retry: _retry, ...answer } = last
+  return answer
+}
+
+async function expireUnoTurnOnce(supabase: SupabaseClient, gameId: string): Promise<UnoExpiryAttempt> {
   const {
     error: loadError,
     session,
@@ -3731,7 +3774,7 @@ async function expireUnoTurn(
   // conflict (it is `skipped`, not an error) and a failed read keeps the move's own error.
   const settle = async (
     pending: Promise<{ error?: string; skipped?: boolean; already?: boolean; stale?: boolean }>
-  ): Promise<{ error?: string; skipped?: boolean; idle?: boolean }> => {
+  ): Promise<UnoExpiryAttempt> => {
     const result = await pending
     if (result.error === UNO_TIMES_UP_ERROR) return {}
     if (result.already) return { skipped: true, idle: true }
@@ -3741,13 +3784,25 @@ async function expireUnoTurn(
       // the SAME turn overdue, and a replacement turn can already be overdue itself: neither is idle.
       const { data: now, error: nowError } = await supabase
         .from('uno_sessions')
-        .select('phase, turn_deadline_at')
+        .select('phase, turn_deadline_at, current_turn_index')
         .eq('game_id', gameId)
         .maybeSingle()
       if (nowError) return { error: internalErrorMessage('uno', nowError) }
       // No row at all: Play Again cleared the session after the due check. That is a lost claim (skipped, not idle), never a refusal.
       if (!now) return { skipped: true }
       if (now.phase === 'finished') return { skipped: true, idle: true }
+      // A deadline-preserving write (an UNO call) left the SAME seat, phase and deadline observed at the due check, still
+      // overdue: retry the expiry here with a fresh read of that same pair (never hand it to the client, which pokes once per
+      // deadline). A turn that moved on or a different deadline falls through to the answers below.
+      if (
+        now.phase === session.phase &&
+        now.current_turn_index === session.current_turn_index &&
+        session.turn_deadline_at &&
+        now.turn_deadline_at &&
+        new Date(now.turn_deadline_at as string).getTime() === new Date(session.turn_deadline_at as string).getTime() &&
+        new Date(now.turn_deadline_at as string) <= new Date()
+      )
+        return { skipped: true, retry: true }
       // The turn now in play decides, whichever seat holds it and whatever deadline it carries: one that is already overdue
       // (the same turn kept by an UNO call, or a replacement whose deadline passed meanwhile) is a conflict (skipped without
       // idle) the timer answers with 409 and retries against the new version; a turn that is not yet due (or has no
