@@ -31,12 +31,15 @@ const supabase = makeSupabaseStub({
     }
     if (op === 'update') {
       claimUpdates.push(payload as Record<string, unknown>)
+      if ((payload as Record<string, unknown>).start_claimed_at === null && !recordDone) releasedBeforeRecordDone = true
       const p = payload as Record<string, unknown>
       // The claim answers with the rows it won; the release only needs to not fail.
       return { data: p.start_claimed_at ? claimRows : [{ id: 'ABCD' }], error: null }
     }
     return { data: gameRow({ status: 'waiting', game_type: gameType }), error: null }
   },
+  rounds: () => ({ data: { id: 'round-1' }, error: null }),
+  word_grouping_solutions: () => ({ data: null, error: null }),
   players: () => {
     playersRead += 1
     return { data: roster, error: null }
@@ -46,6 +49,17 @@ const supabase = makeSupabaseStub({
 vi.mock('@/lib/supabase-admin', () => ({ getSupabaseAdmin: () => supabase }))
 vi.mock('@/lib/supabase-anon', () => ({ getSupabaseAnon: () => supabase }))
 vi.mock('@/lib/push', () => ({ notifyGameEvent: async () => {} }))
+// Content-history recording is held open by the test so it can watch the claim release.
+let recordGate: Promise<void> = Promise.resolve()
+let recordDone = false
+let releasedBeforeRecordDone = false
+vi.mock('@/lib/seen-content', () => ({
+  recordSeenContent: async () => {
+    await recordGate
+    recordDone = true
+  },
+  fetchSeenContentForPlayers: async () => new Map(),
+}))
 
 let POST: typeof import('./route').POST
 beforeAll(async () => {
@@ -60,6 +74,9 @@ beforeEach(() => {
   flipRows = [{ id: 'ABCD' }]
   flips.length = 0
   claimUpdates.length = 0
+  recordGate = Promise.resolve()
+  recordDone = false
+  releasedBeforeRecordDone = false
 })
 
 const start = () => POST(jsonRequest(`/api/games/${GAME_CODE}/start`, { hostToken: HOST_TOKEN }), codeParams())
@@ -108,5 +125,29 @@ describe('POST /api/games/[code]/start — overlapping starts', () => {
     const res = await start()
     expect(res.status).toBe(409)
     await expect(res.json()).resolves.toEqual({ error: 'Game already started' })
+  })
+
+  it('finishes recording content history before it releases the claim', async () => {
+    gameType = 'word_grouping'
+    roster = [
+      { id: 'a', name: 'a', spectator: false, gender: 'both' },
+      { id: 'b', name: 'b', spectator: false, gender: 'both' },
+    ]
+    // The recorder is slow (it reads the players, then upserts). If the claim were released while it
+    // is still running, a second start could begin before history is written, and the recorder's
+    // fenced client would fail its ownership check and silently drop the history.
+    let open!: () => void
+    recordGate = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    const pending = start()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(releasedBeforeRecordDone).toBe(false)
+    open()
+    const res = await pending
+    expect(res.status).toBe(200)
+    expect(recordDone).toBe(true)
+    expect(releasedBeforeRecordDone).toBe(false)
+    expect(claimUpdates.at(-1)).toEqual({ start_claimed_at: null, start_claimed_by: null })
   })
 })

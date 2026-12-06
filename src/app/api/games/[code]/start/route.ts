@@ -504,7 +504,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
     const { error: elimError } = await initializeEliminationLives(code.toUpperCase(), game.elimination_config)
     if (elimError) return NextResponse.json({ error: elimError }, { status: 500 })
 
-    recordSeenContent(getSupabaseAdmin(), code.toUpperCase(), 'trivia', questions.map(triviaQuestionKey))
+    await recordSeenContent(getSupabaseAdmin(), code.toUpperCase(), 'trivia', questions.map(triviaQuestionKey))
     return NextResponse.json({ success: true })
   }
 
@@ -716,7 +716,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
 
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
-    recordSeenContent(getSupabaseAdmin(), code.toUpperCase(), 'codewords', words.map(codewordPoolKey))
+    await recordSeenContent(getSupabaseAdmin(), code.toUpperCase(), 'codewords', words.map(codewordPoolKey))
     return NextResponse.json({ success: true })
   }
 
@@ -1022,7 +1022,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
     if (nextCrosswordUsage) {
-      recordSeenContent(
+      await recordSeenContent(
         getSupabaseAdmin(),
         code.toUpperCase(),
         'crossword',
@@ -1128,7 +1128,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
 
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
-    recordSeenContent(
+    await recordSeenContent(
       getSupabaseAdmin(),
       code.toUpperCase(),
       'word_search',
@@ -1233,7 +1233,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
 
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
-    recordSeenContent(
+    await recordSeenContent(
       getSupabaseAdmin(),
       code.toUpperCase(),
       'word_scramble',
@@ -1351,7 +1351,9 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
     if (puzzleResult) {
       const groups = puzzleResult.puzzleData.solution.groups as { category: string }[]
-      recordSeenContent(getSupabaseAdmin(), code.toUpperCase(), 'word_grouping', [wordGroupingPuzzleKey({ groups })])
+      await recordSeenContent(getSupabaseAdmin(), code.toUpperCase(), 'word_grouping', [
+        wordGroupingPuzzleKey({ groups }),
+      ])
     }
     return NextResponse.json({ success: true })
   }
@@ -1621,7 +1623,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
 
-    recordSeenContent(
+    await recordSeenContent(
       getSupabaseAdmin(),
       code.toUpperCase(),
       'quiplash',
@@ -1749,7 +1751,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
 
-    recordSeenContent(
+    await recordSeenContent(
       getSupabaseAdmin(),
       code.toUpperCase(),
       'quick_draw',
@@ -2015,7 +2017,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
 
-    recordSeenContent(
+    await recordSeenContent(
       getSupabaseAdmin(),
       code.toUpperCase(),
       'most_likely_to',
@@ -2121,7 +2123,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
 
-    recordSeenContent(
+    await recordSeenContent(
       getSupabaseAdmin(),
       code.toUpperCase(),
       'never_have_i_ever',
@@ -2221,7 +2223,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
 
-    recordSeenContent(
+    await recordSeenContent(
       getSupabaseAdmin(),
       code.toUpperCase(),
       'pick_a_number',
@@ -2307,7 +2309,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
 
-    recordSeenContent(
+    await recordSeenContent(
       getSupabaseAdmin(),
       code.toUpperCase(),
       'this_or_that',
@@ -2412,7 +2414,7 @@ async function startClaimedGame(code: string, raw: z.infer<typeof startBodySchem
     if (gameError)
       return NextResponse.json({ error: internalErrorMessage('games/code/start', gameError) }, { status: 500 })
 
-    recordSeenContent(
+    await recordSeenContent(
       getSupabaseAdmin(),
       code.toUpperCase(),
       'would_you_rather',
