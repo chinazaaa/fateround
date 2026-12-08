@@ -581,6 +581,34 @@ describe('a lost or repeated finish is only a success once the game is published
     expect(result).toEqual({ error: null, skipped: true })
   })
 
+  it('a leave that deletes a seat and publishes the finish after the host read: the fixture answers lost, the engine rereads the published result', async () => {
+    const db = setup()
+    db.hooks.beforeRpc = () => {
+      db.states.splice(0, 1)
+      db.session.phase = 'finished'
+      db.session.updated_at = 'leave-version'
+      db.game.status = 'finished'
+      db.game.finished_at = '2026-01-01T00:00:05.000Z'
+    }
+    expect(await finishScrabbleGameEarly(db.supabase, 'G')).toEqual({ error: null })
+    expect(db.rpcCalls.map((c) => c.name)).toContain('finish_scrabble_session')
+  })
+
+  it('the fixture answers lost for a stale missing target on a finished session and invalid for a current-version one', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    const call = (version: unknown) =>
+      db.supabase.rpc('finish_scrabble_session', {
+        p_game_id: 'G',
+        p_expected_updated_at: version,
+        p_session_patch: {},
+        p_state_writes: [{ player_id: 'gone', score: 1 }],
+        p_round: null,
+      })
+    expect((await call('older')).data).toMatchObject({ status: 'lost', games_flipped: false })
+    expect((await call(db.session.updated_at)).data).toMatchObject({ status: 'invalid', reason: 'state_write' })
+    expect(db.game.status).toBe('active')
+  })
+
   it('a lost finish whose game another writer published as finished is a success', async () => {
     const db = setup()
     db.hooks.rpcResult = { status: 'lost', games_flipped: false }

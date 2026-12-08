@@ -83,18 +83,23 @@ export function makeScrabbleDb(init: {
     }
   }
 
-  function validWrites(writes: unknown): Row[] | null {
+  // shape only (well-formed, no player twice); `validWrites` adds the target lookup against the current rows
+  function wellFormedWrites(writes: unknown): Row[] | null {
     if (!Array.isArray(writes)) return null
     const seen = new Set<unknown>()
     for (const w of writes as Row[]) {
       if (!w || typeof w !== 'object' || typeof w.player_id !== 'string') return null
-      if (!states.some((s) => s.player_id === w.player_id)) return null
       if (seen.has(w.player_id)) return null
       seen.add(w.player_id)
       if ('rack' in w && !(Array.isArray(w.rack) && (w.rack as unknown[]).every((t) => typeof t === 'string')))
         return null
     }
     return writes as Row[]
+  }
+
+  function validWrites(writes: unknown): Row[] | null {
+    const w = wellFormedWrites(writes)
+    return w && w.every((x) => states.some((s) => s.player_id === x.player_id)) ? w : null
   }
 
   function tilesConserved(patch: Row, writes: Row[]): boolean {
@@ -161,8 +166,15 @@ export function makeScrabbleDb(init: {
         // the real RPC validates the payload BEFORE the repair publishes anything: a malformed request never flips the game
         const repairProblem = patchProblem(args.p_session_patch)
         if (repairProblem) return ok({ status: 'invalid', reason: repairProblem, games_flipped: false })
-        if (!validWrites(args.p_state_writes))
-          return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
+        const wellFormed = wellFormedWrites(args.p_state_writes)
+        if (!wellFormed) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
+        if (!validWrites(wellFormed))
+          // a missing target on a stale payload is the leaver (a retryable 409); on a current-version call it is a bad request
+          return ok({
+            status: session.updated_at !== args.p_expected_updated_at ? 'lost' : 'invalid',
+            ...(session.updated_at !== args.p_expected_updated_at ? {} : { reason: 'state_write' }),
+            games_flipped: false,
+          })
         const flipped = game.status === 'active'
         if (flipped) flipGame()
         return ok({ status: 'already_finished', games_flipped: flipped })

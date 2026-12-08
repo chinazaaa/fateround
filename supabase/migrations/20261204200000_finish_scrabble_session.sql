@@ -124,13 +124,15 @@ as $fn$
           and not exists (
             select 1 from jsonb_array_elements(p_payload->'board') r
             where case when jsonb_typeof(r) = 'array' then jsonb_array_length(r) <> 15 else true end)
-          -- a cell is empty (null) or a tile object with a STRING letter (the next word read upper-cases it)
+          -- a cell is empty (null) or a tile object with a STRING letter (the next word read upper-cases it) and a BOOLEAN isBlank (a
+          -- string "false" is truthy to the client and would draw a normal tile as a blank)
           and not exists (
             select 1
             from jsonb_array_elements(p_payload->'board') r,
               lateral jsonb_array_elements(case when jsonb_typeof(r) = 'array' then r else '[]'::jsonb end) cell
             where jsonb_typeof(cell) is distinct from 'null'
-              and (jsonb_typeof(cell) is distinct from 'object' or jsonb_typeof(cell->'letter') is distinct from 'string'))
+              and (jsonb_typeof(cell) is distinct from 'object' or jsonb_typeof(cell->'letter') is distinct from 'string'
+                   or jsonb_typeof(cell->'isBlank') is distinct from 'boolean'))
         else false end)
     -- omitted and an explicit null are valid; an object must carry every field the clients read
     and (not (p_payload ? 'last_move') or jsonb_typeof(p_payload->'last_move') = 'null' or public.scrabble_last_move_ok(p_payload->'last_move'))
@@ -368,10 +370,11 @@ begin
          select 1 from public.scrabble_player_state st
          where st.game_id = v_id and st.player_id = (v_elem->>'player_id')::uuid
        ) then
-      -- A finished session whose result is already PUBLISHED (a leave ended the round) and a payload built against an older version:
-      -- the missing target is the leaver, so this is `lost` (the host confirms the published result), not `invalid` (a 500 for a
-      -- round that is already published). An unpublished finish, or a current-version call, keeps the `invalid`.
-      if v_session.phase = 'finished' and v_session.updated_at <> p_expected_updated_at and v_game.status is distinct from 'active' then
+      -- A finished session and a payload built against an older version: the missing target is the leaver (a leave ends the round and
+      -- deletes the seat, whether or not it has published the games row yet), so this is `lost` (a retryable 409; nothing is
+      -- published here, and the empty repair request still publishes the finished session), not `invalid` (a 500 for a lost claim).
+      -- A current-version call keeps the `invalid`.
+      if v_session.phase = 'finished' and v_session.updated_at <> p_expected_updated_at then
         return jsonb_build_object('status', 'lost', 'games_flipped', false);
       end if;
       return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);

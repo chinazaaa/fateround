@@ -161,19 +161,21 @@ end $$;
 
 -- 3d. A state write naming a player WITHOUT a state row in this game (nobody, or a player of ANOTHER game) against a finished
 --     session whose games row is still active is `invalid` before the repair writes anything: no games flip, no bookkeeping marker,
---     no score applied. The same request with only this game's players (or none) still repairs.
+--     no score applied (at the CURRENT version; a stale one is `lost`, 3h). The same request with only this game's players (or none) still repairs.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GS3D', 35);
   v_out jsonb;
+  v_cur timestamptz;
 begin
   perform pg_temp.mk('GS3E', 36);
   update public.scrabble_sessions set phase = 'finished' where game_id = 'GS3D';
-  v_out := public.finish_scrabble_session('GS3D', v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(999), 'score', 5)));
+  v_cur := (pg_temp.sess('GS3D')).updated_at;
+  v_out := public.finish_scrabble_session('GS3D', v_cur, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(999), 'score', 5)));
   perform pg_temp.assert_eq('3d unknown player', v_out->>'status' || ',' || (v_out->>'reason') || ',' || (v_out->>'games_flipped'), 'invalid,state_write,false');
-  v_out := public.finish_scrabble_session('GS3D', v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(361), 'score', 5)));
+  v_out := public.finish_scrabble_session('GS3D', v_cur, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(361), 'score', 5)));
   perform pg_temp.assert_eq('3d player of another game', v_out->>'status' || ',' || (v_out->>'reason') || ',' || (v_out->>'games_flipped'), 'invalid,state_write,false');
-  v_out := public.finish_scrabble_session('GS3D', v_v, '{}'::jsonb, jsonb_build_array(
+  v_out := public.finish_scrabble_session('GS3D', v_cur, '{}'::jsonb, jsonb_build_array(
     jsonb_build_object('player_id', pg_temp.pid(351), 'score', 5), jsonb_build_object('player_id', pg_temp.pid(361), 'score', 5)));
   perform pg_temp.assert_eq('3d one foreign write among valid ones', v_out->>'status', 'invalid');
   v_out := public.finish_scrabble_session('GS3D', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(361)), '[]'::jsonb);
@@ -216,6 +218,25 @@ begin
   perform pg_temp.assert_eq('3g stale gameplay finish after a published leave finish', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'lost,false');
   v_out := public.finish_scrabble_session('GS3G', v_v, '{}'::jsonb, '[]'::jsonb);
   perform pg_temp.assert_eq('3g a bare finalization still reports already_finished', v_out->>'status', 'already_finished');
+end $$;
+
+-- 3h. A leave that finished the session and deleted the seat but has NOT published the games row yet (still `active`): a stale gameplay
+--     finish naming the departed player is `lost` (a retryable 409), not `invalid` (a 500), and publishes nothing; a current-version
+--     call stays `invalid`, and the bare repair still publishes the finished session.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GS3H', 39);
+  v_out jsonb;
+begin
+  delete from public.scrabble_player_state where game_id = 'GS3H' and player_id = pg_temp.pid(391);
+  update public.scrabble_sessions set phase = 'finished' where game_id = 'GS3H';
+  v_out := public.finish_scrabble_session('GS3H', v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(391), 'score', 5)));
+  perform pg_temp.assert_eq('3h stale gameplay finish before the leave published', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'lost,false');
+  perform pg_temp.assert_eq('3h nothing was published', (pg_temp.g('GS3H')).status, 'active');
+  v_out := public.finish_scrabble_session('GS3H', (pg_temp.sess('GS3H')).updated_at, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(391), 'score', 5)));
+  perform pg_temp.assert_eq('3h a current-version call naming a departed player is still invalid', v_out->>'status' || ',' || (v_out->>'reason'), 'invalid,state_write');
+  v_out := public.finish_scrabble_session('GS3H', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('3h the bare repair still publishes', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,true');
 end $$;
 
 -- 3c. A finished session whose game was ALREADY published (a leave or another finish got there first): the repair flips nothing,
@@ -525,6 +546,9 @@ begin
   perform pg_temp.assert_eq('13 a ragged board', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0}', '[null]')), '[]'), 'invalid');
   perform pg_temp.assert_eq('13 a numeric cell', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '5')), '[]'), 'invalid');
   perform pg_temp.assert_eq('13 a cell without a string letter', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":1}')), '[]'), 'invalid');
+  perform pg_temp.assert_eq('13 a string isBlank', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":"false"}')), '[]'), 'invalid');
+  perform pg_temp.assert_eq('13 a missing isBlank', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A"}')), '[]'), 'invalid');
+  perform pg_temp.assert_eq('13 finish: a string isBlank', public.finish_scrabble_session('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":"false"}')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 last_move as a number', pg_temp.move('GJ1', v_v, '{"last_move":5}', '[]'), 'invalid');
   -- last_move is validated against ScrabbleLastMove (the board reads last_move.tiles): an object missing a field or with a mistyped one
   -- is rejected; omitted and an explicit null stay valid.

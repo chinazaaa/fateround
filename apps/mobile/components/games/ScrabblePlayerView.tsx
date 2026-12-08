@@ -278,8 +278,14 @@ export function ScrabblePlayerView({ gameCode }: { gameCode: string }) {
     try {
       await fn()
       resetTurnUi()
-      await bootstrap.load()
     } finally {
+      // Reload after a rejected action too: a lost claim answers 409 (postJson throws), and a missed Realtime event would otherwise
+      // leave the old turn on screen (this view does not poll while connected). The error still propagates to the caller.
+      try {
+        await bootstrap.load()
+      } catch {
+        // the reload failing must not hide the action's own error
+      }
       setActing(false)
     }
   }

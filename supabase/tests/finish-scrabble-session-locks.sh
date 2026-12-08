@@ -63,7 +63,15 @@ cleanup() {
   [ -n "$TMPD" ] && rm -rf "$TMPD"
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S', 'SLKR$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2
+  psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2
+  return 0
+}
+# The reservation is held for the WHOLE run (startup cleanup must not delete it: another run drawing the same suffix could then reserve
+# it, terminate this run's workers and delete its fixtures). It is released only on exit, after the workers are stopped and the
+# fixtures are removed.
+exit_cleanup() {
+  cleanup
+  psqlq -c "delete from public.games where id = 'SLKR$S'" >/dev/null 2>&1 || echo "cleanup: could not release the run reservation (SLKR$S)" >&2
   return 0
 }
 for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -75,7 +83,7 @@ done
 [ -n "$RUN" ] || { echo "FAIL: could not reserve a free run id" >&2; exit 1; }
 S="${RUN^^}" # game ids are upper-cased by the functions: the per-run suffix must already be upper case
 GATE=$((100000 + 0x$RUN))
-trap cleanup EXIT
+trap exit_cleanup EXIT
 cleanup
 # worker outputs live in ONE temp directory that the exit handler removes (also after a failed assertion)
 TMPD="$(mktemp -d)"
