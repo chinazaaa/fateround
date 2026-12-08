@@ -62,34 +62,21 @@ vi.mock('@/lib/codewords', async (importOriginal) => ({
     return { error: team === null ? null : removal.reconcileError, outcome: { ended: false } }
   },
 }))
-// Word Rush's own per-player bookkeeping (roster / prompt setter) is not what these tests are about: the sync before the removal
-// is scripted (`rollback` is what it would undo) and the undo is recorded.
-// `store`, when set, is the game's live Word Rush session row (one row per game, written by game id, as the real helpers do): the sync
-// removes the player from it and the undo writes the snapshot back, so a test can see what a write did to whichever generation is current.
-type WordRushRow = { roster: string[]; prompt_setter_player_id: string | null }
+// Word Rush's own per-player bookkeeping (roster / prompt setter) is not what these tests are about: the sync runs only AFTER the seat
+// is gone, and what is recorded is when it ran (whether the seat was still there) and how many times.
 const wordRushSync = vi.hoisted(() => ({
-  rollback: null as unknown,
-  reverts: [] as unknown[],
   syncCalls: 0,
-  store: null as { current: { roster: string[]; prompt_setter_player_id: string | null } } | null,
+  seatPresentAtSync: [] as boolean[],
+  fail: null as 'error' | 'throw' | null,
+  seatPresent: (() => false) as () => boolean,
 }))
 vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
   ...(await importOriginal()),
-  syncWordRushAfterPlayerRemoved: async (_s: unknown, _g: string, playerId: string) => {
+  syncWordRushAfterPlayerRemoved: async () => {
     wordRushSync.syncCalls++
-    const store = wordRushSync.store
-    if (store) {
-      const before = store.current
-      store.current = { ...before, roster: before.roster.filter((id) => id !== playerId) }
-      return {
-        rollback: { roster: before.roster, prompt_setter_player_id: before.prompt_setter_player_id } as WordRushRow,
-      }
-    }
-    return wordRushSync.rollback ? { rollback: wordRushSync.rollback } : {}
-  },
-  revertWordRushRosterAfterFailedPlayerDelete: async (_s: unknown, _g: string, snapshot: WordRushRow) => {
-    wordRushSync.reverts.push(snapshot)
-    if (wordRushSync.store) wordRushSync.store.current = { ...snapshot }
+    wordRushSync.seatPresentAtSync.push(wordRushSync.seatPresent())
+    if (wordRushSync.fail === 'throw') throw new Error('sync blew up')
+    return wordRushSync.fail === 'error' ? { error: 'sync failed', internal: true } : {}
   },
 }))
 // The bookkeeping a finish owes (the route runs it for the finish THIS call committed, like any other finish).
@@ -760,10 +747,10 @@ beforeEach(() => {
   failFinishRounds = false
   settleCalls = []
   wipeFailBudget = 0
-  wordRushSync.rollback = null
-  wordRushSync.store = null
   wordRushSync.syncCalls = 0
-  wordRushSync.reverts = []
+  wordRushSync.seatPresentAtSync = []
+  wordRushSync.fail = null
+  wordRushSync.seatPresent = () => tables.players.some((p) => p.id === HOST_PID)
   bookkeeping.calls = []
   bookkeeping.fail = false
   settleAttempts = []
@@ -1918,71 +1905,75 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
 
   it('a Codewords host whose game finishes AFTER the end check but before the delete keeps the seat (the delete itself is conditional)', async () => {
     setup('codewords')
+    // The retained seat is registered for push (a replay may have opened since the finish this leave saw): not unsubscribed here.
+    tables.push_subscriptions = [{ id: 'ps-b', game_id: 'ABCD', player_id: HOST_PID }]
+    tables.mobile_push_tokens = [{ id: 'mt-b', game_id: 'ABCD', player_id: HOST_PID }]
     beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
     const res = await leave()
     expect(res.status).toBe(200)
     expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     expect(tables.games[0].pending_host_player_id).toBeNull()
+    expect(tables.push_subscriptions).toHaveLength(1)
+    expect(tables.mobile_push_tokens).toHaveLength(1)
   })
 
-  it('a Word Rush leave whose game finished before the delete leaves the roster change alone (the compensation writes by game id and would clobber a replay)', async () => {
+  it('a generic leave whose game finished before the delete keeps the seat and the push registrations of whatever generation is current', async () => {
+    setup('trivia')
+    tables.push_subscriptions = [{ id: 'ps-b', game_id: 'ABCD', player_id: HOST_PID }]
+    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(tables.push_subscriptions).toHaveLength(1)
+  })
+
+  it('a Word Rush leave whose game finished before the delete keeps the seat and writes nothing to the session', async () => {
     setup('word_rush')
-    wordRushSync.rollback = { session_id: 'S', roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: null }
     beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
     const res = await leave()
     expect(res.status).toBe(200)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-    expect(wordRushSync.reverts).toEqual([])
+    expect(wordRushSync.syncCalls).toBe(0)
   })
 
   it('a Word Rush host leave captured in another generation answers a 409 and never writes the new session', async () => {
     setup('word_rush')
-    wordRushSync.rollback = { session_id: 'S', roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: null }
     beforeSeatDelete = () => Object.assign(tables.games[0], { sessions_played: 9 })
     const res = await leave()
     expect(res.status).toBe(409)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-    expect(wordRushSync.reverts).toEqual([])
+    expect(wordRushSync.syncCalls).toBe(0)
   })
 
-  it("a replay started after the roster sync keeps its own Word Rush roster and prompt setter through the stale leave's 409", async () => {
+  it('a Word Rush removal that failed with the seat still there writes nothing to the session', async () => {
     setup('word_rush')
-    // The session row the leave's sync writes (generation A), then the replay (generation B) replaces it before the seat delete.
-    const replay: WordRushRow = { roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: OTHER_PID }
-    wordRushSync.store = { current: { roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: HOST_PID } }
-    const store = wordRushSync.store
-    beforeSeatDelete = () => {
-      expect(store.current.roster).toEqual([OTHER_PID]) // the sync did write generation A
-      store.current = { ...replay, roster: [...replay.roster] }
-      Object.assign(tables.games[0], { sessions_played: 9 })
-    }
-    const res = await leave()
-    expect(res.status).toBe(409)
-    expect(wordRushSync.syncCalls).toBe(1)
-    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-    // Nothing the stale leave did afterwards (no undo, by game id) touched the replay's session.
-    expect(wordRushSync.reverts).toEqual([])
-    expect(store.current).toEqual(replay)
-  })
-
-  it('a Word Rush removal that failed with the seat still there undoes the roster change (as before)', async () => {
-    setup('word_rush')
-    wordRushSync.rollback = { session_id: 'S', roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: null }
     removalRejected = 'present'
     const res = await leave()
     expect(res.status).toBe(500)
-    expect(wordRushSync.reverts).toEqual([wordRushSync.rollback])
+    expect(wordRushSync.syncCalls).toBe(0)
   })
 
-  it('a Word Rush leave that deleted the seat keeps the roster change', async () => {
+  it('a Word Rush leave that deleted the seat then takes the leaver out of the session, once', async () => {
     setup('word_rush')
-    wordRushSync.rollback = { session_id: 'S', roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: null }
     const res = await leave()
     expect(res.status).toBe(200)
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
-    expect(wordRushSync.reverts).toEqual([])
+    expect(wordRushSync.syncCalls).toBe(1)
+    expect(wordRushSync.seatPresentAtSync).toEqual([false])
   })
+
+  it.each(['error', 'throw'] as const)(
+    'a Word Rush session sync that fails (%s) after the seat is gone does not fail the leave',
+    async (fail) => {
+      setup('word_rush')
+      wordRushSync.fail = fail
+      const res = await leave()
+      expect(res.status).toBe(200)
+      expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
+    }
+  )
 
   it('a still-open game deletes the seat as before', async () => {
     setup('codewords')
@@ -2658,12 +2649,9 @@ describe('DELETE /api/players: a host-token removal of the current host seat', (
 
   it('word_rush: the refusal changes no roster (the sync never runs)', async () => {
     setup('word_rush', { host_token: HOST_TOKEN })
-    wordRushSync.rollback = { session_id: 'S', roster: [HOST_PID, OTHER_PID], prompt_setter_player_id: null }
-    wordRushSync.syncCalls = 0
     const res = await removeWithHostToken(HOST_PID)
     expect(res.status).toBe(400)
     expect(wordRushSync.syncCalls).toBe(0)
-    expect(wordRushSync.reverts).toEqual([])
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
   })
 

@@ -42,11 +42,7 @@ import {
 import { assignDescribeItLateJoinTeam, reconcileDescribeItAfterRemoval } from '@/lib/describe-it'
 import { registerQuickDrawLateJoinPlayer } from '@/lib/quick-draw'
 import { reconcileQuickDrawGuessAfterRemoval } from '@/lib/quick-draw-guess'
-import {
-  assignWordRushLateJoinTeam,
-  revertWordRushRosterAfterFailedPlayerDelete,
-  syncWordRushAfterPlayerRemoved,
-} from '@/lib/word-rush-server'
+import { assignWordRushLateJoinTeam, syncWordRushAfterPlayerRemoved } from '@/lib/word-rush-server'
 import {
   parseGameType,
   isNameOnlyPlayerJoin,
@@ -2222,6 +2218,15 @@ async function retainedLeaveResponse(gameId: string, playerId: string) {
   return NextResponse.json({ success: true, retained: true })
 }
 
+/**
+ * A leave whose seat was kept because the game finished while the removal ran. Nothing is unsubscribed: the finish observed there can
+ * already be an earlier generation (a Play Again may have reopened the game since), and a delete by game and player alone would
+ * remove the replayed seat's registrations. (Binding that cleanup to the finish is Play Again leave-race work, a later slice.)
+ */
+function retainedAfterRemovalResponse() {
+  return NextResponse.json({ success: true, retained: true })
+}
+
 async function removePlayer(req: NextRequest, ctx: LeaveContext) {
   const { data: body, error: bodyError } = await parseJsonBody(req, deletePlayerSchema)
   if (bodyError) return bodyError
@@ -2481,7 +2486,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     // The game finished after this request read it: the seat belongs to a result and was NOT deleted (a definite answer).
     if (!error && gameFinished) {
       if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
-      return retainedLeaveResponse(id, playerId)
+      return retainedAfterRemovalResponse()
     }
     if (error) {
       // An ORDINARY leave (no host handoff: the DELETE wrapper below reads the seat back itself for a host leave): a guarded delete that
@@ -2626,27 +2631,9 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     return NextResponse.json({ success: true })
   }
 
-  // Word Rush: the roster change (and a new letter-setter) is made before the seat goes, and undone when the delete failed and the
-  // seat is known to remain (as before). A leave refused for another reason is not compensated here: the compensation writes by
-  // game id alone, so after a replay it would overwrite the new session's roster (Word Rush leave handling is a later slice).
-  let wordRushRollback: Awaited<ReturnType<typeof syncWordRushAfterPlayerRemoved>>['rollback']
-  if (isWordRushGame(gameType)) {
-    // A host-token removal of the current host's seat is refused by the database (it carries no handoff): decide that before the
-    // roster is written, so a refusal changes nothing (a host change after this read is Word Rush slice territory).
-    if (hostToken && (game as { host_player_id?: string | null }).host_player_id === playerId) {
-      return NextResponse.json({ error: HOST_SEAT_VIA_TOKEN_MESSAGE }, { status: 400 })
-    }
-    const admin = getSupabaseAdmin()
-    const sync = await syncWordRushAfterPlayerRemoved(admin, id, playerId)
-    if (sync.error) {
-      return NextResponse.json({ error: sync.error }, { status: sync.internal ? 500 : 400 })
-    }
-    wordRushRollback = sync.rollback
-  }
-  const undoRosterChange = async () => {
-    if (wordRushRollback) await revertWordRushRosterAfterFailedPlayerDelete(getSupabaseAdmin(), id, wordRushRollback)
-  }
-
+  // Word Rush: the roster change (and a new letter-setter) is made AFTER the seat is gone, so a leave refused or kept by the database
+  // (a finished or replayed game, a host seat via the host token) writes nothing to the session and needs no compensation.
+  // (Word Rush leave handling proper is a later slice.)
   // Joiners mode removes the participant row together with the seat, in the same database transaction. The host leaving:
   // if nobody else is eligible the database finishes the game and keeps the seat, in the same locked check that would
   // delete it.
@@ -2687,8 +2674,6 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     seat = 'retained'
   }
   if (seat !== 'deleted') {
-    // The delete failed: undo the roster change made for the removal, but only when the seat is known to remain.
-    if (seat === 'retained' && removal.error) await undoRosterChange()
     // Refused before any write because the participant is ambiguous: a conflict the host resolves, not a server error.
     if (removal.participantAmbiguous) {
       return NextResponse.json({ error: removal.error }, { status: 409 })
@@ -2700,7 +2685,18 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     }
     if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
     if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
-    return retainedLeaveResponse(id, playerId)
+    return retainedAfterRemovalResponse()
+  }
+
+  if (isWordRushGame(gameType)) {
+    // The seat is gone: take the leaver out of the roster (and the letter-setter / round) now. Best-effort like the other games'
+    // reconciles below: the player row is already deleted, so a failure here must not report the leave as failed.
+    try {
+      const sync = await syncWordRushAfterPlayerRemoved(getSupabaseAdmin(), id, playerId)
+      if (sync.error) console.error('[word-rush:syncAfterRemoval]', id, sync.error)
+    } catch (err) {
+      console.error('[word-rush:syncAfterRemoval]', id, err)
+    }
   }
 
   if (isSudokuGame(gameType)) {
