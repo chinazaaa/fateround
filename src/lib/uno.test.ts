@@ -306,6 +306,11 @@ describe('unoNextTurnIndex', () => {
     h[1].cards = [] // b is out
     expect(unoNextTurnIndex(s, h, 0, 1, 1)).toBe(2)
   })
+  it('skips a departed Team-Up seat whose hand row is still visible', () => {
+    const s = session({ turn_order: ['a', 'b', 'c', 'd'], left_player_ids: ['b'] })
+    expect(unoNextTurnIndex(s, hands(['a', 'b', 'c', 'd']), 0, 1, 1)).toBe(2)
+    expect(unoNextTurnIndex(s, hands(['a', 'b', 'c', 'd']), 2, 1, -1)).toBe(0)
+  })
 })
 
 describe('unoPlacementOrder / buildUnoStandings', () => {
@@ -752,6 +757,16 @@ describe('rotateActiveHands (0 rule)', () => {
     expect(by).toEqual({ b: 'ax', c: 'bx', a: 'cx' })
   })
 
+  it('a departed seat whose hand row is still visible neither gives nor receives a hand', () => {
+    const four = session({ turn_order: ['a', 'b', 'c', 'd'], left_player_ids: ['a'] })
+    const hs = new Map<string, UnoCard[]>(
+      ['a', 'b', 'c', 'd'].map((id, i) => [id, [card({ id: `${id}x`, color: 'red', kind: 'number', value: i + 1 })]])
+    )
+    const by = Object.fromEntries(rotateActiveHands(four, hs, 1).map((o) => [o.playerId, o.cards[0]!.id]))
+    // a is out: b→c, c→d, d→b
+    expect(by).toEqual({ c: 'bx', d: 'cx', b: 'dx' })
+  })
+
   it('passes each hand to the previous seat when reversed', () => {
     const out = rotateActiveHands(s, mk(), -1)
     const by = Object.fromEntries(out.map((o) => [o.playerId, o.cards[0]!.id]))
@@ -855,6 +870,8 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
         ((sess.left_player_ids ?? []) as string[]).includes(mvSeat)
       )
         return invalid('turn_seat_departed')
+      // a seat this move makes a spectator must not stay on turn: judged for EVERY move, a kept turn included, like the SQL
+      if (((args.p_spectator_ids ?? []) as string[]).includes(mvSeat)) return invalid('turn_seat_spectator')
       Object.assign(sess, args.p_session_patch as Row, { updated_at: `${String(sess.updated_at)}+m` })
       for (const w of args.p_hand_writes as Row[]) {
         const row = (tables.uno_player_hands ?? []).find(

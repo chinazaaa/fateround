@@ -98,6 +98,14 @@ as $fn$
         and (not (p_payload ? 'challenge_prev_color') or jsonb_typeof(p_payload->'challenge_prev_color') = 'null'
              or (jsonb_typeof(p_payload->'challenge_prev_color') = 'string'
                  and p_payload->>'challenge_prev_color' in ('red', 'yellow', 'green', 'blue')))
+        -- pending_wild / draw_penalty_kind are CHECK-constrained too (uno_sessions_pending_wild_check, uno_sessions_draw_penalty_kind_check
+        -- in 20260909120000): the Classic and No Mercy values pass, anything else is `invalid` here (omitted and JSON null stay accepted)
+        and (not (p_payload ? 'pending_wild') or jsonb_typeof(p_payload->'pending_wild') = 'null'
+             or (jsonb_typeof(p_payload->'pending_wild') = 'string'
+                 and p_payload->>'pending_wild' in ('wild', 'wild_draw4', 'draw6', 'draw10', 'wild_reverse_draw4', 'wild_color_roulette')))
+        and (not (p_payload ? 'draw_penalty_kind') or jsonb_typeof(p_payload->'draw_penalty_kind') = 'null'
+             or (jsonb_typeof(p_payload->'draw_penalty_kind') = 'string'
+                 and p_payload->>'draw_penalty_kind' in ('draw2', 'wild_draw4', 'draw6', 'draw10', 'wild_reverse_draw4')))
       else true end)
   end
 $fn$;
@@ -318,6 +326,17 @@ begin
   if p_session_patch ? 'direction'
      and (jsonb_populate_record(v_session, p_session_patch)).direction not in (1, -1) then
     return jsonb_build_object('status', 'invalid', 'reason', 'direction', 'games_flipped', false);
+  end if;
+  -- the published winner must be a player of THIS game: the foreign key only proves the player exists, and without a series award no
+  -- later check looks at it, so a patch could publish another room's player as the winner (an omitted key and an explicit null, a
+  -- draw, are unchanged)
+  if p_session_patch ? 'winner_player_id'
+     and (jsonb_populate_record(v_session, p_session_patch)).winner_player_id is not null
+     and not exists (
+       select 1 from public.players p
+       where p.id = (jsonb_populate_record(v_session, p_session_patch)).winner_player_id and p.game_id = v_id
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'winner', 'games_flipped', false);
   end if;
   -- A gameplay finish never writes departure markers: a patch that named a seat in left_player_ids would publish that seat as departed
   -- although it never left, and the cleanup that follows a departure reads a marker as a committed one. An omitted or unchanged list

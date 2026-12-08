@@ -1039,4 +1039,37 @@ begin
     (select phase = 'finished' and deadline is null from public.t_uno_finish_updates), true);
 end $$;
 
+-- 6bb. CodeRabbit 6247492737 (migration validation): pending_wild / draw_penalty_kind outside their CHECK sets and a winner from
+-- ANOTHER game are `invalid` (never a CHECK violation, never a foreign winner published); omitted keys, JSON null, a draw and the
+-- supported Classic and No Mercy values stay valid.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXC1', 31, false);
+  v_other timestamptz := pg_temp.mk('GXC2', 32, false);
+  v_out jsonb;
+begin
+  v_out := public.finish_uno_session('GXC1', v_v, '{"pending_wild":"bogus"}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6bb finish pending_wild bogus', v_out->>'status' || '/' || (v_out->>'reason'), 'invalid/json_shape');
+  perform pg_temp.assert_eq('6bb finish draw_penalty_kind bogus', public.finish_uno_session('GXC1', v_v, '{"draw_penalty_kind":"draw99"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6bb finish pending_wild number', public.finish_uno_session('GXC1', v_v, '{"pending_wild":7}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  v_out := public.apply_uno_move('GXC1', v_v, '{"pending_wild":"bogus"}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6bb move pending_wild bogus', v_out->>'status' || '/' || (v_out->>'reason'), 'invalid/json_shape');
+  perform pg_temp.assert_eq('6bb move draw_penalty_kind bogus', public.apply_uno_move('GXC1', v_v, '{"draw_penalty_kind":"x"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6bb refusals wrote nothing', ((pg_temp.sess('GXC1')).updated_at = v_v, (pg_temp.g('GXC1')).status)::text, '(t,active)');
+  perform pg_temp.assert_eq('6bb supported values apply', public.apply_uno_move('GXC1', v_v,
+    '{"pending_wild":"wild_color_roulette","draw_penalty_kind":"draw10"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6bb values stored', ((pg_temp.sess('GXC1')).pending_wild, (pg_temp.sess('GXC1')).draw_penalty_kind)::text, '(wild_color_roulette,draw10)');
+  perform pg_temp.assert_eq('6bb JSON null clears them', public.apply_uno_move('GXC1', (pg_temp.sess('GXC1')).updated_at,
+    '{"pending_wild":null,"draw_penalty_kind":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  v_v := (pg_temp.sess('GXC1')).updated_at;
+
+  -- a winner from another game
+  v_out := public.finish_uno_session('GXC1', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(321)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6bb foreign winner', v_out->>'status' || '/' || (v_out->>'reason'), 'invalid/winner');
+  perform pg_temp.assert_eq('6bb foreign winner wrote nothing', ((pg_temp.sess('GXC1')).updated_at = v_v, (pg_temp.sess('GXC1')).winner_player_id is null, (pg_temp.g('GXC1')).status)::text, '(t,t,active)');
+  -- an omitted winner and an explicit null (a draw) finish
+  perform pg_temp.assert_eq('6bb explicit null winner (a draw)', public.finish_uno_session('GXC1', v_v, '{"winner_player_id":null}'::jsonb, '[]'::jsonb)->>'status', 'finished');
+  perform pg_temp.assert_eq('6bb omitted winner', public.finish_uno_session('GXC2', v_other, '{"status_message":"x"}'::jsonb, '[]'::jsonb)->>'status', 'finished');
+end $$;
+
 rollback;

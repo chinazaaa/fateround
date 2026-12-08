@@ -138,9 +138,20 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // The session was read before the hands request resolved: a realtime row that landed meanwhile is newer (and schedules
       // no reload), so a reload must never regress the view to the older turn. Same `updated_at` ordering as applySessionRow.
       const live = sessionRef.current
-      const sessionData = isOlderUnoSession(fetched, live) ? live : fetched
+      const stale = isOlderUnoSession(fetched, live)
+      const sessionData = stale ? live : fetched
       if (sessionData !== live) setSession(sessionData)
-      setHands(handsRes.hands ?? [])
+      let nextHands = handsRes.hands ?? []
+      if (stale) {
+        // The hands read belongs to the OLDER session, and a hand refetch triggered by the newer row may already have applied newer
+        // hands: this response must not overwrite them. Discard it and read the hands again (after the newer row landed).
+        const fresh = await postUnoHands(code, {
+          resumeToken: session?.resumeToken ?? myResumeTokenRef.current ?? undefined,
+        }).catch(() => null)
+        if (!fresh) return { state: sessionData, ok: true } // keep the hands on screen rather than regress them
+        nextHands = fresh.hands ?? []
+      }
+      setHands(nextHands)
       return { state: sessionData, ok: true }
     },
     [gameCode]

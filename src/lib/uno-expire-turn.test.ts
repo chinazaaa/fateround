@@ -281,13 +281,15 @@ describe('processUnoExpireTurn: a lost claim and a late-overdue idle answer', ()
   const lostThenWon = (i: number) => (i === 0 ? { status: 'lost' } : { status: 'applied' })
 
   it('a lost claim that leaves the same turn overdue is retried here, not handed to the next poke', async () => {
-    const { client, rpcs } = makeCounting({
+    const { client, rpcs, rpcArgs } = makeCounting({
       sessionAt: (i) =>
         i < 2 ? session({ updated_at: 'v1', turn_deadline_at: D }) : session({ updated_at: 'v2', turn_deadline_at: D }),
       rpcAt: lostThenWon,
     })
     expect(await processUnoExpireTurn(client, 'G')).toEqual({})
     expect(rpcs).toEqual(['apply_uno_move', 'apply_uno_move'])
+    // the retry claims the version it re-read: a stale 'v1' would be refused by the database
+    expect(rpcArgs.map((a) => a.p_expected_updated_at)).toEqual(['v1', 'v2'])
   })
 
   // a standard leave leaves the turn on a handless seat: the expiry hands it to the next seat with a plain session write

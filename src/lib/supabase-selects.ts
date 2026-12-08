@@ -164,7 +164,12 @@ export function isOlderUnoSession(
   next: { updated_at?: string | null } | null | undefined,
   prev: { updated_at?: string | null } | null | undefined
 ): boolean {
-  return !!(next && prev && next.updated_at && prev.updated_at && next.updated_at < prev.updated_at)
+  if (!next?.updated_at || !prev?.updated_at) return false
+  // Compare INSTANTS, not text: realtime sends `...:01Z`, PostgREST `...:01.5+00:00`, and an update with zero microseconds omits the
+  // fraction, so the strings do not order like the times. An unparseable stamp is never "older" (the row is applied).
+  const nextMs = Date.parse(next.updated_at)
+  const prevMs = Date.parse(prev.updated_at)
+  return Number.isFinite(nextMs) && Number.isFinite(prevMs) && nextMs < prevMs
 }
 
 /**

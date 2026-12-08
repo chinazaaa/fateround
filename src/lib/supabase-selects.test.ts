@@ -165,5 +165,16 @@ describe('isOlderUnoSession', () => {
     // nothing on screen yet, or no row fetched: nothing to regress
     expect(isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.000Z' }, null)).toBe(false)
     expect(isOlderUnoSession(null, { updated_at: '2026-01-01T00:00:02.000Z' })).toBe(false)
+    // transports format the same instant differently: ordering is by time, not text ('Z' sorts after '.', '+' before)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.5+00:00' }, { updated_at: '2026-01-01T00:00:01Z' })
+    ).toBe(false)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:01Z' }, { updated_at: '2026-01-01T00:00:01.5+00:00' })
+    ).toBe(true)
+    expect(isOlderUnoSession({ updated_at: '2026-01-01T00:00:01+00:00' }, { updated_at: '2026-01-01T00:00:01Z' })).toBe(
+      false
+    )
+    expect(isOlderUnoSession({ updated_at: 'garbage' }, { updated_at: '2026-01-01T00:00:01Z' })).toBe(false)
   })
 })

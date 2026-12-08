@@ -138,12 +138,11 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     const changesTurnOrPhase =
       (patch.current_turn_index !== undefined && patch.current_turn_index !== sess.current_turn_index) ||
       (patch.phase !== undefined && patch.phase !== sess.phase)
-    if (changesTurnOrPhase) {
-      if (((sess.left_player_ids ?? []) as string[]).includes(nextSeat))
-        return { status: 'invalid', reason: 'turn_seat_departed' }
-      if (((args.p_spectator_ids ?? []) as string[]).includes(nextSeat))
-        return { status: 'invalid', reason: 'turn_seat_spectator' }
-    }
+    if (changesTurnOrPhase && ((sess.left_player_ids ?? []) as string[]).includes(nextSeat))
+      return { status: 'invalid', reason: 'turn_seat_departed' }
+    // the spectator check is unconditional (a kept turn included), like the SQL; a stats-only call sends no spectator ids
+    if (((args.p_spectator_ids ?? []) as string[]).includes(nextSeat))
+      return { status: 'invalid', reason: 'turn_seat_spectator' }
     Object.assign(sess, patch)
     stampTurnClock(tables, moveId, sess, args)
     sess.updated_at = `${String(args.p_expected_updated_at)}+move`
