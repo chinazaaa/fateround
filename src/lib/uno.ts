@@ -3789,6 +3789,21 @@ async function expireUnoTurnOnce(supabase: SupabaseClient, gameId: string): Prom
   if (expired) {
     // finished by someone else in the meantime: the round is over, exactly as for a session read as finished
     if (expired.already) return { skipped: true, idle: true }
+    // A plain lost claim (no error, no round mismatch): a standalone UNO call can commit between this read and the whole-game
+    // finish, moving the version without touching either deadline. The game deadline is still run out, so go round again with
+    // a fresh read (bounded by the attempts) instead of leaving the round active until another request. A session that is gone
+    // or already finished keeps its own answer.
+    if (!expired.won && !expired.error && !expired.roundMismatch) {
+      const { data: now, error: nowError } = await supabase
+        .from('uno_sessions')
+        .select('phase')
+        .eq('game_id', gameId)
+        .maybeSingle()
+      if (nowError) return { error: internalErrorMessage('uno', nowError) }
+      if (!now) return { skipped: true }
+      if (now.phase === 'finished') return { skipped: true, idle: true }
+      return { skipped: true, retry: true }
+    }
     return finishOutcome(expired)
   }
 

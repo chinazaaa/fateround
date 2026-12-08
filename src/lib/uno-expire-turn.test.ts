@@ -111,6 +111,7 @@ function makeCounting(opts: {
   onSessionRead?: (n: number) => void
 }) {
   const rpcs: string[] = []
+  const rpcArgs: Record<string, unknown>[] = []
   let sessionReads = 0
   const games = opts.games ?? [
     () => ({ data: { timer_seconds: 30, game_duration_seconds: 0, session_started_at: null }, error: null }),
@@ -155,13 +156,14 @@ function makeCounting(opts: {
       }
       return base.from(table)
     },
-    rpc: async (name: string) => {
+    rpc: async (name: string, args?: Record<string, unknown>) => {
       const i = rpcs.length
       rpcs.push(name)
+      rpcArgs.push(args ?? {})
       return { data: opts.rpcAt?.(i) ?? opts.rpcAnswer ?? { status: 'applied' }, error: null }
     },
   } as never
-  return { client, rpcs, sessionReads: () => sessionReads }
+  return { client, rpcs, rpcArgs, sessionReads: () => sessionReads }
 }
 
 describe('processUnoExpireTurn: a deadline-preserving UNO call must not strand an overdue turn', () => {
@@ -290,13 +292,15 @@ describe('processUnoExpireTurn: a lost claim and a late-overdue idle answer', ()
 
   // a standard leave leaves the turn on a handless seat: the expiry hands it to the next seat with a plain session write
   it('a lost handoff claim for a handless seat that stays overdue is retried here, not left for the next poke', async () => {
-    const { client, rpcs } = makeCounting({
+    const { client, rpcs, rpcArgs } = makeCounting({
       hands: [{ player_id: 'p2', cards: [{ id: 'c2', kind: 'number', color: 'red', value: 2 }] }],
       sessionAt: (i) => session({ phase: 'playing', updated_at: i === 0 ? 'v1' : 'v2', turn_deadline_at: D }),
       rpcAt: lostThenWon,
     })
     expect(await processUnoExpireTurn(client, 'G')).toEqual({})
     expect(rpcs).toEqual(['apply_uno_move', 'apply_uno_move'])
+    // the retry claims the version it re-read: a stale 'v1' would be refused by the database
+    expect(rpcArgs.map((a) => a.p_expected_updated_at)).toEqual(['v1', 'v2'])
   })
 
   it('a lost claim onto a turn that moved on keeps its conflict answer (no retry)', async () => {

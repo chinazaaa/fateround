@@ -159,13 +159,14 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // Word Rush's Play Again deletes the rows the post-finish bookkeeping reads, so the host's finish takes
   // the same durable lease as every other Word Rush finish (see markGameFinished's `trackBookkeeping`).
   // A UNO move can finish the round (publishing its own finished_at and bookkeeping marker, atomically) between the status
-  // check above and this write, so the host's finish on an ACTIVE UNO round is a compare-and-set on `active` and never
-  // replaces that finish identity. The lobby finish stays the plain write as on `dev` (Start vs a lobby finish is the
+  // check above and this write, so the host's finish on an ACTIVE UNO round is a compare-and-set on `active` AND on the
+  // `session_started_at` it read (Play Again + Start give round B a new one), so it never replaces that finish identity
+  // nor finishes a newer round. The lobby finish stays the plain write as on `dev` (Start vs a lobby finish is the
   // round-generation fence of the F1 slice, see the PR's "Accepted limits").
   const isUno = isUnoGame(gameType) && !inLobby
   const { error, won } = await markGameFinished(admin, gameId, now, {
     trackBookkeeping: isWordRushGame(gameType),
-    ...(isUno ? { onlyIfActive: true } : {}),
+    ...(isUno ? { onlyIfActive: true, onlySessionStartedAt: game.session_started_at ?? null } : {}),
   })
   if (error) return NextResponse.json({ error: internalErrorMessage('games/code/finish-game', error) }, { status: 500 })
 

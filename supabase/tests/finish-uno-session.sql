@@ -607,8 +607,8 @@ begin
   perform pg_temp.assert_eq('6am bad patch value', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{"winner_player_id":"not-a-uuid"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6am valid uuid patch value', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, jsonb_build_object('winner_player_id', pg_temp.pid(151)), '[]'::jsonb)->>'status', 'applied');
   -- a multidimensional spectator array is `invalid` (never an array-dimension error), a flat valid one is accepted
-  perform pg_temp.assert_eq('6am 2-d spectators (distinct, seated: only the dimension check can reject)', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[[pg_temp.pid(151)], [pg_temp.pid(152)]]::uuid[])->>'status', 'invalid');
-  perform pg_temp.assert_eq('6am the same ids as a flat array are accepted', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[pg_temp.pid(151), pg_temp.pid(152)])->>'status', 'applied');
+  perform pg_temp.assert_eq('6am 2-d spectators (distinct, seated: only the dimension check can reject)', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[[pg_temp.pid(151)], [pg_temp.pid(153)]]::uuid[])->>'status', 'invalid');
+  perform pg_temp.assert_eq('6am the same ids as a flat array are accepted', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[pg_temp.pid(151), pg_temp.pid(153)])->>'status', 'applied');
   -- a finished round accepts no move
   update public.uno_sessions set phase = 'finished' where game_id = 'GUF';
   perform pg_temp.assert_eq('6am finished round', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb)->>'status', 'lost');
@@ -780,6 +780,12 @@ begin
   perform pg_temp.assert_eq('6ba finish direction 0', v_out->>'reason', 'direction');
   perform pg_temp.assert_eq('6ba finish direction 5', public.finish_uno_session('GXB1', v_v, '{"direction":5}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6ba nothing written', ((pg_temp.sess('GXB1')).updated_at = v_v, (pg_temp.sess('GXB1')).phase, (pg_temp.g('GXB1')).status)::text, '(t,playing,active)');
+  -- CodeRabbit 6243677726: an unknown colour is `invalid` (never a CHECK violation raised from the session update)
+  v_out := public.finish_uno_session('GXB1', v_v, '{"required_color":"purple"}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6ba finish colour purple', v_out->>'status' || '/' || (v_out->>'reason'), 'invalid/json_shape');
+  perform pg_temp.assert_eq('6ba finish prev colour', public.finish_uno_session('GXB1', v_v, '{"challenge_prev_color":"x"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6ba finish colour number', public.finish_uno_session('GXB1', v_v, '{"required_color":5}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6ba colour refusals wrote nothing', ((pg_temp.sess('GXB1')).updated_at = v_v, (pg_temp.g('GXB1')).status)::text, '(t,active)');
   perform pg_temp.assert_eq('6ba finish with direction -1', public.finish_uno_session('GXB1', v_v, '{"direction":-1}'::jsonb, '[]'::jsonb)->>'status', 'finished');
 end $$;
 do $$
@@ -791,8 +797,17 @@ begin
   perform pg_temp.assert_eq('6ba unknown phase', v_out->>'reason', 'phase');
   perform pg_temp.assert_eq('6ba unknown phase writes nothing', (pg_temp.sess('GXB2')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6ba finished stays reserved', public.apply_uno_move('GXB2', v_v, '{"phase":"finished"}'::jsonb, '[]'::jsonb)->>'reason', 'phase_finished');
+  v_out := public.apply_uno_move('GXB2', v_v, '{"required_color":"purple"}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6ba move colour purple', v_out->>'status' || '/' || (v_out->>'reason'), 'invalid/json_shape');
+  perform pg_temp.assert_eq('6ba move prev colour', public.apply_uno_move('GXB2', v_v, '{"challenge_prev_color":"x"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6ba move colour refusals wrote nothing', (pg_temp.sess('GXB2')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6ba a supported phase', public.apply_uno_move('GXB2', v_v, '{"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6ba an omitted phase', public.apply_uno_move('GXB2', (pg_temp.sess('GXB2')).updated_at, '{"status_message":"x"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6ba valid colours and JSON null apply', public.apply_uno_move('GXB2', (pg_temp.sess('GXB2')).updated_at,
+    '{"required_color":"red","challenge_prev_color":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6ba the colour is stored', (pg_temp.sess('GXB2')).required_color, 'red');
+  perform pg_temp.assert_eq('6ba a null colour clears it', public.apply_uno_move('GXB2', (pg_temp.sess('GXB2')).updated_at,
+    '{"required_color":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
 end $$;
 do $$
 declare
@@ -816,8 +831,13 @@ begin
   perform pg_temp.assert_eq('6ba the turn moved onto a seat the same move makes a spectator', v_out->>'reason', 'turn_seat_spectator');
   perform pg_temp.assert_eq('6ba refused: nothing written', ((pg_temp.sess('GXB4')).updated_at = v_v, (select spectator from public.players where id = pg_temp.pid(242)))::text, '(t,f)');
   perform pg_temp.assert_eq('6ba another seat made a spectator', public.apply_uno_move('GXB4', v_v, '{"current_turn_index":1}'::jsonb, '[]'::jsonb, array[pg_temp.pid(243)])->>'status', 'applied');
-  perform pg_temp.assert_eq('6ba the standalone call keeps the turn', public.apply_uno_move('GXB4', (pg_temp.sess('GXB4')).updated_at,
-    '{"uno_called":true}'::jsonb, '[]'::jsonb, array[pg_temp.pid(242)], false, true)->>'status', 'applied');
+  -- CodeRabbit 6243677726: a move that KEEPS the turn on B must not list B as a spectator either
+  v_out := public.apply_uno_move('GXB4', (pg_temp.sess('GXB4')).updated_at,
+    '{"uno_called":true}'::jsonb, '[]'::jsonb, array[pg_temp.pid(242)], false, true);
+  perform pg_temp.assert_eq('6ba a kept turn listing its own seat as a spectator', v_out->>'reason', 'turn_seat_spectator');
+  perform pg_temp.assert_eq('6ba kept-turn refusal wrote nothing', (select spectator from public.players where id = pg_temp.pid(242)), false);
+  perform pg_temp.assert_eq('6ba the standalone call keeps the turn (no spectator ids, as the application sends)', public.apply_uno_move('GXB4', (pg_temp.sess('GXB4')).updated_at,
+    '{"uno_called":true}'::jsonb, '[]'::jsonb, null, false, true)->>'status', 'applied');
 end $$;
 
 -- 6aq. last_play_cards is an array of card objects with string ids (the web client reads c.id of every entry): a null or id-less entry is

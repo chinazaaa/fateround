@@ -791,6 +791,12 @@ describe('every Uno finish site is one finish_uno_session call', () => {
       const writes = args.p_hand_writes as { player_id: string; cards?: unknown[]; stats?: Record<string, number> }[]
       expect(writes.find((w) => w.player_id === 'A')?.cards).toEqual([])
       expect(writes.find((w) => w.player_id === 'A')?.stats).toBeDefined()
+      // the knocked-out drawer's own counters persist too (as in the terminal control above)
+      expect(t.uno_player_hands[0].stats).toMatchObject({
+        uno_cards_drawn: 2,
+        uno_peak_hand_size: 26,
+        uno_forced_hits: 1,
+      })
       // the setter of the fatal penalty is credited with the knockout in the same call
       expect(writes.find((w) => w.player_id === 'B')?.stats?.uno_hs_knockouts).toBe(1)
       expect(args.p_session_patch).toMatchObject({ eliminated_player_ids: ['A'], draw_penalty: 0 })
@@ -1759,9 +1765,16 @@ describe('review round fixes: the game timer answers with the expiry outcome', (
     return t
   }
 
-  it('a lost expiry claim is a conflict, a failed one an error, a committed one success', async () => {
+  it('a lost expiry claim that keeps losing is a conflict, a failed one an error, a committed one success', async () => {
     const lost = timedTurn()
-    expect(await processUnoExpireTurn(lostClaim(lost).supabase, 'G')).toEqual({ skipped: true, conflict: true })
+    let n = 0
+    const lostDb = makeDb(lost, {
+      // every attempt loses its claim to a fresh version bump: the bounded retry gives up with a conflict
+      afterSessionRead: (table) => {
+        if (table === 'uno_sessions') lost.uno_sessions[0].updated_at = `2026-01-01T00:00:${String(10 + ++n)}.000Z`
+      },
+    })
+    expect(await processUnoExpireTurn(lostDb.supabase, 'G')).toEqual({ skipped: true, conflict: true })
     expect(lost.uno_sessions[0].phase).toBe('playing')
 
     const failed = timedTurn()
@@ -1772,6 +1785,20 @@ describe('review round fixes: the game timer answers with the expiry outcome', (
     const won = timedTurn()
     expect(await processUnoExpireTurn(makeDb(won).supabase, 'G')).toEqual({})
     expect(won.games[0].status).toBe('finished')
+  })
+
+  it('a standalone UNO call that moves the version once between the read and the whole-game finish is retried here, not left active', async () => {
+    const t = timedTurn()
+    let reads = 0
+    const db = makeDb(t, {
+      afterSessionRead: (table) => {
+        // the call commits after the expiry's own read: the version moves, neither deadline does
+        if (table === 'uno_sessions' && ++reads === 1) t.uno_sessions[0].updated_at = '2026-01-01T00:00:07.000Z'
+      },
+    })
+    expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({})
+    expect(t.games[0].status).toBe('finished')
+    expect(t.uno_sessions[0].phase).toBe('finished')
   })
 
   it('a game finished by someone else in the meantime is idle (the round is over), not a conflict', async () => {
@@ -1832,12 +1859,20 @@ describe('review round fixes: a move commits its hands with its session claim (n
     const drawDb = makeDb(t)
     expect(await processUnoDraw(drawDb.supabase, 'G', 'A')).toEqual({})
     expect(t.uno_player_hands[0].cards).toHaveLength(2)
-    // the round's time runs out right after the draw
+    // the round's time runs out right after the draw. The draw committed a version stamped at this very instant (a valid,
+    // fresh timestamp, as the database writes it), so a settle window keyed on its age would refuse here.
     t.games[0].game_duration_seconds = 60
-    const db = makeDb(t)
-    const rec = recordWrites(db)
-    expect(await finishExpiredUnoGame(db.supabase, row)).toEqual({ won: true })
-    expect(finishCalls(rec)).toHaveLength(1)
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:30.000Z'))
+      t.uno_sessions[0].updated_at = new Date().toISOString()
+      const db = makeDb(t)
+      const rec = recordWrites(db)
+      expect(await finishExpiredUnoGame(db.supabase, row)).toEqual({ won: true })
+      expect(finishCalls(rec)).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
     expect(t.uno_sessions[0].phase).toBe('finished')
     expect(t.uno_sessions[0].winner_player_id).toBe('C')
   })

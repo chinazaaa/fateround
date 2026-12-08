@@ -299,8 +299,12 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
         body: JSON.stringify({ gameId: gameCode, resumeToken: myResumeToken, ...body }),
       })
       const data = await res.json()
-      if (!res.ok) toastError(data.error ?? 'Action failed')
-      else {
+      if (!res.ok) {
+        toastError(data.error ?? 'Action failed')
+        // A 409 means the board moved under this action (a lost version compare-and-swap): reload before the retry,
+        // since a missed realtime event on a connected socket would otherwise leave the board stale.
+        if (res.status === 409) await load()
+      } else {
         playUnoActionSound()
         await load()
       }

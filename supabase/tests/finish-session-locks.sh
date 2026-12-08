@@ -226,8 +226,9 @@ P25=00000000-0000-0000-$RUN-00000000f025
 
 # ---- Self-check: the claim mutex ------------------------------------------------------------------------------
 # A claim (the statement every run uses to reserve its RUN) must be refused while the claim mutex of that RUN is held: this is what keeps
-# a RUN reserved through the cleanup transaction. MX is outside the 16-bit RUN space, so no other run can own it.
-MX=$((65536 + RANDOM))
+# a RUN reserved through the cleanup transaction. MX is outside the 16-bit RUN space, and derived from this run's reserved RUN, so two
+# runs (different reserved RUNs) never draw the same key: a second run cannot take the mutex while the first still asserts on it.
+MX=$((65536 + 16#$RUN))
 PGAPPNAME=fin-$RUN-mutex psqlw -c "select pg_advisory_lock(1179796557, $MX); select pg_sleep(60)" >/dev/null 2>&1 &
 MX_PID=$!
 track "$MX_PID"

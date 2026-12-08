@@ -12,6 +12,8 @@ type Row = { data: unknown; error: unknown }
 function makeMock(opts: { session: unknown; players: { id: string; name: string }[] }) {
   const sessionUpdates: Record<string, unknown>[] = []
   const gameUpdates: { vals: Record<string, unknown>; eqs: [string, unknown][] }[] = []
+  // ordered log of the writes that matter for lock order: when the session update COMPLETES and when the players delete STARTS
+  const events: string[] = []
 
   function chain(result: Row): Promise<Row> & Record<string, unknown> {
     const p = Promise.resolve(result) as Promise<Row> & Record<string, unknown>
@@ -33,7 +35,19 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
           return chain({ data: null, error: null })
         },
         update(vals: Record<string, unknown>) {
-          if (table === 'uno_sessions') sessionUpdates.push(vals)
+          if (table === 'uno_sessions') {
+            sessionUpdates.push(vals)
+            // completes on a later tick, so a caller that does not await it lets a later write start first
+            const slow = new Promise<Row>((resolve) =>
+              setTimeout(() => {
+                events.push('session-update-done')
+                resolve({ data: [{ id: 'S' }], error: null })
+              }, 5)
+            ) as Promise<Row> & Record<string, unknown>
+            slow.eq = () => slow
+            slow.select = () => slow
+            return slow
+          }
           if (table === 'games') {
             const rec = { vals, eqs: [] as [string, unknown][] }
             gameUpdates.push(rec)
@@ -50,6 +64,7 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
           return chain({ data: null, error: null })
         },
         delete() {
+          if (table === 'players') events.push('players-delete-start')
           return chain({ data: null, error: null })
         },
       }
@@ -57,7 +72,7 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { supabase: supabase as any, sessionUpdates, gameUpdates }
+  return { supabase: supabase as any, sessionUpdates, gameUpdates, events }
 }
 
 const players = [
@@ -147,6 +162,9 @@ describe('removeUnoPlayer: a leaver holding the pending Wild Draw Four', () => {
     })
     await removeUnoPlayer(m.supabase, 'G1', 'Z', 'Zola')
     expect(m.sessionUpdates[0]!.wd4_player_id).toBeNull()
+    // the clear is COMPLETE before the delete starts (a delete first would take the session lock under the games lock)
+    expect(m.events.indexOf('players-delete-start')).toBeGreaterThan(m.events.indexOf('session-update-done'))
+    expect(m.events.indexOf('session-update-done')).toBeGreaterThanOrEqual(0)
   })
 
   it('leaves the reference alone when another player played it', async () => {

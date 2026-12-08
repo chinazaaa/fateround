@@ -90,6 +90,14 @@ as $fn$
         and (not (p_payload ? 'last_play_cards') or jsonb_typeof(p_payload->'last_play_cards') = 'null'
              or (jsonb_typeof(p_payload->'last_play_cards') = 'array' and not public.uno_cards_malformed(p_payload->'last_play_cards')))
         and (not (p_payload ? 'top_card') or jsonb_typeof(p_payload->'top_card') in ('object', 'null'))
+        -- the colour columns are CHECK-constrained (uno_sessions_required_color_check, challenge_prev_color): a value outside the
+        -- four colours (omitted and JSON null stay accepted) is `invalid` here, not a CHECK violation raised from the session update
+        and (not (p_payload ? 'required_color') or jsonb_typeof(p_payload->'required_color') = 'null'
+             or (jsonb_typeof(p_payload->'required_color') = 'string'
+                 and p_payload->>'required_color' in ('red', 'yellow', 'green', 'blue')))
+        and (not (p_payload ? 'challenge_prev_color') or jsonb_typeof(p_payload->'challenge_prev_color') = 'null'
+             or (jsonb_typeof(p_payload->'challenge_prev_color') = 'string'
+                 and p_payload->>'challenge_prev_color' in ('red', 'yellow', 'green', 'blue')))
       else true end)
   end
 $fn$;
@@ -573,10 +581,9 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_departed');
   end if;
   -- ... nor a seat this same move makes a SPECTATOR (p_spectator_ids): the spectator write would leave that seat on turn while it
-  -- watches (an untimed round then has no seat that can act). Same judgement condition: the standalone call keeps the turn and stays valid.
-  if (v_next.current_turn_index is distinct from v_session.current_turn_index
-      or v_next.phase is distinct from v_session.phase)
-     and v_next.turn_order[v_next.current_turn_index + 1] = any (coalesce(p_spectator_ids, array[]::uuid[])) then
+  -- watches (an untimed round then has no seat that can act). Judged for EVERY move, a kept turn included: a move that keeps B on
+  -- turn must not list B either (the application's standalone UNO call sends no spectator ids at all).
+  if v_next.turn_order[v_next.current_turn_index + 1] = any (coalesce(p_spectator_ids, array[]::uuid[])) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_spectator');
   end if;
 

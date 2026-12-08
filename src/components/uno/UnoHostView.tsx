@@ -265,7 +265,11 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
         body: JSON.stringify({ gameId: gameCode, resumeToken: hostResumeToken, ...body }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error ?? 'Action failed')
+      if (!res.ok) {
+        // 409: the board moved under this action (a lost version compare-and-swap); reload before the retry.
+        if (res.status === 409) await load()
+        throw new Error(data.error ?? 'Action failed')
+      }
       playUnoActionSound()
       await load()
     } catch (err) {

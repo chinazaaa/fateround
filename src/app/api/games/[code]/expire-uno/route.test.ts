@@ -12,14 +12,17 @@ const state = vi.hoisted(() => ({
   afterStartedAt: 'x' as string,
   rereadError: false,
   reads: 0,
+  finishArgs: [] as unknown[],
 }))
 vi.mock('@/lib/uno', () => ({
-  finishExpiredUnoGame: async () =>
-    state.finishError
+  finishExpiredUnoGame: async (_supabase: unknown, game: unknown) => {
+    state.finishArgs.push(game)
+    return state.finishError
       ? { won: false, error: state.finishErrorText }
       : state.roundMismatch
         ? { won: false, roundMismatch: true }
-        : { won: state.finished },
+        : { won: state.finished }
+  },
   unoGameSessionExpired: () => true,
 }))
 vi.mock('@/lib/supabase-admin', () => {
@@ -46,6 +49,8 @@ vi.mock('@/lib/supabase-admin', () => {
                       session_started_at: 'x',
                       game_duration_seconds: 1,
                       sessions_played: 3,
+                      uno_mode: 'no_mercy',
+                      uno_team_mode: true,
                     }),
                   }
                 : state.rereadError
@@ -76,6 +81,7 @@ const call = () =>
 describe('POST /api/games/[code]/expire-uno', () => {
   beforeEach(() => {
     state.reads = 0
+    state.finishArgs = []
     state.finishError = false
     state.finishErrorText = 'x'
     state.roundMismatch = false
@@ -91,6 +97,12 @@ describe('POST /api/games/[code]/expire-uno', () => {
     const res = await call()
     // a different finished round (round count differs) must not read as this round's finish
     expect(res.status).toBe(409)
+  })
+
+  it('hands the stored UNO mode and team flag to the expiry (a No Mercy team room is not ranked as Team-Up)', async () => {
+    state.finished = true
+    await call()
+    expect(state.finishArgs[0]).toMatchObject({ uno_mode: 'no_mercy', uno_team_mode: true })
   })
 
   it('a landed finish answers success', async () => {
