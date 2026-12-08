@@ -80,6 +80,22 @@ describe('UnoFinalResultsShareBlock winners follow the effective Team-Up rule', 
     expect(standings.map((r) => r.playerId)).toEqual(['A', 'D', 'C', 'B'])
   })
 
+  it('No Mercy forfeit finish: the published winner (no finish_order entry) is ranked first, ahead of a seat holding fewer cards', () => {
+    renderBlock({
+      game: { uno_mode: 'no_mercy' },
+      session: { winner_player_id: 'B', finish_order: [], left_player_ids: ['A', 'C'] },
+      hands: [
+        hand('A', [card('a', 5)]),
+        hand('B', [card('b', 9)]),
+        hand('C', [card('c', 4)]),
+        hand('D', [card('d', 1)]),
+      ],
+    })
+    expect(hero).toHaveBeenLastCalledWith(expect.objectContaining({ winnerName: 'Player B' }))
+    const standings = (share.mock.lastCall![0] as { whotStandings: { playerId: string }[] }).whotStandings
+    expect(standings[0]?.playerId).toBe('B')
+  })
+
   it('a finished round with every seat knocked out names no winner (no rank-1 fallback)', () => {
     renderBlock({
       game: { uno_team_mode: false, uno_mode: 'no_mercy' },

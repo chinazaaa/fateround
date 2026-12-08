@@ -91,7 +91,7 @@ describe('POST /api/games/[code]/finish-game — Word Rush bookkeeping', () => {
   it('a UNO lobby keeps the plain host finish', async () => {
     game = gameRow({ status: 'waiting', game_type: 'uno' })
     await post()
-    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: false, onlyIfWaiting: true })
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: false })
   })
 })
 
@@ -120,17 +120,6 @@ describe('POST /api/games/[code]/finish-game — a lost UNO compare-and-set is n
     gameSelects = 0
     reread = { status: 'finished', ...round, sessions_played: 3 }
     expect((await post()).status).toBe(409)
-    await settle()
-    expect(deferred).toHaveLength(0)
-  })
-
-  it('a lobby finish that lost to a started room is a conflict, to a finished one "already ended"; neither notifies', async () => {
-    game = gameRow({ status: 'waiting', game_type: 'uno' })
-    reread = { status: 'active', ...round }
-    expect((await post()).status).toBe(409)
-    gameSelects = 0
-    reread = { status: 'finished', ...round }
-    expect((await post()).status).toBe(400)
     await settle()
     expect(deferred).toHaveLength(0)
   })

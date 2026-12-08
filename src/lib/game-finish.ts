@@ -279,15 +279,11 @@ export async function markGameFinished(
   // Rush). With `roundGuard` the named RPC must set the marker itself.
   {
     onlyIfActive = false,
-    onlyIfWaiting = false,
     roundGuard,
     onlySessionStartedAt,
     trackBookkeeping = false,
   }: {
     onlyIfActive?: boolean
-    // The lobby counterpart of `onlyIfActive`: flip only a row that is still `waiting` (a room that started meanwhile is
-    // left untouched and reports `won: false`). Mutually exclusive with `onlyIfActive`.
-    onlyIfWaiting?: boolean
     roundGuard?: RoundGuard
     // Bind the finish to the session whose state the caller inspected (requires onlyIfActive,
     // plain-update path only). A stalled request must not finish a NEW session started under
@@ -317,7 +313,7 @@ export async function markGameFinished(
         ...(trackBookkeeping ? { finish_bookkeeping: { finished_at: finishedAt, attempts: 0 } } : {}),
       })
       .eq('id', gameId)
-    let guarded = onlyIfActive ? update.eq('status', 'active') : onlyIfWaiting ? update.eq('status', 'waiting') : null
+    let guarded = onlyIfActive ? update.eq('status', 'active') : null
     if (guarded && onlySessionStartedAt !== undefined) {
       guarded =
         onlySessionStartedAt === null
@@ -337,8 +333,7 @@ export async function markGameFinished(
   // With the guard, only the request that actually flipped the row (non-empty data)
   // won the transition and should award points; losers get an empty set, no error.
   const won =
-    !(onlyIfActive || onlyIfWaiting || roundGuard || trackBookkeeping) ||
-    (Array.isArray(result.data) && result.data.length > 0)
+    !(onlyIfActive || roundGuard || trackBookkeeping) || (Array.isArray(result.data) && result.data.length > 0)
 
   let bookkeeping: FinishBookkeepingState | undefined
   if (!result.error && won) {

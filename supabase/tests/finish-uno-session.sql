@@ -768,6 +768,58 @@ begin
   perform pg_temp.assert_eq('6as the standalone call is unaffected', public.apply_uno_move('GXQ1', (pg_temp.sess('GXQ1')).updated_at, '{"uno_called":true}'::jsonb, '[]'::jsonb, null, false, true)->>'status', 'applied');
 end $$;
 
+-- 6ba. CodeRabbit 6242418148 (migration validation): a finish with an invalid direction is `invalid` (never a CHECK violation); an
+-- unknown phase on a move is `invalid`; a series total near the integer limit does not overflow; a move cannot give the turn to a seat
+-- it also makes a spectator (the standalone call, which keeps the turn, is unaffected).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXB1', 21, false);
+  v_out jsonb;
+begin
+  v_out := public.finish_uno_session('GXB1', v_v, '{"direction":0}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6ba finish direction 0', v_out->>'reason', 'direction');
+  perform pg_temp.assert_eq('6ba finish direction 5', public.finish_uno_session('GXB1', v_v, '{"direction":5}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6ba nothing written', ((pg_temp.sess('GXB1')).updated_at = v_v, (pg_temp.sess('GXB1')).phase, (pg_temp.g('GXB1')).status)::text, '(t,playing,active)');
+  perform pg_temp.assert_eq('6ba finish with direction -1', public.finish_uno_session('GXB1', v_v, '{"direction":-1}'::jsonb, '[]'::jsonb)->>'status', 'finished');
+end $$;
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXB2', 22, false);
+  v_out jsonb;
+begin
+  v_out := public.apply_uno_move('GXB2', v_v, '{"phase":"not_a_phase"}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6ba unknown phase', v_out->>'reason', 'phase');
+  perform pg_temp.assert_eq('6ba unknown phase writes nothing', (pg_temp.sess('GXB2')).updated_at = v_v, true);
+  perform pg_temp.assert_eq('6ba finished stays reserved', public.apply_uno_move('GXB2', v_v, '{"phase":"finished"}'::jsonb, '[]'::jsonb)->>'reason', 'phase_finished');
+  perform pg_temp.assert_eq('6ba a supported phase', public.apply_uno_move('GXB2', v_v, '{"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6ba an omitted phase', public.apply_uno_move('GXB2', (pg_temp.sess('GXB2')).updated_at, '{"status_message":"x"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+end $$;
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXB3', 23, true);
+  v_out jsonb;
+begin
+  update public.games set uno_series_target = 2147483647,
+    uno_series_scores = jsonb_build_object(pg_temp.pid(231)::text, 2147483640) where id = 'GXB3';
+  v_out := public.finish_uno_session('GXB3', v_v, '{}'::jsonb, '[]'::jsonb,
+    jsonb_build_object('winner_id', pg_temp.pid(231)::text, 'points', 10));
+  perform pg_temp.assert_eq('6ba series total past the integer limit finishes', v_out->>'status', 'finished');
+  perform pg_temp.assert_eq('6ba series total stored', ((pg_temp.g('GXB3')).uno_series_scores->>(pg_temp.pid(231)::text))::bigint, 2147483650::bigint);
+  perform pg_temp.assert_eq('6ba target reached', (pg_temp.g('GXB3')).uno_series_winner_id, pg_temp.pid(231)::text);
+end $$;
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXB4', 24, false);
+  v_out jsonb;
+begin
+  v_out := public.apply_uno_move('GXB4', v_v, '{"current_turn_index":1}'::jsonb, '[]'::jsonb, array[pg_temp.pid(242)]);
+  perform pg_temp.assert_eq('6ba the turn moved onto a seat the same move makes a spectator', v_out->>'reason', 'turn_seat_spectator');
+  perform pg_temp.assert_eq('6ba refused: nothing written', ((pg_temp.sess('GXB4')).updated_at = v_v, (select spectator from public.players where id = pg_temp.pid(242)))::text, '(t,f)');
+  perform pg_temp.assert_eq('6ba another seat made a spectator', public.apply_uno_move('GXB4', v_v, '{"current_turn_index":1}'::jsonb, '[]'::jsonb, array[pg_temp.pid(243)])->>'status', 'applied');
+  perform pg_temp.assert_eq('6ba the standalone call keeps the turn', public.apply_uno_move('GXB4', (pg_temp.sess('GXB4')).updated_at,
+    '{"uno_called":true}'::jsonb, '[]'::jsonb, array[pg_temp.pid(242)], false, true)->>'status', 'applied');
+end $$;
+
 -- 6aq. last_play_cards is an array of card objects with string ids (the web client reads c.id of every entry): a null or id-less entry is
 -- rejected on both the move and the finish path; JSON null and a valid array are accepted.
 do $$

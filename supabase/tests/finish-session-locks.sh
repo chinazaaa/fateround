@@ -55,8 +55,14 @@ fi
 # lock (1179796556, RUN as an integer) and holds it for the whole run. A RUN that another live run already owns is never used (a
 # new one is drawn; the holder's application name 'finns-RUN' is outside the 'fin-RUN-%' cleanup pattern), so the startup cleanup can never terminate that run's workers or delete its fixtures.
 # The reservation lasts only as long as the holder's session (a terminated backend or a dropped connection releases the lock), so it is
-# RE-VERIFIED (ns_held) before every fixture cleanup and at the start of every case: a run whose reservation is gone fails (and
-# its cleanup stops short of terminating sessions or deleting rows) instead of touching fixtures another run may now own.
+# RE-VERIFIED (ns_held) at the start of every case: a run whose reservation is gone fails instead of running on fixtures another run may now own.
+# The destructive cleanup (terminating the run's sessions, deleting its fixtures) is ONE transaction that first takes the advisory
+# claim mutex (1179796557, RUN) and then checks the reservation, so no other run can claim the RUN between that check and the
+# delete: a claim takes the mutex and the reservation lock in one statement and treats a held mutex as `taken` (see claim_expr, and the
+# mutex self-check after the reservation).
+# The ONE claim expression every reservation uses (and the mutex self-check below): the claim mutex first, the reservation lock only when
+# the mutex was free (CASE fixes the order; a refused claim takes nothing). The mutex is held only for the statement.
+claim_expr() { printf 'case when pg_try_advisory_xact_lock(1179796557, %s) then pg_try_advisory_lock(1179796556, %s) else false end' "$1" "$1"; }
 NS_PID=""
 NS_OUT=""
 trap '[ -n "$NS_PID" ] && kill "$NS_PID" 2>/dev/null; [ -n "$NS_OUT" ] && rm -f "$NS_OUT"; true' EXIT
@@ -65,7 +71,7 @@ for _ in $(seq 1 30); do
   RUN="$(printf '%04x' $((RANDOM % 65536)))"
   : >"$NS_OUT"
   # the holder lives as long as the run (its own, longer deadline); it answers `reserved` or `taken` and exits at once when taken
-  printf 'select pg_try_advisory_lock(1179796556, %s) as got \\gset\n\\if :got\nselect pg_backend_pid() as bp, extract(epoch from backend_start)::text as bs from pg_stat_activity where pid = pg_backend_pid() \\gset\n\\echo reserved :bp :bs\nselect pg_sleep(3000);\n\\else\n\\echo taken\n\\endif\n' "$((16#$RUN))" |
+  printf 'select %s as got \\gset\n\\if :got\nselect pg_backend_pid() as bp, extract(epoch from backend_start)::text as bs from pg_stat_activity where pid = pg_backend_pid() \\gset\n\\echo reserved :bp :bs\nselect pg_sleep(3000);\n\\else\n\\echo taken\n\\endif\n' "$(claim_expr "$((16#$RUN))")" |
     PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=3100000 -c lock_timeout=30000" "$TIMEOUT_BIN" -k 5 3200 psql "$DB" -X -q -t -A -c "set application_name = 'finns-$RUN'" -f - >"$NS_OUT" 2>&1 &
   NS_PID=$!
   for _ in $(seq 1 100); do
@@ -113,13 +119,17 @@ track() { WORKERS+=("$1"); }
 # name: a run that lost its reservation and another run that drew the same RUN both use 'finns-RUN' and the same lock key.
 ns_held() { [ "$(psqlq -c "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.classid = 1179796556 and l.objid = $((16#$RUN)) and l.objsubid = 2 and l.granted and a.pid = ${NS_BPID:-0} and extract(epoch from a.backend_start)::text = '${NS_BSTART:-}' and a.datname = current_database() and a.application_name = 'finns-$RUN')" 2>/dev/null)" = "t" ]; }
 cleanup_fixtures() {
-  # a lost reservation means another run may own this RUN suffix now: its sessions and fixtures are not ours to clean
-  ns_held || { echo "cleanup: the namespace reservation is no longer held, leaving the fixtures alone" >&2; return 0; }
-  # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
-  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'fin-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  # still ours after the (slow) termination? another run may have drawn this RUN in the meantime: delete nothing then
-  ns_held || { echo "cleanup: the namespace reservation was lost during cleanup, not deleting fixtures" >&2; return 0; }
-  psqlq -c "delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (FINL*$S)" >&2
+  # ONE transaction: the claim mutex first (a concurrent claim of this RUN is refused while it is held), then the ownership check, then
+  # the termination and the delete. A reservation that is already gone (another run may own this RUN suffix now) raises before any
+  # destructive statement. Failures are REPORTED but never change the exit status of the run (the original failure, if any, stays).
+  psqlq -c "do \$cleanup\$ begin
+    if not pg_try_advisory_xact_lock(1179796557, $((16#$RUN))) then raise exception 'the claim mutex is busy'; end if;
+    if not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.classid = 1179796556 and l.objid = $((16#$RUN)) and l.objsubid = 2 and l.granted and a.pid = ${NS_BPID:-0} and extract(epoch from a.backend_start)::text = '${NS_BSTART:-}' and a.datname = current_database() and a.application_name = 'finns-$RUN') then
+      raise exception 'the namespace reservation is no longer held';
+    end if;
+    perform pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'fin-$RUN-%' and pid <> pg_backend_pid();
+    delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S');
+  end \$cleanup\$" >/dev/null 2>&1 || echo "cleanup: the run's sessions and fixtures (FINL*$S) were left alone or could not be removed (reservation lost, mutex busy or a database error)" >&2
 }
 cleanup() {
   # stop and reap every background client this run started (they may never have reached the server)
@@ -213,6 +223,24 @@ P22=00000000-0000-0000-$RUN-00000000f022
 P23=00000000-0000-0000-$RUN-00000000f023
 P24=00000000-0000-0000-$RUN-00000000f024
 P25=00000000-0000-0000-$RUN-00000000f025
+
+# ---- Self-check: the claim mutex ------------------------------------------------------------------------------
+# A claim (the statement every run uses to reserve its RUN) must be refused while the claim mutex of that RUN is held: this is what keeps
+# a RUN reserved through the cleanup transaction. MX is outside the 16-bit RUN space, so no other run can own it.
+MX=$((65536 + RANDOM))
+PGAPPNAME=fin-$RUN-mutex psqlw -c "select pg_advisory_lock(1179796557, $MX); select pg_sleep(60)" >/dev/null 2>&1 &
+MX_PID=$!
+track "$MX_PID"
+wait_for "claim mutex held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 1179796557 and l.objid = $MX and l.objsubid = 2 and a.datname = current_database() and a.application_name = 'fin-$RUN-mutex')"
+[ "$(psqlq -c "select $(claim_expr "$MX")")" = "f" ] || fail "a claim succeeded while the claim mutex was held"
+psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-mutex'" >/dev/null
+wait_for "claim mutex released" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-mutex')"
+for _ in $(seq 1 100); do kill -0 "$MX_PID" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$MX_PID" 2>/dev/null && fail "the mutex client did not exit after its backend was terminated"
+wait "$MX_PID" 2>/dev/null || true
+untrack "$MX_PID"
+# the refused claim took nothing, and with the mutex free the claim goes through (and ends with its session)
+[ "$(psqlq -c "select $(claim_expr "$MX")")" = "t" ] || fail "a claim was refused with the claim mutex free (a refused claim left its reservation behind)"
 
 # ---- Case A: Uno ---------------------------------------------------------------------------------------------
 CASE=A

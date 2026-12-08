@@ -677,8 +677,18 @@ export function unoPlacementOrder(
   // finalisation) and ELIMINATED seats (Mercy knockouts) so eliminated players always
   // sort behind every live player regardless of their hand-sum. Within each subgroup
   // the sort is identical: lowest hand-sum, then fewest cards, then id for stability.
+  // Individual placement honours the published winner too when nobody went out (finish_order empty): a forfeit / leave finish names a
+  // winner who still holds cards, and the hero must not name a seat the standings rank behind another.
+  const publishedFirst =
+    finished.length === 0 &&
+    publishedWinnerId &&
+    activeIds.has(publishedWinnerId) &&
+    !eliminatedSet.has(publishedWinnerId) &&
+    hands.some((h) => h.player_id === publishedWinnerId)
+      ? [publishedWinnerId]
+      : []
   const stillHolding = hands
-    .filter((h) => activeIds.has(h.player_id) && !finishedSet.has(h.player_id))
+    .filter((h) => activeIds.has(h.player_id) && !finishedSet.has(h.player_id) && !publishedFirst.includes(h.player_id))
     .map((h) => {
       const cards = (h.cards as UnoCard[]) ?? []
       return {
@@ -695,7 +705,7 @@ export function unoPlacementOrder(
     })
   const live = stillHolding.filter((r) => !r.eliminated).map((r) => r.playerId)
   const eliminated = stillHolding.filter((r) => r.eliminated).map((r) => r.playerId)
-  return [...finished, ...live, ...eliminated]
+  return [...finished, ...publishedFirst, ...live, ...eliminated]
 }
 
 export function buildUnoStandings(
@@ -3668,7 +3678,8 @@ export async function processUnoCall(
 // ── Turn / game expiry ────────────────────────────────────────────────────────
 /**
  * Timer poke. `skipped` alone means nothing to do (a finished round, a turn that is not yet due); `conflict` means the
- * poke lost its finish to another request (a move, a finish, a rematch), which the route answers with 409.
+ * poke lost its finish to another request (a move, a finish, a rematch). The route answers that with HTTP 200 `{ ok, skipped, conflict: true }`,
+ * NOT 409: an installed mobile client reloads the game only after a 2xx.
  */
 export async function processUnoExpireTurn(
   supabase: SupabaseClient,
@@ -3831,7 +3842,7 @@ async function expireUnoTurnOnce(supabase: SupabaseClient, gameId: string): Prom
         return { skipped: true, retry: true }
       // The turn now in play decides, whichever seat holds it and whatever deadline it carries: one that is already overdue
       // (the same turn kept by an UNO call, or a replacement whose deadline passed meanwhile) is a conflict (skipped without
-      // idle) the timer answers with 409 and retries against the new version; a turn that is not yet due (or has no
+      // idle): the route answers it with HTTP 200 `{ skipped, conflict: true }` and the timer retries against the new version; a turn that is not yet due (or has no
       // deadline) leaves nothing to do.
       if (now.turn_deadline_at && new Date(now.turn_deadline_at as string) <= new Date()) return { skipped: true }
       // The whole-game timer can have run out meanwhile (the fresh turn's deadline hides it): an expired round is not idle.

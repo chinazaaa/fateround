@@ -133,6 +133,17 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
       const cards = (seatWrite ? seatWrite.cards : stored?.cards) as unknown[] | undefined
       if (!cards || cards.length === 0) return { status: 'invalid', reason: 'turn_seat_without_hand' }
     }
+    // the resulting turn seat must not be a DEPARTED seat (left_player_ids) nor one this move makes a spectator, judged like the SQL
+    // when the move changes the turn or the phase (a stats-only call that keeps both is exempt); checked before any mutation
+    const changesTurnOrPhase =
+      (patch.current_turn_index !== undefined && patch.current_turn_index !== sess.current_turn_index) ||
+      (patch.phase !== undefined && patch.phase !== sess.phase)
+    if (changesTurnOrPhase) {
+      if (((sess.left_player_ids ?? []) as string[]).includes(nextSeat))
+        return { status: 'invalid', reason: 'turn_seat_departed' }
+      if (((args.p_spectator_ids ?? []) as string[]).includes(nextSeat))
+        return { status: 'invalid', reason: 'turn_seat_spectator' }
+    }
     Object.assign(sess, patch)
     stampTurnClock(tables, moveId, sess, args)
     sess.updated_at = `${String(args.p_expected_updated_at)}+move`
@@ -2207,7 +2218,8 @@ describe('more one-call move guarantees', () => {
   it('a knockout credit goes only to a seat still in the round (a departed caster is not credited, the knockout still commits)', async () => {
     const t = going({ uno_mode: 'no_mercy', uno_no_mercy_win: 'first_out' })
     Object.assign(t.uno_sessions[0], {
-      turn_order: ['A', 'B', 'C'],
+      // the departed setter B sits after C: the turn goes to a seat that can act (the database refuses a handoff to a departed one)
+      turn_order: ['A', 'C', 'B'],
       phase: 'color_roulette',
       color_roulette_player_id: 'A',
       color_roulette_reveals: 3,
@@ -2225,6 +2237,7 @@ describe('more one-call move guarantees', () => {
     expect(await processUnoDraw(db.supabase, 'G', 'A')).toEqual({})
     expect(t.uno_sessions[0].eliminated_player_ids).toEqual(['A'])
     expect((t.uno_player_hands[1].stats as Record<string, number> | undefined)?.uno_hs_knockouts).toBeUndefined()
+    expect(t.uno_sessions[0].current_turn_index).toBe(1)
   })
 
   it('a Team-Up continue sends no caller deadline: the database stamps it', async () => {
@@ -2500,6 +2513,18 @@ describe('the apply_uno_move fake mirrors the next-seat-has-hand rule', () => {
     const { data } = await move(t, { current_turn_index: 1 }, [{ player_id: 'B', cards: [] }])
     expect(data).toEqual({ status: 'invalid', reason: 'turn_seat_without_hand' })
     expect(JSON.stringify(t)).toBe(before)
+  })
+
+  it('rejects a handoff to a departed seat that still holds a hand row, but not a stats-only call that keeps the turn', async () => {
+    const t = going()
+    t.uno_sessions[0].left_player_ids = ['B']
+    const before = JSON.stringify(t)
+    const { data } = await move(t, { current_turn_index: 1 }, [])
+    expect(data).toEqual({ status: 'invalid', reason: 'turn_seat_departed' })
+    expect(JSON.stringify(t)).toBe(before)
+    expect((await move(t, { uno_called: true }, [{ player_id: 'A', stats: { uno_uno_calls: 1 } }])).data).toEqual({
+      status: 'applied',
+    })
   })
 
   it('applies a handoff to a seat that holds cards, and a stats-only call that leaves the turn alone', async () => {

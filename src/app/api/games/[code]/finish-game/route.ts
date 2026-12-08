@@ -159,12 +159,13 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // Word Rush's Play Again deletes the rows the post-finish bookkeeping reads, so the host's finish takes
   // the same durable lease as every other Word Rush finish (see markGameFinished's `trackBookkeeping`).
   // A UNO move can finish the round (publishing its own finished_at and bookkeeping marker, atomically) between the status
-  // check above and this write, and a lobby can start (and finish) a round in that window too: both writes are compare-and-sets
-  // on the status the handler observed, so the host's finish never replaces that finish identity.
-  const isUno = isUnoGame(gameType)
+  // check above and this write, so the host's finish on an ACTIVE UNO round is a compare-and-set on `active` and never
+  // replaces that finish identity. The lobby finish stays the plain write as on `dev` (Start vs a lobby finish is the
+  // round-generation fence of the F1 slice, see the PR's "Accepted limits").
+  const isUno = isUnoGame(gameType) && !inLobby
   const { error, won } = await markGameFinished(admin, gameId, now, {
     trackBookkeeping: isWordRushGame(gameType),
-    ...(isUno ? (inLobby ? { onlyIfWaiting: true } : { onlyIfActive: true }) : {}),
+    ...(isUno ? { onlyIfActive: true } : {}),
   })
   if (error) return NextResponse.json({ error: internalErrorMessage('games/code/finish-game', error) }, { status: 500 })
 
@@ -182,8 +183,8 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     const sameRound =
       !!current &&
       current.status === 'finished' &&
-      (inLobby ||
-        (current.session_started_at === game.session_started_at && current.sessions_played === game.sessions_played))
+      current.session_started_at === game.session_started_at &&
+      current.sessions_played === game.sessions_played
     if (sameRound) return NextResponse.json({ error: 'Game already ended' }, { status: 400 })
     return NextResponse.json({ error: 'Game state changed, please refresh' }, { status: 409 })
   }

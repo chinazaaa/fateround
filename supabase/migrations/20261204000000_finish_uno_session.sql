@@ -121,9 +121,9 @@ declare
   v_elem jsonb;
   v_winner text;
   v_winner_uuid uuid;
-  v_points integer;
+  v_points bigint;
   v_totals jsonb;
-  v_total integer;
+  v_total bigint;
   v_flipped boolean;
 begin
   if p_game_id is null or p_expected_updated_at is null or p_session_patch is null or p_hand_writes is null then
@@ -305,6 +305,12 @@ begin
      ) then
     return jsonb_build_object('status', 'invalid', 'reason', 'spectators', 'games_flipped', false);
   end if;
+  -- the direction column only holds 1 or -1 (uno_sessions_direction_check): a patch naming anything else is `invalid` here, before any
+  -- write, not a CHECK violation raised from the session update (an omitted direction keeps the current value)
+  if p_session_patch ? 'direction'
+     and (jsonb_populate_record(v_session, p_session_patch)).direction not in (1, -1) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'direction', 'games_flipped', false);
+  end if;
   -- A gameplay finish never writes departure markers: a patch that named a seat in left_player_ids would publish that seat as departed
   -- although it never left, and the cleanup that follows a departure reads a marker as a committed one. An omitted or unchanged list
   -- is the normal case.
@@ -333,9 +339,10 @@ begin
   -- Series points: added here, against the CURRENT totals, only while scoring is on and no series winner exists.
   if p_series is not null and v_game.uno_series_scoring = true and v_game.uno_series_winner_id is null then
     v_winner := v_winner_uuid::text;
-    v_points := (p_series->>'points')::integer;
+    -- bigint accumulator: a stored total near the integer limit plus the award must not overflow (the target comparison is unchanged)
+    v_points := (p_series->>'points')::bigint;
     v_totals := coalesce(v_game.uno_series_scores, '{}'::jsonb);
-    v_total := coalesce((v_totals->>v_winner)::integer, 0) + v_points;
+    v_total := coalesce((v_totals->>v_winner)::bigint, 0) + v_points;
     v_totals := jsonb_set(v_totals, array[v_winner], to_jsonb(v_total));
     update public.games
       set uno_series_scores = v_totals,
@@ -478,6 +485,12 @@ begin
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
   end if;
+  -- an unknown phase is `invalid` here, not a uno_sessions_phase_check violation raised from the session update (an omitted phase keeps
+  -- the current one; `finished` is reserved for finish_uno_session, above)
+  if v_next.phase is null
+     or v_next.phase not in ('playing', 'choose_color', 'challenge_window', 'swap_target', 'team_leave_decision', 'color_roulette') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'phase');
+  end if;
   -- A move never changes the round's rotation (only the turn index moves within it; a leave compacts it elsewhere): a substituted rotation could name a uuid with no seat in the game, leaving nobody on turn. Compared with the
   -- session row locked above.
   if v_next.turn_order is distinct from v_session.turn_order then
@@ -558,6 +571,13 @@ begin
       or v_next.phase is distinct from v_session.phase)
      and coalesce(v_next.left_player_ids, '[]'::jsonb) ? (v_next.turn_order[v_next.current_turn_index + 1])::text then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_departed');
+  end if;
+  -- ... nor a seat this same move makes a SPECTATOR (p_spectator_ids): the spectator write would leave that seat on turn while it
+  -- watches (an untimed round then has no seat that can act). Same judgement condition: the standalone call keeps the turn and stays valid.
+  if (v_next.current_turn_index is distinct from v_session.current_turn_index
+      or v_next.phase is distinct from v_session.phase)
+     and v_next.turn_order[v_next.current_turn_index + 1] = any (coalesce(p_spectator_ids, array[]::uuid[])) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_spectator');
   end if;
 
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop

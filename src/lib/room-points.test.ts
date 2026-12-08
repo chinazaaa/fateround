@@ -281,9 +281,12 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
     ).toEqual(['A'])
   })
 
+  // a timed finish publishes the lowest hand total as its winner (B here); the standings follow that published result
+  const timedWinnerB = { winner_player_id: 'B', eliminated_player_ids: [] }
+
   it('a strict read that succeeds ranks by the hands (B holds the lower total here)', async () => {
     expect(
-      await getCompetitiveStandings(world(null, handRows).client, 'G', 'uno', players as never, {
+      await getCompetitiveStandings(world(null, handRows, timedWinnerB).client, 'G', 'uno', players as never, {
         throwOnReadError: true,
       })
     ).toEqual(['B', 'A'])
@@ -294,7 +297,7 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
     await expect(awardRoomGamePoints(failed.client, 'g', 'lease-owner')).rejects.toThrow(/uno standings read failed/)
     expect(failed.awards).toEqual([])
     // the same award with a healthy read stamps the PLACEMENT points (B first), not participation for everybody
-    const ok = world(null, handRows)
+    const ok = world(null, handRows, timedWinnerB)
     expect(await awardRoomGamePoints(ok.client, 'g', 'lease-owner')).toBe('done')
     expect(ok.awards).toHaveLength(1)
     const points = Object.fromEntries(

@@ -847,6 +847,14 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
         const out = (mvPatch.eliminated_player_ids ?? sess.eliminated_player_ids ?? []) as string[]
         if (out.includes(mvSeat)) return invalid('turn_seat_eliminated')
       }
+      // a handoff (turn index or phase change) to a DEPARTED seat is `invalid/turn_seat_departed`, checked before any mutation; a
+      // stats-only call that keeps turn and phase is exempt
+      if (
+        ((mvPatch.current_turn_index !== undefined && mvPatch.current_turn_index !== sess.current_turn_index) ||
+          (mvPatch.phase !== undefined && mvPatch.phase !== sess.phase)) &&
+        ((sess.left_player_ids ?? []) as string[]).includes(mvSeat)
+      )
+        return invalid('turn_seat_departed')
       Object.assign(sess, args.p_session_patch as Row, { updated_at: `${String(sess.updated_at)}+m` })
       for (const w of args.p_hand_writes as Row[]) {
         const row = (tables.uno_player_hands ?? []).find(
