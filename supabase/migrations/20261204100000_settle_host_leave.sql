@@ -481,8 +481,11 @@ $$;
 
 revoke execute on function public.players_require_unfinished_game() from public, anon, authenticated;
 
+-- Named to sort BEFORE `players_enforce_join_rules`: PostgreSQL fires same-event row triggers in name order, and a join into a room its
+-- host ended must answer "game finished" (409) even when another viewer took the same name first, not the duplicate-name 400.
 drop trigger if exists players_require_unfinished_game on public.players;
-create trigger players_require_unfinished_game
+drop trigger if exists players_00_require_unfinished_game on public.players;
+create trigger players_00_require_unfinished_game
   before insert on public.players
   for each row execute function public.players_require_unfinished_game();
 

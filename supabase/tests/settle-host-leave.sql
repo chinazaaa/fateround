@@ -407,6 +407,16 @@ do $$ begin
     if sqlerrm not like 'game_finished:%' then raise exception 'FAIL 17e: unexpected error %', sqlerrm; end if;
   end;
 end $$;
+-- ...and a duplicate NAME into that room answers the finish (the guard fires before the join rules), not "name taken".
+do $$ begin
+  begin
+    insert into public.players (id, game_id, name) values ('00000000-0000-0000-0000-0000000005ad', 'ST=', 'Late');
+    raise exception 'FAIL 17e: a duplicate-name seat was inserted into a finished game';
+  exception when others then
+    if sqlerrm like 'FAIL%' then raise; end if;
+    if sqlerrm not like 'game_finished:%' then raise exception 'FAIL 17e: duplicate name answered % instead of game_finished', sqlerrm; end if;
+  end;
+end $$;
 select pg_temp.assert_eq('17e ...nothing was seated', (select count(*) from public.players where id = '00000000-0000-0000-0000-0000000005aa'), 0::bigint);
 -- A game that finished any OTHER way keeps taking late joiners exactly as before.
 select pg_temp.mk('ST^', 'finished');

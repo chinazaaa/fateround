@@ -33,6 +33,7 @@ function makeDb() {
   }
   const gates = new Map<string, Promise<void>>()
   const rpcLog: string[] = []
+  const awardOrders: string[][] = []
 
   const owns = (gameId: string, owner: string | null) => {
     const g = t.games.find((r) => r.id === gameId)
@@ -102,6 +103,7 @@ function makeDb() {
       const rg = t.room_games.find((r) => r.game_id === args.p_game_id)
       if (!rg) return { data: 'no_room_game', error: null }
       if (rg.points_awarded_at) return { data: 'already_awarded', error: null }
+      awardOrders.push((args.p_awards as Array<{ member_id: string }>).map((a) => a.member_id))
       for (const a of args.p_awards as Array<{ member_id: string; points: number }>) {
         const m = t.room_members.find((r) => r.id === a.member_id)!
         m.room_points = (m.room_points as number) + a.points
@@ -131,7 +133,7 @@ function makeDb() {
     gates.set(table, new Promise<void>((r) => (release = r)))
     return release
   }
-  return { client: { from, rpc } as never, t, takeOver, stallNextRead, rpcLog }
+  return { client: { from, rpc } as never, t, takeOver, stallNextRead, rpcLog, awardOrders }
 }
 
 describe('room points are lease-fenced', () => {
@@ -178,6 +180,19 @@ describe('room points are lease-fenced', () => {
     expect([a, b]).toEqual(['done', 'done'])
     expect(db.rpcLog).toEqual(['award_room_game_points_fenced', 'award_room_game_points_fenced'])
     expect(db.t.room_members[0]).toMatchObject({ room_points: 25, games_played: 1 })
+  })
+})
+
+describe('room points lock order', () => {
+  it('sends the awards sorted by member id however the seats come back', async () => {
+    const db = makeDb()
+    db.t.players = [
+      { id: 'p2', game_id: 'GAME', name: 'Bo', room_member_id: 'm2', spectator: false },
+      { id: 'p1', game_id: 'GAME', name: 'Ada', room_member_id: 'm1', spectator: false },
+    ]
+    db.t.room_members.push({ id: 'm2', room_id: 'ROOM', display_name: 'Bo', room_points: 0, games_played: 0 })
+    await awardRoomGamePoints(db.client, 'GAME', 'A')
+    expect(db.awardOrders).toEqual([['m1', 'm2']])
   })
 })
 

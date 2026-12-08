@@ -482,7 +482,11 @@ export async function awardRoomGamePoints(
   const { data, error } = await supabase.rpc('award_room_game_points_fenced', {
     p_game_id: id,
     p_owner: leaseOwner ?? null,
-    p_awards: [...awards].map(([member_id, points]) => ({ member_id, points })),
+    // Sorted by member so every award transaction updates `room_members` in one order (two games of a room can finish with
+    // opposite standings, and opposite lock orders would deadlock). Placement points were already computed above.
+    p_awards: [...awards]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([member_id, points]) => ({ member_id, points })),
   })
   if (error) {
     // Thrown so a tracked finish counts the step as failed and retries it; untracked callers treat it as best-effort.
