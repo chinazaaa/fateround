@@ -359,7 +359,6 @@ begin
   if v_session.phase is distinct from 'finished' and v_session.updated_at <> p_expected_updated_at then
     return jsonb_build_object('status', 'lost', 'games_flipped', false);
   end if;
-
   -- Every state write must name a player with a state row in THIS game (the rows are the locked ones). Checked HERE, before the
   -- already-finished repair below writes anything: a write naming a player of another game (or nobody) is `invalid` for a finished
   -- session exactly as for a playing one, and never flips the games row or leaves a bookkeeping marker. Empty writes and a valid
@@ -369,6 +368,12 @@ begin
          select 1 from public.scrabble_player_state st
          where st.game_id = v_id and st.player_id = (v_elem->>'player_id')::uuid
        ) then
+      -- A finished session whose result is already PUBLISHED (a leave ended the round) and a payload built against an older version:
+      -- the missing target is the leaver, so this is `lost` (the host confirms the published result), not `invalid` (a 500 for a
+      -- round that is already published). An unpublished finish, or a current-version call, keeps the `invalid`.
+      if v_session.phase = 'finished' and v_session.updated_at <> p_expected_updated_at and v_game.status is distinct from 'active' then
+        return jsonb_build_object('status', 'lost', 'games_flipped', false);
+      end if;
       return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
     end if;
   end loop;

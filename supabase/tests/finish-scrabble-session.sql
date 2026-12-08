@@ -202,6 +202,22 @@ begin
   perform pg_temp.assert_eq('3f a current finish naming a departed player is still invalid', v_out->>'status' || ',' || (v_out->>'reason'), 'invalid,state_write');
 end $$;
 
+-- 3g. A stale gameplay finish against a session a leave already finished AND published is `lost` (not `invalid` for the departed
+--     player's missing state row); the same payload against an UNPUBLISHED finished session is still validated (3d).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GS3G', 38);
+  v_out jsonb;
+begin
+  delete from public.scrabble_player_state where game_id = 'GS3G' and player_id = pg_temp.pid(381);
+  update public.scrabble_sessions set phase = 'finished' where game_id = 'GS3G';
+  update public.games set status = 'finished', finished_at = now() where id = 'GS3G';
+  v_out := public.finish_scrabble_session('GS3G', v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(381), 'score', 5)));
+  perform pg_temp.assert_eq('3g stale gameplay finish after a published leave finish', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'lost,false');
+  v_out := public.finish_scrabble_session('GS3G', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('3g a bare finalization still reports already_finished', v_out->>'status', 'already_finished');
+end $$;
+
 -- 3c. A finished session whose game was ALREADY published (a leave or another finish got there first): the repair flips nothing,
 --     leaves the published finished_at and marker alone, and reports that finished_at.
 do $$

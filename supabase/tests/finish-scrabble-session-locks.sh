@@ -33,10 +33,13 @@ case "$DB" in
 esac
 # Every run gets its OWN application names, advisory-lock gate, fixture game ids and player ids, and its cleanup only
 # touches those: a second run against the same database never terminates the first run's sessions or deletes its rows.
-RUN="$(printf '%04x' $((RANDOM % 65536)))"
-S="${RUN^^}" # game ids are upper-cased by the functions: the per-run suffix must already be upper case
+# The run id is RESERVED in the database before anything is cleaned up or created: a reservation row (a games row whose primary key is
+# derived from the candidate) is inserted atomically, and a candidate that is already reserved by another run is skipped without touching
+# that run's workers or fixtures. The advisory-lock gate is derived from the reserved id, so two runs can never share one.
 TMPD=""
-GATE=$((100000 + RANDOM))
+RUN=""
+S=""
+GATE=""
 # Every database call is bounded: finite connect, statement and lock timeouts, so a conflicting lock held by some other
 # transaction (on startup, on exit, or in a poll) fails the call instead of hanging CI. (The gate worker and the case
 # workers are separate psql processes by design: their waits are exactly what the cases observe.)
@@ -60,9 +63,18 @@ cleanup() {
   [ -n "$TMPD" ] && rm -rf "$TMPD"
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2
+  psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S', 'SLKR$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2
   return 0
 }
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  cand="$(printf '%04x' $((RANDOM % 65536)))"
+  # ON CONFLICT DO NOTHING returns no row when the candidate is already reserved by another run
+  got="$(psqlq -c "insert into public.games (id, title, host_token, game_type, status) values ('SLKR${cand^^}', 'finish lock test reservation', 'tok-slkr-$cand', 'scrabble', 'waiting') on conflict (id) do nothing returning id")" || { echo "FAIL: could not reserve a run id" >&2; exit 1; }
+  if [ -n "$got" ]; then RUN="$cand"; break; fi
+done
+[ -n "$RUN" ] || { echo "FAIL: could not reserve a free run id" >&2; exit 1; }
+S="${RUN^^}" # game ids are upper-cased by the functions: the per-run suffix must already be upper case
+GATE=$((100000 + 0x$RUN))
 trap cleanup EXIT
 cleanup
 # worker outputs live in ONE temp directory that the exit handler removes (also after a failed assertion)
