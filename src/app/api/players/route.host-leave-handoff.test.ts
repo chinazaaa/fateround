@@ -1577,28 +1577,29 @@ describe('DELETE /api/players: retained host leave (forfeit games)', () => {
     for (const t of wiped) expect(tables[t].map((r) => r.game_id)).toEqual(['OTHR'])
   })
 
-  it('codewords: the pending chat wipe reaches only messages written up to the finish', async () => {
+  it('codewords: the pending chat wipe removes every message of the room, a late one included (no time cutoff), and no other room', async () => {
     setup('codewords', hostLeft)
     tables.codewords_messages = [
       { id: 'old', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' },
-      { id: 'newer-session', game_id: 'ABCD', created_at: '2026-01-02T00:00:00.000Z' },
+      // Written by a chat request that passed its status check before the finish: its database-clock stamp is after the finish.
+      { id: 'late-write', game_id: 'ABCD', created_at: '2026-01-02T00:00:00.000Z' },
       { id: 'other-room', game_id: 'OTHR', created_at: '2025-12-31T23:59:00.000Z' },
     ]
     const res = await leave()
     expect(res.status).toBe(200)
-    expect(tables.codewords_messages.map((r) => r.id)).toEqual(['newer-session', 'other-room'])
+    expect(tables.codewords_messages.map((r) => r.id)).toEqual(['other-room'])
   })
 
-  it('codewords: the wipe compares instants (microseconds included), not renderings of them', async () => {
-    const at = '2026-05-05T05:05:05.000Z'
-    setup('codewords', { ...hostLeft, finished_at: at })
-    tables.codewords_messages = [
-      { id: 'at-finish', game_id: 'ABCD', created_at: '2026-05-05T05:05:05.000000+00:00' },
-      { id: 'newer-100us', game_id: 'ABCD', created_at: '2026-05-05T05:05:05.000100+00:00' },
+  it('anonymous_messages: a ban stamped by the application clock after the finish is wiped with the room', async () => {
+    setup('anonymous_messages', hostLeft)
+    tables.anonymous_messages = []
+    tables.anonymous_room_bans = [
+      { id: 'ban-skewed-clock', game_id: 'ABCD', created_at: '2026-01-01T00:00:02.000Z' },
+      { id: 'ban-other-room', game_id: 'OTHR', created_at: '2025-12-31T23:59:00.000Z' },
     ]
     const res = await leave()
     expect(res.status).toBe(200)
-    expect(tables.codewords_messages.map((r) => r.id)).toEqual(['newer-100us'])
+    expect(tables.anonymous_room_bans.map((r) => r.id)).toEqual(['ban-other-room'])
   })
 
   it('a failing session wipe fails the leave (repeatable: the seat is retained), and the next leave finishes it', async () => {

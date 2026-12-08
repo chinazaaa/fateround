@@ -196,19 +196,12 @@ export async function trimAnonymousMessagesIfDue(
   return { trimmed: deleted }
 }
 
-/**
- * Wipe live session data when an anonymous room ends — messages are not kept. `createdAtOrBefore` binds the wipe to a finished
- * session (messages and bans created up to its `finished_at`): a Play Again that reopened the room writes only later rows, so a
- * stale cleanup never reaches them. Omitted = everything (the room's own finish, replay reset, admin end).
- */
+/** Wipe live session data when an anonymous room ends — messages are not kept. */
 export async function clearAnonymousRoomSessionData(
   supabase: SupabaseClient,
-  gameId: string,
-  createdAtOrBefore?: string
+  gameId: string
 ): Promise<{ error: string | null }> {
-  return clearSessionTables(supabase, gameId, ['anonymous_messages', 'anonymous_room_bans'], {
-    ...(createdAtOrBefore ? { createdAtOrBefore } : {}),
-  })
+  return clearSessionTables(supabase, gameId, ['anonymous_messages', 'anonymous_room_bans'])
 }
 
 export async function finishAnonymousRoomSession(

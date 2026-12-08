@@ -43,6 +43,17 @@ function endsWithUnconditionalRetainedReturn(guard: ts.IfStatement): boolean {
 }
 
 /**
+ * Start offsets of the engine removal calls (`removeXxxPlayer(...)`, one per game type) among `calls`. The guard-position check reads
+ * these calls themselves, never the `if` that happens to enclose them: a branch written as `gameType === 'mahjong'`, or one that is
+ * moved above the finished guard, is still found.
+ */
+function engineRemovalStarts(calls: ts.CallExpression[], file: ts.SourceFile): number[] {
+  return calls
+    .filter((c) => ts.isIdentifier(c.expression) && /^remove[A-Z]\w*Player$/.test(c.expression.text))
+    .map((c) => c.getStart(file))
+}
+
+/**
  * The call expressions of the two functions that make up the leave (the `DELETE` handler and `removePlayer`), found with the TypeScript
  * parser, so a comment or a string that merely contains a call's text is not a call, the quote style of a literal does not matter, and a
  * helper declared elsewhere in the file (never called by the leave) does not count.
@@ -88,22 +99,7 @@ const deleteCalls = (() => {
   const guard = statements.find(
     (st): st is ts.IfStatement => ts.isIfStatement(st) && isFinishedStatusCheck(st.expression)
   )
-  // A compound condition (`isChessGame(gameType) && flag`) is a per-game branch too: the game-type check is looked for anywhere in it.
-  const isGameTypeCheck = (n: ts.Node): boolean => {
-    if (
-      ts.isCallExpression(n) &&
-      ts.isIdentifier(n.expression) &&
-      /^is[A-Z]\w*Game$/.test(n.expression.text) &&
-      n.arguments.length === 1 &&
-      ts.isIdentifier(n.arguments[0]) &&
-      (n.arguments[0] as ts.Identifier).text === 'gameType'
-    )
-      return true
-    return ts.forEachChild(n, (child) => (isGameTypeCheck(child) ? true : undefined)) ?? false
-  }
-  const branchStarts = statements
-    .filter((st): st is ts.IfStatement => ts.isIfStatement(st) && isGameTypeCheck(st.expression))
-    .map((st) => st.getStart(file))
+  const engineStarts = engineRemovalStarts(removePlayerCalls, file)
   return {
     /** Start offset (in the route file) of the finished-roster guard statement of `removePlayer`; -1 when there is none. */
     guardAt: guard ? guard.getStart(file) : -1,
@@ -111,8 +107,8 @@ const deleteCalls = (() => {
     guardText: guard ? guard.getText(file) : '',
     /** Whether the guard ends with an unconditional `return retainedLeaveResponse(...)` (AST, not text). */
     guardEndsWithRetainedReturn: guard ? endsWithUnconditionalRetainedReturn(guard) : false,
-    /** Start offsets of the `if (isXGame(gameType))` branches of `removePlayer`. */
-    branchStarts,
+    /** Start offsets of the engine removal calls (`removeXxxPlayer(...)`) in the executable body of `removePlayer`. */
+    engineStarts,
     /** Start offsets of calls to the plain function `name(...)` in the executable body of `removePlayer`. */
     named: (name: string) =>
       removePlayerCalls
@@ -201,17 +197,36 @@ describe('removal from a finished game', () => {
     expect(guard?.[1] ?? '', 'must not return an error status').not.toMatch(/status:\s*4\d\d|error:/)
   })
 
-  it('runs BEFORE the per-game removal branches', () => {
-    // The load-bearing property. Every `isXGame(gameType)` branch calls its own removal helper
-    // and returns, so a guard below even one of them silently misses that game.
+  it('runs BEFORE every engine removal call, whatever predicate guards it', () => {
+    // The load-bearing property. Every game type calls its own removal helper and returns, so a guard below even one of them
+    // silently misses that game. The calls are checked, not the `if` around them: `gameType === 'mahjong'` is as good a branch as
+    // `isMahjongGame(gameType)`.
     const guardAt = deleteCalls.guardAt
     expect(guardAt).toBeGreaterThan(-1)
 
-    const branches = deleteCalls.branchStarts
-    expect(branches.length, 'expected the per-game removal branches').toBeGreaterThanOrEqual(10)
-    for (const at of branches) {
-      expect(at, `guard must precede the branch at offset ${at}`).toBeGreaterThan(guardAt)
+    const calls = deleteCalls.engineStarts
+    expect(calls.length, 'expected the per-game engine removal calls').toBeGreaterThanOrEqual(10)
+    for (const at of calls) {
+      expect(at, `guard must precede the engine removal call at offset ${at}`).toBeGreaterThan(guardAt)
     }
+  })
+
+  it('finds engine removal calls whatever the enclosing predicate looks like', () => {
+    const calls = (src: string) => {
+      const f = ts.createSourceFile('x.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+      const found: ts.CallExpression[] = []
+      const visit = (n: ts.Node) => {
+        if (ts.isCallExpression(n)) found.push(n)
+        ts.forEachChild(n, visit)
+      }
+      visit(f)
+      return engineRemovalStarts(found, f)
+    }
+    expect(calls("if (gameType === 'mahjong') { await removeMahjongPlayer(a, b) }")).toHaveLength(1)
+    expect(calls('if (isMahjongGame(gameType)) { await removeMahjongPlayer(a, b) }')).toHaveLength(1)
+    expect(calls("switch (gameType) { case 'chess': await removeChessPlayer(a) }")).toHaveLength(1)
+    // The generic guarded removal and unrelated helpers are not engine removals.
+    expect(calls('await removePlayerIfGameOpen(a); await removeSeat(a)')).toHaveLength(0)
   })
 
   it('runs before the generic delete too', () => {

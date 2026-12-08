@@ -84,9 +84,11 @@ async function finishGameRounds(
 /**
  * The ONE cleanup of a finished session's leftovers: its rounds (plus the Two Truths reveal), and the per-feature
  * session data that is deleted rather than kept (Codewords chat; Anonymous Messages messages and bans, which the
- * Secret Message Board shares). Rounds, chat, messages and bans are all bound in time to `finishedAt`, the `finished_at` the
- * finish wrote (a replayed session's rows are all created after it, so a stale cleanup never reaches them). Idempotent. Runs every step and reports the first failure so a retry can
- * finish the rest.
+ * Secret Message Board shares). Rounds are bound in time to `finishedAt`, the `finished_at` the finish wrote. The chat, messages and
+ * bans are wiped whole, as the finish paths on dev do: those tables carry no session column and their writers stamp the
+ * application clock, so a time bound would either keep a late write or compare two clocks. A cleanup that straddles a Play Again
+ * can therefore reach the replay's rows (accepted limit, fence PR F1). Idempotent. Runs every step and reports the first failure
+ * so a retry can finish the rest.
  */
 export async function cleanupFinishedSession(
   supabase: SupabaseClient,
@@ -97,9 +99,9 @@ export async function cleanupFinishedSession(
   const roundsError = await finishGameRounds(supabase, gameId, gameType, finishedAt, finishedAt)
   let wipeError: string | null = null
   if (isCodewordsGame(gameType)) {
-    wipeError = (await clearCodewordsChat(supabase, gameId, finishedAt)).error
+    wipeError = (await clearCodewordsChat(supabase, gameId)).error
   } else if (isAnonymousMessagesGame(gameType) || isSecretMessageGame(gameType)) {
-    wipeError = (await clearAnonymousRoomSessionData(supabase, gameId, finishedAt)).error
+    wipeError = (await clearAnonymousRoomSessionData(supabase, gameId)).error
   }
   return roundsError ?? wipeError
 }

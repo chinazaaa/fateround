@@ -26,7 +26,9 @@
 -- `session_changed` is true when the game's session identity (session_started_at / sessions_played) differs from the
 -- one the leave inspected: the decision is still made against the current row, never against the stale inspection.
 -- `replayed` is true only for ANOTHER Play Again generation (sessions_played differs); a Start in the same generation is
--- the same session as far as the leave's linkage and finish go.
+-- the same session as far as the leave's linkage and finish go. Known limit: the Secret Message Board reopen does not advance
+-- `sessions_played` (it is not in this slice's Play Again route), so a host leave read before that reopen is not stale here
+-- and, with the host alone, can finish the reopened board; a new generation for it comes with the fence PR (F1).
 -- The leaver's host_user_id linkage is released by EVERY branch under ONE predicate (`v_ours`): it still equals the
 -- captured value, the generation is the inspected one, and the game still references the outgoing host, meaning
 -- host_player_id is null (the seat delete nulls it, ON DELETE SET NULL), is the outgoing player, or names a seat that

@@ -14,13 +14,10 @@ export async function clearSessionTables(
   supabase: SupabaseClient,
   gameId: string,
   tables: readonly string[],
-  // Delete only rows created up to this instant (a finished session's own rows: a replay's are all created after its finish).
-  opts?: { resetSpectators?: boolean; createdAtOrBefore?: string }
+  opts?: { resetSpectators?: boolean }
 ): Promise<{ error: string | null }> {
   for (const table of tables) {
-    let query = supabase.from(table).delete().eq('game_id', gameId)
-    if (opts?.createdAtOrBefore) query = query.lte('created_at', opts.createdAtOrBefore)
-    const { error } = await query
+    const { error } = await supabase.from(table).delete().eq('game_id', gameId)
     if (error) return { error: internalErrorMessage('session-clear', error) }
   }
 

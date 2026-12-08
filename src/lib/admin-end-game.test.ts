@@ -250,30 +250,28 @@ describe('cleanupFinishedSession — the one session-bound cleanup', () => {
     expect(revealFinishedTtlRounds).toHaveBeenCalledWith(supabase, 'G', FINISHED_AT)
   })
 
-  it('wipes the Codewords chat up to the finished_at', async () => {
+  it('wipes the whole Codewords chat (no time bound: the chat carries no session column)', async () => {
     const { supabase, recorded } = mockSupabase()
     expect(await cleanupFinishedSession(supabase, 'G', 'codewords', FINISHED_AT)).toBeNull()
     expect(recorded.deletes).toEqual(['codewords_messages'])
-    expect(recorded.deleteBounds).toEqual([['created_at', FINISHED_AT]])
+    expect(recorded.deleteBounds).toEqual([])
   })
 
   it.each(['anonymous_messages', 'secret_message'])('%s: wipes the room messages and bans', async (gameType) => {
     const { supabase, recorded } = mockSupabase()
     expect(await cleanupFinishedSession(supabase, 'G', gameType as never, FINISHED_AT)).toBeNull()
     expect(recorded.deletes).toEqual(['anonymous_messages', 'anonymous_room_bans'])
-    // Bound to the finished session: a Play Again's messages and bans (created after the finish) are never reached.
-    expect(recorded.deleteBounds).toEqual([
-      ['created_at', FINISHED_AT],
-      ['created_at', FINISHED_AT],
-    ])
+    // No time bound: the ban endpoint stamps the application clock and the finish the database clock, so a cutoff would
+    // keep a ban written just before the finish. A wipe that straddles a Play Again is the accepted F1 limit.
+    expect(recorded.deleteBounds).toEqual([])
   })
 
-  it('a failing round update still runs the Codewords chat wipe bound to FINISHED_AT, and returns the round error', async () => {
+  it('a failing round update still runs the Codewords chat wipe, and returns the round error', async () => {
     const { supabase, recorded } = mockSupabase({ roundError: { message: 'round update failed' } })
     const error = await cleanupFinishedSession(supabase, 'G', 'codewords', FINISHED_AT)
     expect(error).toBeTruthy()
     expect(recorded.deletes).toEqual(['codewords_messages'])
-    expect(recorded.deleteBounds).toEqual([['created_at', FINISHED_AT]])
+    expect(recorded.deleteBounds).toEqual([])
   })
 
   it('wipes nothing for a game type that keeps no deletable session data', async () => {
@@ -316,7 +314,7 @@ describe('completeHostLeftCleanup — recovery bound to the finished session', (
     const { supabase, recorded } = mockSupabase({ gameRow: { ...FINISHED, game_type: 'codewords' } })
     await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)
     expect(recorded.deletes).toEqual(['codewords_messages'])
-    expect(recorded.deleteBounds).toEqual([['created_at', FINISHED_AT]])
+    expect(recorded.deleteBounds).toEqual([])
   })
 
   it('reports a still-failing cleanup so the leave can be retried', async () => {
