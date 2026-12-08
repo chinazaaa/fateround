@@ -32,6 +32,7 @@ import { GameTimerBar } from '@/components/games/cards/GameTimerBar'
 import { useGameExpiryTimer } from '@/hooks/useGameExpiryTimer'
 import { useStickyTimer } from '@/components/session/StickyTimerContext'
 import { useTurnExpiryTimer } from '@/hooks/useTurnExpiryTimer'
+import { useToast } from '@/components/ui/Toast'
 import { CrazyEightsRoster } from '@/components/games/cards/CrazyEightsRoster'
 import { UnoCardFace } from '@/components/games/cards/UnoCardFace'
 import { CardHand } from '@/components/games/cards/CardHand'
@@ -105,6 +106,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const styles = useThemedStyles(makeStyles)
   const [session, setSession] = useState<UnoSession | null>(null)
   const [hands, setHands] = useState<UnoPlayerHand[]>([])
+  const toast = useToast()
   const [acting, setActing] = useState(false)
   // Authoritative resume token, mirrored to a ref so the hand fetch (defined before the bootstrap
   // resolves the token) can fall back to it. See the fetch + effect below.
@@ -380,7 +382,9 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   useTurnExpiryTimer({
     deadlineAt: session?.turn_deadline_at,
     enabled: bootstrap.game?.status === 'active' && session?.phase !== 'finished',
-    // reload whatever the answer (a refused or conflicting expiry leaves a stale turn on screen; the timer does not re-arm)
+    // a failed or conflicting expiry (or one that landed while a replacement turn was already overdue) is repeated while the deadline stays past
+    retryWhileOverdue: true,
+    // reload whatever the answer
     onExpire: () => postUnoExpireTurn(bootstrap.code).finally(() => void bootstrap.load()),
   })
 
@@ -420,6 +424,11 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     setActing(true)
     try {
       await fn()
+    } catch (err) {
+      // Every caller does `void act(...)`: a rejection (the 409 "Game changed, please try again." of a lost claim, a refused
+      // move) must reach the player, not escape as an unhandled promise rejection. Reload so the board shows what won.
+      toast.error(err instanceof Error ? err.message : 'Something went wrong')
+      void bootstrap.load()
     } finally {
       // Realtime fast-path (applySessionRow / applyHandRow above) merges the
       // server write into local state — no need to burn a full re-fetch here.

@@ -3900,17 +3900,22 @@ async function expireUnoTurnOnce(supabase: SupabaseClient, gameId: string): Prom
     }
     const top = session.top_card
     const matchHint = top ? ` — match ${cardLabel(top)}` : ''
-    return persistOutcome(
-      await persistSession(
-        supabase,
-        gameId,
-        {
-          current_turn_index: nextIndex,
-          phase: 'playing',
-          status_message: `${playerName(playerNames, nextId)}'s turn${matchHint}`,
-        },
-        timerSeconds,
-        session.updated_at
+    // settle: a lost claim (a stats-only UNO call advanced the version) leaves this handless seat overdue and is retried here
+    return settle(
+      Promise.resolve(
+        persistOutcome(
+          await persistSession(
+            supabase,
+            gameId,
+            {
+              current_turn_index: nextIndex,
+              phase: 'playing',
+              status_message: `${playerName(playerNames, nextId)}'s turn${matchHint}`,
+            },
+            timerSeconds,
+            session.updated_at
+          )
+        )
       )
     )
   }
@@ -3931,17 +3936,21 @@ async function expireUnoTurnOnce(supabase: SupabaseClient, gameId: string): Prom
     // No one to swap with — just resume play.
     const direction = session.direction < 0 ? -1 : 1
     const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
-    return persistOutcome(
-      await persistSession(
-        supabase,
-        gameId,
-        {
-          phase: 'playing',
-          current_turn_index: nextIndex,
-          status_message: `${playerName(playerNames, session.turn_order[nextIndex])}'s turn`,
-        },
-        timerSeconds,
-        session.updated_at
+    return settle(
+      Promise.resolve(
+        persistOutcome(
+          await persistSession(
+            supabase,
+            gameId,
+            {
+              phase: 'playing',
+              current_turn_index: nextIndex,
+              status_message: `${playerName(playerNames, session.turn_order[nextIndex])}'s turn`,
+            },
+            timerSeconds,
+            session.updated_at
+          )
+        )
       )
     )
   }
@@ -4065,6 +4074,11 @@ export async function removeUnoPlayer(
     const names = new Map<string, string>()
     for (const p of playerRows ?? []) names.set(p.id, p.name)
     const removedName = playerNameArg ?? names.get(playerId) ?? 'A player'
+    // A pending Wild Draw Four played by the leaver: clear the reference with the session write, BEFORE the players delete. Left in
+    // place, the delete's `ON DELETE SET NULL` locks the uno_sessions row and then the trigger touches games, the reverse of
+    // apply_uno_move's games -> session order: an overlapping move deadlocks with the leave. With nothing referencing the
+    // leaver, the delete takes no session lock at all (the same reason uno_pending_player is cleared above).
+    const leaverWd4Cleared = session.wd4_player_id === playerId ? { wd4_player_id: null } : {}
 
     // ── Team-Up (2v2): keep the leaver's seat in turn_order (teams derive from A-B-A-B
     // parity, which needs 4 seats) and mark them left instead. If their teammate is still
@@ -4087,6 +4101,7 @@ export async function removeUnoPlayer(
       const teamUpdate: Record<string, unknown> = {
         left_player_ids: leftIds,
         uno_pending_player: session.uno_pending_player === playerId ? null : session.uno_pending_player,
+        ...leaverWd4Cleared,
         updated_at: new Date().toISOString(),
       }
 
@@ -4131,6 +4146,7 @@ export async function removeUnoPlayer(
       current_turn_index: currentTurnIndex,
       // A removed player might have owed an UNO call — clear it so a ghost never penalises.
       uno_pending_player: session.uno_pending_player === playerId ? null : session.uno_pending_player,
+      ...leaverWd4Cleared,
       updated_at: new Date().toISOString(),
     }
 

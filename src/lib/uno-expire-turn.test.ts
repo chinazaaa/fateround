@@ -103,6 +103,8 @@ function makeCounting(opts: {
   sessionAt: (i: number) => Record<string, unknown> | null
   games?: Array<() => unknown>
   rpcAnswer?: unknown
+  /** hand rows (default: only p1 holds a card) */
+  hands?: unknown[]
   /** per-call rpc answer (call index), when a test needs the first claim to lose */
   rpcAt?: (i: number) => unknown
   /** runs while the n-th (0-based) uno_sessions read is in flight */
@@ -117,11 +119,19 @@ function makeCounting(opts: {
   const base = makeSupabase({
     uno_player_hands: [
       () => ({
-        data: [{ player_id: 'p1', cards: [{ id: 'c1', kind: 'number', color: 'red', value: 1 }] }],
+        data: opts.hands ?? [{ player_id: 'p1', cards: [{ id: 'c1', kind: 'number', color: 'red', value: 1 }] }],
         error: null,
       }),
     ],
-    players: [() => ({ data: [{ id: 'p1', name: 'A' }], error: null })],
+    players: [
+      () => ({
+        data: [
+          { id: 'p1', name: 'A' },
+          { id: 'p2', name: 'B' },
+        ],
+        error: null,
+      }),
+    ],
   }) as unknown as { from: (t: string) => unknown }
   const client = {
     from(table: string) {
@@ -272,6 +282,17 @@ describe('processUnoExpireTurn: a lost claim and a late-overdue idle answer', ()
     const { client, rpcs } = makeCounting({
       sessionAt: (i) =>
         i < 2 ? session({ updated_at: 'v1', turn_deadline_at: D }) : session({ updated_at: 'v2', turn_deadline_at: D }),
+      rpcAt: lostThenWon,
+    })
+    expect(await processUnoExpireTurn(client, 'G')).toEqual({})
+    expect(rpcs).toEqual(['apply_uno_move', 'apply_uno_move'])
+  })
+
+  // a standard leave leaves the turn on a handless seat: the expiry hands it to the next seat with a plain session write
+  it('a lost handoff claim for a handless seat that stays overdue is retried here, not left for the next poke', async () => {
+    const { client, rpcs } = makeCounting({
+      hands: [{ player_id: 'p2', cards: [{ id: 'c2', kind: 'number', color: 'red', value: 2 }] }],
+      sessionAt: (i) => session({ phase: 'playing', updated_at: i === 0 ? 'v1' : 'v2', turn_deadline_at: D }),
       rpcAt: lostThenWon,
     })
     expect(await processUnoExpireTurn(client, 'G')).toEqual({})

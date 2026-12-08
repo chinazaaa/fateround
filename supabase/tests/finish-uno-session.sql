@@ -751,6 +751,23 @@ begin
   perform pg_temp.assert_eq('6ar the standalone call is unaffected', v_out->>'status', 'applied');
 end $$;
 
+-- 6as. A move cannot give the turn to a DEPARTED seat (left_player_ids, which a move cannot change) even when that seat still holds
+-- cards (a producer working from a snapshot older than the leave). Judged like the elimination check: when the move changes the turn
+-- or the phase. The standalone call (turn and phase untouched) and a move onto a seat that has not left are unaffected.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXQ1', 88, false);
+  v_out jsonb;
+begin
+  update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(882)::text) where game_id = 'GXQ1';
+  v_v := (pg_temp.sess('GXQ1')).updated_at;
+  v_out := public.apply_uno_move('GXQ1', v_v, '{"current_turn_index":1}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6as the turn moved onto a departed seat that still holds cards', v_out->>'reason', 'turn_seat_departed');
+  perform pg_temp.assert_eq('6as refused: nothing written', (pg_temp.sess('GXQ1')).updated_at = v_v, true);
+  perform pg_temp.assert_eq('6as a seat that has not left', public.apply_uno_move('GXQ1', v_v, '{"current_turn_index":2}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6as the standalone call is unaffected', public.apply_uno_move('GXQ1', (pg_temp.sess('GXQ1')).updated_at, '{"uno_called":true}'::jsonb, '[]'::jsonb, null, false, true)->>'status', 'applied');
+end $$;
+
 -- 6aq. last_play_cards is an array of card objects with string ids (the web client reads c.id of every entry): a null or id-less entry is
 -- rejected on both the move and the finish path; JSON null and a valid array are accepted.
 do $$

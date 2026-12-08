@@ -135,3 +135,23 @@ describe('removeUnoPlayer — finished / eliminated seats do not count as active
     expect(m.gameUpdates[0]!.eqs).toContainEqual(['status', 'active'])
   })
 })
+
+// The players delete's `ON DELETE SET NULL` on uno_sessions.wd4_player_id locks the session row and then the games row (the
+// activity trigger): the reverse of apply_uno_move's games -> session order. A leaver who played the pending Wild Draw Four
+// must therefore be cleared from the session by the leave's own write, before the delete finds anything to null.
+describe('removeUnoPlayer: a leaver holding the pending Wild Draw Four', () => {
+  it('clears wd4_player_id with the session write, so the players delete takes no session lock', async () => {
+    const m = makeMock({
+      session: session({ phase: 'challenge_window', wd4_player_id: 'Z', turn_order: ['W', 'X', 'Y', 'Z'] }),
+      players,
+    })
+    await removeUnoPlayer(m.supabase, 'G1', 'Z', 'Zola')
+    expect(m.sessionUpdates[0]!.wd4_player_id).toBeNull()
+  })
+
+  it('leaves the reference alone when another player played it', async () => {
+    const m = makeMock({ session: session({ wd4_player_id: 'X' }), players })
+    await removeUnoPlayer(m.supabase, 'G1', 'Z', 'Zola')
+    expect(m.sessionUpdates[0]).not.toHaveProperty('wd4_player_id')
+  })
+})

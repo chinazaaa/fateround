@@ -551,6 +551,14 @@ begin
      and v_next.turn_order[v_next.current_turn_index + 1]::text = any (coalesce(v_next.eliminated_player_ids, array[]::text[])) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_eliminated');
   end if;
+  -- ... nor a seat that has DEPARTED (left_player_ids, which a move cannot change): a producer working from a snapshot that
+  -- predates a leave could hand the turn to a seat that can no longer act. Same judgement condition as above, minus the
+  -- elimination list (a departure list that changed was rejected earlier).
+  if (v_next.current_turn_index is distinct from v_session.current_turn_index
+      or v_next.phase is distinct from v_session.phase)
+     and coalesce(v_next.left_player_ids, '[]'::jsonb) ? (v_next.turn_order[v_next.current_turn_index + 1])::text then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_departed');
+  end if;
 
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     if v_elem ? 'cards' then
