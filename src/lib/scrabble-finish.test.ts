@@ -544,14 +544,33 @@ describe('a lost or repeated finish is only a success once the game is published
   })
 
   it('the same for the timer expiry (whole-game expiry never reports a finished game that is still active)', async () => {
-    const expiredGame = { timer_seconds: 0, game_duration_seconds: 60, session_started_at: '2026-01-01T00:00:00.000Z' }
+    const expiredGame = {
+      status: 'active',
+      timer_seconds: 0,
+      game_duration_seconds: 60,
+      session_started_at: '2026-01-01T00:00:00.000Z',
+    }
     const db = setup({ game: expiredGame })
     db.hooks.rpcResult = { status: 'lost', games_flipped: false }
     db.hooks.beforeRpc = () => {
       db.session.phase = 'finished'
     }
     const result = await finishExpiredScrabbleGame(db.supabase, { id: 'G', ...expiredGame } as never)
+    expect(db.rpcCalls.map((c) => c.name)).toContain('finish_scrabble_session')
     expect(result).toEqual({ finished: false })
+    expect(db.game.status).toBe('active')
+  })
+
+  it('a repair that carries a malformed patch never publishes the game (the fixture validates like the RPC)', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    const res = db.supabase.rpc('finish_scrabble_session', {
+      p_game_id: 'G',
+      p_expected_updated_at: db.session.updated_at,
+      p_session_patch: { phase: 'finished' },
+      p_state_writes: [],
+      p_round: null,
+    })
+    expect((await res).data).toMatchObject({ status: 'invalid', games_flipped: false })
     expect(db.game.status).toBe('active')
   })
 

@@ -158,6 +158,11 @@ export function makeScrabbleDb(init: {
           return ok({ status: 'lost', reason: 'round', games_flipped: false })
       }
       if (session.phase === 'finished') {
+        // the real RPC validates the payload BEFORE the repair publishes anything: a malformed request never flips the game
+        const repairProblem = patchProblem(args.p_session_patch)
+        if (repairProblem) return ok({ status: 'invalid', reason: repairProblem, games_flipped: false })
+        if (!validWrites(args.p_state_writes))
+          return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
         const flipped = game.status === 'active'
         if (flipped) flipGame()
         return ok({ status: 'already_finished', games_flipped: flipped })

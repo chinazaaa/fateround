@@ -220,7 +220,11 @@ export function ScrabbleHostView({ gameCode, hostToken }: { gameCode: string; ho
         body: JSON.stringify({ gameId: gameCode, resumeToken: hostResumeToken, tiles }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error ?? 'Invalid play')
+      if (!res.ok) {
+        // 409: the game moved under this action (nothing changed) — resync before surfacing the error.
+        if (res.status === 409) await load()
+        throw new Error(data.error ?? 'Invalid play')
+      }
       await load()
     } catch (err) {
       toastError(err instanceof Error ? err.message : 'Invalid play')
@@ -243,7 +247,11 @@ export function ScrabbleHostView({ gameCode, hostToken }: { gameCode: string; ho
         body: JSON.stringify({ gameId: gameCode, resumeToken: hostResumeToken, tileIndices }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error ?? 'Exchange failed')
+      if (!res.ok) {
+        // 409: the game moved under this action (nothing changed) — resync before surfacing the error.
+        if (res.status === 409) await load()
+        throw new Error(data.error ?? 'Exchange failed')
+      }
       await load()
     } catch (err) {
       toastError(err instanceof Error ? err.message : 'Exchange failed')
@@ -266,7 +274,11 @@ export function ScrabbleHostView({ gameCode, hostToken }: { gameCode: string; ho
         body: JSON.stringify({ gameId: gameCode, resumeToken: hostResumeToken }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error ?? 'Failed to pass')
+      if (!res.ok) {
+        // 409: the game moved under this action (nothing changed) — resync before surfacing the error.
+        if (res.status === 409) await load()
+        throw new Error(data.error ?? 'Failed to pass')
+      }
       await load()
     } catch (err) {
       toastError(err instanceof Error ? err.message : 'Failed to pass')

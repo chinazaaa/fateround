@@ -352,6 +352,14 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
   end if;
 
+  -- A finish that lost its claim is `lost` (a 409 the caller can retry), never `invalid`: for a round that is still live the version is
+  -- compared BEFORE the checks below that depend on the current rows (a player who left after the caller read the session has no
+  -- state row any more, so the same payload would otherwise fail its target check and surface as a server error). A finished session
+  -- skips this and takes the repair path, whose payload is validated in full first.
+  if v_session.phase is distinct from 'finished' and v_session.updated_at <> p_expected_updated_at then
+    return jsonb_build_object('status', 'lost', 'games_flipped', false);
+  end if;
+
   -- Every state write must name a player with a state row in THIS game (the rows are the locked ones). Checked HERE, before the
   -- already-finished repair below writes anything: a write naming a player of another game (or nobody) is `invalid` for a finished
   -- session exactly as for a playing one, and never flips the games row or leaves a bookkeeping marker. Empty writes and a valid
@@ -364,6 +372,12 @@ begin
       return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
     end if;
   end loop;
+
+  -- Checked HERE too, before the already-finished repair publishes anything: a winner is a player of THIS game (a foreign or unknown id would raise a foreign-key violation at the write instead of `invalid`)
+  if p_session_patch ? 'winner_player_id' and v_next.winner_player_id is not null
+     and not exists (select 1 from public.players p where p.id = v_next.winner_player_id and p.game_id = v_id) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'winner', 'games_flipped', false);
+  end if;
 
   -- Already finished: never re-tally / rewrite. Only complete the flip of a game that is still ACTIVE (a replayed game is back to
   -- `waiting` and keeps this finished session row until it is re-dealt: a stale request must not finish it again).
@@ -379,10 +393,6 @@ begin
     -- a game this call did not flip (a leave or another finish already published it) keeps the finished_at it was published with
     return jsonb_build_object('status', 'already_finished', 'games_flipped', v_flipped,
       'finished_at', case when v_flipped then v_now else (select g.finished_at from public.games g where g.id = v_id) end);
-  end if;
-
-  if v_session.updated_at <> p_expected_updated_at then
-    return jsonb_build_object('status', 'lost', 'games_flipped', false);
   end if;
 
   -- A round that has not been published as started cannot be finished: a `waiting` game has no live round, so a finish here would
@@ -402,12 +412,6 @@ begin
   -- supplied rotation could add, substitute, duplicate or drop a seat. A patch without a rotation is the normal case.
   if p_session_patch ? 'turn_order' and v_next.turn_order is distinct from v_session.turn_order then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_order', 'games_flipped', false);
-  end if;
-
-  -- a winner is a player of THIS game (a foreign or unknown id would raise a foreign-key violation at the write instead of `invalid`)
-  if p_session_patch ? 'winner_player_id' and v_next.winner_player_id is not null
-     and not exists (select 1 from public.players p where p.id = v_next.winner_player_id and p.game_id = v_id) then
-    return jsonb_build_object('status', 'invalid', 'reason', 'winner', 'games_flipped', false);
   end if;
 
   -- (every state write was validated above: well-formed, a player of THIS game, no player twice)
