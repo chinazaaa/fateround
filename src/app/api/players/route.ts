@@ -99,6 +99,7 @@ import { finishSudokuIfAllPlayersDone } from '@/lib/sudoku-finish'
 import { linkPlayerToRoomMember, resolveRoomMemberForGame } from '@/lib/room-points'
 import { getSupabaseAdmin } from '@/lib/supabase-admin'
 import { parseJsonBody } from '@/lib/parse-body'
+import { playerJoinRejection } from '@/lib/player-join-errors'
 
 const supabase = getSupabaseAnon()
 
@@ -232,6 +233,51 @@ function seatFullGate(game: Game, seatsFull: boolean, joinAsViewer: boolean | un
   const canWatch = allowLateJoin(game)
   if (joinAsViewer === true && canWatch) return null
   return NextResponse.json(canWatch ? { error: message, full: true } : { error: message }, { status: 400 })
+}
+
+// The messages each join branch already returns when its own pre-check finds the lobby full / the name taken.
+// A `players` insert that the players_enforce_join_rules trigger refuses (a concurrent join won the race)
+// is turned into the same response, so the loser of a race sees what a sequential joiner would have.
+type JoinMessages = { full: string; nameTaken: string }
+const GAME_JOIN_MESSAGES: JoinMessages = { full: 'This game is full', nameTaken: 'That name is already taken' }
+const BINGO_JOIN_MESSAGES: JoinMessages = { full: 'This bingo room is full', nameTaken: 'That name is already taken' }
+const ROOM_JOIN_MESSAGES: JoinMessages = {
+  full: 'This room is full',
+  nameTaken: 'That name is already taken in this game',
+}
+
+// A refused `players` insert is turned into the response a sequential joiner would have seen. A full-lobby
+// refusal here is a race LOSER: the route's own pre-checks (seatFullGate) found a seat, and the DB trigger
+// then took it for another join. Whether "watch instead" would still work depends on state that can change
+// between this refusal and the viewer retry (host turns viewers off, the game starts or finishes), so it can
+// never be promised: a race loser always gets the plain full error, with no `full: true` watch flag.
+function joinInsertFailure(error: unknown, context: string, messages: JoinMessages) {
+  // The BEFORE INSERT trigger also refuses a seat in a game its host just ended: the same answer as the closed-session check.
+  if ((error as { message?: string } | null)?.message?.startsWith('game_finished'))
+    return playerInsertFailure(error as { message?: string })
+  const rejection = playerJoinRejection(error)
+  if (rejection === 'name_taken') return NextResponse.json({ error: messages.nameTaken }, { status: 400 })
+  if (rejection === 'lobby_full') return NextResponse.json({ error: messages.full }, { status: 400 })
+  return NextResponse.json({ error: internalErrorMessage(context, error) }, { status: 500 })
+}
+
+// Rooms that hand out generated names (anonymous room / secret board). The name is picked from a read of
+// the roster, so two simultaneous joins can pick the same one; the trigger refuses the second, which
+// simply picks again from a fresh roster.
+const GENERATED_NAME_ATTEMPTS = 4
+async function insertGeneratedNamePlayer(gameId: string, row: Record<string, unknown>) {
+  let result
+  for (let attempt = 0; attempt < GENERATED_NAME_ATTEMPTS; attempt++) {
+    const { data: existingPlayers } = await supabase.from('players').select('name').eq('game_id', gameId)
+    const generatedName = generateAnonymousDisplayName((existingPlayers ?? []).map((p) => p.name))
+    result = await getSupabaseAdmin()
+      .from('players')
+      .insert({ ...row, game_id: gameId, name: generatedName })
+      .select()
+      .single()
+    if (playerJoinRejection(result.error) !== 'name_taken') break
+  }
+  return result!
 }
 
 async function nameTaken(gameId: string, name: string, excludePlayerId?: string) {
@@ -479,25 +525,16 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'This room is full' }, { status: 400 })
     }
 
-    const { data: existingPlayers } = await supabase.from('players').select('name').eq('game_id', gameId)
-    const generatedName = generateAnonymousDisplayName((existingPlayers ?? []).map((p) => p.name))
+    const { data: player, error } = await insertGeneratedNamePlayer(gameId, {
+      country,
+      gender: 'both',
+      identity_gender: null,
+      participant_id: null,
+      // An explicit watch-only join stays a spectator even while the room is still in the lobby.
+      spectator: rawJoinAsViewer === true || spectatorForActiveJoin(gameRow as Game, true),
+    })
 
-    const { data: player, error } = await getSupabaseAdmin()
-      .from('players')
-      .insert({
-        game_id: gameId,
-        country,
-        name: generatedName,
-        gender: 'both',
-        identity_gender: null,
-        participant_id: null,
-        // An explicit watch-only join stays a spectator even while the room is still in the lobby.
-        spectator: rawJoinAsViewer === true || spectatorForActiveJoin(gameRow as Game, true),
-      })
-      .select()
-      .single()
-
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', ROOM_JOIN_MESSAGES)
 
     await linkPlayerToRoomMember(supabase, player.id, roomMemberId)
 
@@ -518,24 +555,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'This board is closed' }, { status: 400 })
     }
 
-    const { data: existingPlayers } = await supabase.from('players').select('name').eq('game_id', gameId)
-    const generatedName = generateAnonymousDisplayName((existingPlayers ?? []).map((p) => p.name))
+    const { data: player, error } = await insertGeneratedNamePlayer(gameId, {
+      country,
+      gender: 'both',
+      identity_gender: null,
+      participant_id: null,
+      spectator: false,
+    })
 
-    const { data: player, error } = await getSupabaseAdmin()
-      .from('players')
-      .insert({
-        game_id: gameId,
-        country,
-        name: generatedName,
-        gender: 'both',
-        identity_gender: null,
-        participant_id: null,
-        spectator: false,
-      })
-      .select()
-      .single()
-
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', ROOM_JOIN_MESSAGES)
 
     await linkPlayerToRoomMember(supabase, player.id, roomMemberId)
 
@@ -592,7 +620,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', BINGO_JOIN_MESSAGES)
 
     if (!isSpectator && (gameRow.status === 'waiting' || gameRow.status === 'active')) {
       const { error: cardError } = await createBingoCardForPlayer(getSupabaseAdmin(), gameId, player.id)
@@ -696,7 +724,7 @@ export async function POST(req: NextRequest) {
       if (error.code === '23505') {
         return NextResponse.json({ error: 'That token is already taken — pick another' }, { status: 400 })
       }
-      return playerInsertFailure(error)
+      return await joinInsertFailure(error, 'players', GAME_JOIN_MESSAGES)
     }
 
     return jsonPlayerJoin(roomMemberId, player, gameRow as Game, {}, joinerUserId)
@@ -752,7 +780,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', GAME_JOIN_MESSAGES)
 
     return jsonPlayerJoin(roomMemberId, player, gameRow as Game, {}, joinerUserId)
   }
@@ -835,7 +863,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', GAME_JOIN_MESSAGES)
 
     return jsonPlayerJoin(roomMemberId, player, gameRow as Game, {}, joinerUserId)
   }
@@ -895,7 +923,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', GAME_JOIN_MESSAGES)
 
     return jsonPlayerJoin(roomMemberId, player, gameRow as Game, {}, joinerUserId)
   }
@@ -965,7 +993,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', GAME_JOIN_MESSAGES)
 
     return jsonPlayerJoin(roomMemberId, player, gameRow as Game, {}, joinerUserId)
   }
@@ -1017,7 +1045,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', GAME_JOIN_MESSAGES)
 
     if (gameRow.status === 'active' && !isSpectator) {
       const { role, error: assignError } = await assignCodewordsLateJoinOperative(getSupabaseAdmin(), gameId, player.id)
@@ -1071,7 +1099,7 @@ export async function POST(req: NextRequest) {
       })
       .select()
       .single()
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'describe-it:join', GAME_JOIN_MESSAGES)
 
     // Late joiner as a player → auto-assign to the smallest team so they can play.
     if (gameRow.status === 'active' && !isSpectator) {
@@ -1125,7 +1153,7 @@ export async function POST(req: NextRequest) {
       })
       .select()
       .single()
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'word-rush:join', GAME_JOIN_MESSAGES)
 
     if (gameRow.status === 'active' && !isSpectator) {
       const { error: assignError } = await assignWordRushLateJoinTeam(getSupabaseAdmin(), gameId, player.id)
@@ -1185,7 +1213,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', ROOM_JOIN_MESSAGES)
 
     if (isQuickDrawGame(gameType) && game.status === 'active' && !joinSpectator) {
       const { error: assignError } = await registerQuickDrawLateJoinPlayer(getSupabaseAdmin(), id, player.id)
@@ -1247,7 +1275,7 @@ export async function POST(req: NextRequest) {
         console.error(`players: participant ${participant.id} is orphaned after a refused seat insert`, cleanupError)
         return NextResponse.json({ error: internalErrorMessage('players', cleanupError) }, { status: 500 })
       }
-      return playerInsertFailure(playerError)
+      return await joinInsertFailure(playerError, 'players', ROOM_JOIN_MESSAGES)
     }
 
     return jsonPlayerJoin(roomMemberId, player, game as Game, {}, joinerUserId)
@@ -1275,7 +1303,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', ROOM_JOIN_MESSAGES)
 
     return jsonPlayerJoin(roomMemberId, player, game as Game, {}, joinerUserId)
   }
@@ -1322,7 +1350,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', ROOM_JOIN_MESSAGES)
 
     return jsonPlayerJoin(roomMemberId, player, game as Game, {}, joinerUserId)
   }
@@ -1383,7 +1411,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (error) return playerInsertFailure(error)
+    if (error) return await joinInsertFailure(error, 'players', ROOM_JOIN_MESSAGES)
 
     await syncImportParticipantBallot(supabase, id, participantId, gender, identityGender, rawPollGender ?? undefined)
 
@@ -1420,7 +1448,7 @@ export async function POST(req: NextRequest) {
       .select()
       .single()
 
-    if (playerError) return playerInsertFailure(playerError)
+    if (playerError) return await joinInsertFailure(playerError, 'players', ROOM_JOIN_MESSAGES)
 
     return jsonPlayerJoin(roomMemberId, player, game as Game, {}, joinerUserId)
   }
@@ -1470,7 +1498,7 @@ export async function POST(req: NextRequest) {
         console.error(`players: participant ${participant.id} is orphaned after a refused seat insert`, cleanupError)
         return NextResponse.json({ error: internalErrorMessage('players', cleanupError) }, { status: 500 })
       }
-      return playerInsertFailure(playerError)
+      return await joinInsertFailure(playerError, 'players', ROOM_JOIN_MESSAGES)
     }
 
     return jsonPlayerJoin(roomMemberId, player, game as Game, {}, joinerUserId)
