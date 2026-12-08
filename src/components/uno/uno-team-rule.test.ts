@@ -13,3 +13,15 @@ describe('UNO views follow the effective Team-Up rule', () => {
     })
   }
 })
+
+// A reload that read an older session than a realtime row already on screen must not apply its (older) hands over the newer ones.
+describe('UNO web views discard the hands of a superseded reload', () => {
+  for (const file of ['UnoPlayerView.tsx', 'UnoHostView.tsx']) {
+    it(`${file} re-reads the hands instead of applying the older response`, () => {
+      const source = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8')
+      const body = source.slice(source.indexOf('isOlderUnoSession(fetched'))
+      expect(body.slice(0, 1500)).toMatch(/handsNow = await fetchUnoHands/)
+      expect(source).not.toMatch(/setHands\((handsData|handsRes)\)/)
+    })
+  }
+})

@@ -509,6 +509,14 @@ begin
   if v_next.direction is null or v_next.direction not in (1, -1) then
     return jsonb_build_object('status', 'invalid', 'reason', 'direction');
   end if;
+  -- a published winner must be a player of THIS game (same rule as finish_uno_session): a well-formed uuid naming nobody would pass
+  -- the cast and then raise from the session update's foreign key instead of answering `invalid`. An omitted key and an explicit
+  -- null are unchanged.
+  if p_session_patch ? 'winner_player_id'
+     and v_next.winner_player_id is not null
+     and not exists (select 1 from public.players p where p.id = v_next.winner_player_id and p.game_id = v_id) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'winner');
+  end if;
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
   end if;
@@ -603,6 +611,18 @@ begin
   -- watches (an untimed round then has no seat that can act). Judged for EVERY move, a kept turn included: a move that keeps B on
   -- turn must not list B either (the application's standalone UNO call sends no spectator ids at all).
   if v_next.turn_order[v_next.current_turn_index + 1] = any (coalesce(p_spectator_ids, array[]::uuid[])) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_spectator');
+  end if;
+  -- ... nor a seat that is ALREADY a spectator in the stored state (a Team-Up leave pause marks the leaver a spectator and leaves
+  -- that seat's hand intact): the hand, elimination and departure checks pass, yet the seat watches, and an untimed round would have
+  -- nobody who can act. Judged only when the move changes the turn or the phase, so a stats-only call that keeps both (the
+  -- standalone UNO call during the pause) still works.
+  if (v_next.current_turn_index is distinct from v_session.current_turn_index
+      or v_next.phase is distinct from v_session.phase)
+     and exists (
+       select 1 from public.players p
+       where p.game_id = v_id and p.id = v_next.turn_order[v_next.current_turn_index + 1] and p.spectator is true
+     ) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_spectator');
   end if;
 

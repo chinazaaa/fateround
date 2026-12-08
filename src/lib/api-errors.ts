@@ -37,10 +37,15 @@ export function internalFailure(context: string, error: unknown, fallback?: stri
  */
 export const DB_UPDATING_MESSAGE = 'The game server is updating. Please try again in a moment.'
 
-/** PostgREST `PGRST202` (function not in the schema cache) or Postgres `42883` (undefined_function). */
-export function isMissingDbFunction(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code
-  return code === 'PGRST202' || code === '42883'
+/**
+ * The RPC `fn` is not installed: PostgREST `PGRST202` (not in the schema cache), or Postgres `42883` whose message names `fn`
+ * itself. A deployed RPC can raise `42883` from inside its body (a helper it calls does not resolve); that is a real failure,
+ * not an old database, so it stays an internal error.
+ */
+export function isMissingDbFunction(error: unknown, fn: string): boolean {
+  const e = error as { code?: unknown; message?: unknown } | null
+  if (e?.code === 'PGRST202') return true
+  return e?.code === '42883' && typeof e.message === 'string' && new RegExp(`\\b${fn}\\(`).test(e.message)
 }
 
 /** HTTP status for a game-action `error`: a database that is behind the app is a retryable 503, the generic internal message marks a database failure (500), anything else is a validation error (400). */

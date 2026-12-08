@@ -166,10 +166,23 @@ export function isOlderUnoSession(
 ): boolean {
   if (!next?.updated_at || !prev?.updated_at) return false
   // Compare INSTANTS, not text: realtime sends `...:01Z`, PostgREST `...:01.5+00:00`, and an update with zero microseconds omits the
-  // fraction, so the strings do not order like the times. An unparseable stamp is never "older" (the row is applied).
-  const nextMs = Date.parse(next.updated_at)
-  const prevMs = Date.parse(prev.updated_at)
-  return Number.isFinite(nextMs) && Number.isFinite(prevMs) && nextMs < prevMs
+  // fraction, so the strings do not order like the times. The version trigger advances `updated_at` by >= 1 microsecond and
+  // `Date.parse` truncates to milliseconds, so the fraction is kept to the microsecond. An unparseable stamp is never "older" (the row is applied).
+  const nextUs = unoVersionMicros(next.updated_at)
+  const prevUs = unoVersionMicros(prev.updated_at)
+  return nextUs !== null && prevUs !== null && nextUs < prevUs
+}
+
+/** A timestamptz text as microseconds since the epoch (safe integer until year 2255), or null when it is not one. */
+function unoVersionMicros(stamp: string): number | null {
+  const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)?$/.exec(stamp.trim())
+  if (!m) return null
+  let zone = m[4] ?? 'Z'
+  if (zone !== 'Z')
+    zone = zone.length === 3 ? `${zone}:00` : zone.length === 5 ? `${zone.slice(0, 3)}:${zone.slice(3)}` : zone
+  const sec = Date.parse(`${m[1]}T${m[2]}${zone}`)
+  if (!Number.isFinite(sec)) return null
+  return sec * 1000 + Number((m[3] ?? '').padEnd(6, '0').slice(0, 6))
 }
 
 /**

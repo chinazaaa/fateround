@@ -96,12 +96,21 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     ])
     const fetched = supabasePollOk(sessionRes) ? (sessionRes.data as UnoSession | null) : null
     // Never regress to an older turn than a realtime row that landed while the hands request was pending.
-    const sessionData = isOlderUnoSession(fetched, sessionRef.current) ? sessionRef.current : fetched
+    const stale = isOlderUnoSession(fetched, sessionRef.current)
+    const sessionData = stale ? sessionRef.current : fetched
     if (sessionData && sessionData !== sessionRef.current) setSession(sessionData)
+    // The hands read belongs to the OLDER session and a refetch triggered by the newer row may already have applied newer hands:
+    // discard this response and read the hands again (after the newer row landed).
+    let handsNow = handsData
+    if (stale) {
+      handsNow = await fetchUnoHands(gameCode, {
+        resumeToken: getPlayerSession(gameCode)?.resumeToken ?? myResumeTokenRef.current ?? undefined,
+      })
+    }
     // null = the fetch failed. Leave the previous hands in place rather than clearing them —
     // an empty hand is meaningful state here ("you are out"), so a transport blip must not
     // masquerade as one.
-    if (handsData) setHands(handsData)
+    if (handsNow) setHands(handsNow)
     return { state: sessionData, ok: supabasePollOk(sessionRes) && handsData !== null }
   }, [gameCode])
 

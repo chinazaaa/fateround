@@ -118,6 +118,13 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     // cards of the seat on turn (a stats-only UNO call), the seat on turn must still hold cards after the hand writes.
     const patch = args.p_session_patch as Row
     const writes = args.p_hand_writes as Row[]
+    // a move never writes departure markers (a departure writes them, never a move): a changed list is rejected like the SQL;
+    // an omitted or unchanged one is a normal move
+    if (
+      'left_player_ids' in patch &&
+      JSON.stringify(patch.left_player_ids ?? null) !== JSON.stringify(sess.left_player_ids ?? null)
+    )
+      return { status: 'invalid', reason: 'departures_changed' }
     // the RPC rejects two writes to one hand BEFORE any write lands
     if (new Set(writes.map((w) => w.player_id)).size !== writes.length)
       return { status: 'invalid', reason: 'hand_write_duplicate' }
@@ -1505,6 +1512,8 @@ describe('review round fixes (6173099944): a swap or rotation whose knockout end
   })
 })
 
+const SWITCH_AT = 3
+
 describe('review round fixes (6178630509): a delegated timer action acts only on the turn that was due', () => {
   // each delegated action of the expiry: the state it fires in, and the persisted effect of the action when it does act
   const cases: { name: string; setup: (t: Tables) => void; effect: (t: Tables) => void }[] = [
@@ -1621,6 +1630,47 @@ describe('review round fixes (6178630509): a delegated timer action acts only on
       expect(result.conflict).toBeUndefined()
       expect(result.skipped).toBeUndefined()
       expect(rec.rpcs.length).toBeGreaterThan(0)
+    })
+
+    it(`${c.name}: a retry authorised for one overdue turn never acts on a replacement turn that went overdue after the re-observation`, async () => {
+      const t = dueTurn()
+      let reads = 0
+      let observed = false
+      const db = makeDb(t, {
+        afterSessionRead: (table) => {
+          if (table !== 'uno_sessions') return
+          reads++
+          if (reads === 1) {
+            // an UNO call: the version moves, the same seat keeps the same overdue deadline
+            t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+          } else if (!observed && reads === SWITCH_AT) {
+            // the seat acts after the re-observation confirmed its overdue turn, and the next seat's deadline has passed
+            observed = true
+            t.uno_sessions[0].updated_at = '2026-01-01T00:00:10.000Z'
+            t.uno_sessions[0].current_turn_index = 1
+            t.uno_sessions[0].turn_deadline_at = '2020-06-01T00:00:00.000Z'
+          }
+        },
+      })
+      const rec = recordWrites(db)
+      expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true, conflict: true })
+      expect(observed).toBe(true)
+      expect(rec.mutations).toEqual([])
+      expect(rec.rpcs).toEqual([])
+    })
+
+    it(`${c.name}: a claim lost to a finish that landed after the delegated read is idle for the timer, not a conflict`, async () => {
+      const t = dueTurn()
+      let reads = 0
+      const db = makeDb(t, {
+        afterSessionRead: (table) => {
+          if (table !== 'uno_sessions' || ++reads !== 2) return
+          // another request finishes the round after the delegated action read it and before its write
+          t.uno_sessions[0].updated_at = '2026-01-01T00:00:09.000Z'
+          t.uno_sessions[0].phase = 'finished'
+        },
+      })
+      expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true })
     })
 
     it(`${c.name}: a version bumped on every attempt (the same overdue turn each time) exhausts the bounded retries as a conflict, never idle`, async () => {
@@ -2289,6 +2339,8 @@ describe('more one-call move guarantees', () => {
     expect(args.p_session_patch).not.toHaveProperty('turn_deadline_at')
     expect(args.p_restart_turn_timer).toBe(true)
     expect(t.uno_sessions[0].turn_deadline_at).toBeTruthy()
+    // the resume never rewrites the departure markers (the real RPC rejects a changed list as `departures_changed`)
+    expect(t.uno_sessions[0].left_player_ids).toEqual(['C'])
   })
 
   it('processUnoCall: a failed session read is an error, not "Session not found"', async () => {

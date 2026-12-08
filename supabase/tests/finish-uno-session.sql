@@ -1072,4 +1072,38 @@ begin
   perform pg_temp.assert_eq('6bb omitted winner', public.finish_uno_session('GXC2', v_other, '{"status_message":"x"}'::jsonb, '[]'::jsonb)->>'status', 'finished');
 end $$;
 
+-- 6bc. CodeRabbit 6250703661: apply_uno_move answers `invalid/winner` (never raises the foreign-key violation) for a well-formed winner
+-- uuid that names no player, or a player of another game; omitted, explicit null and a seat of this game stay valid. A handoff to a seat
+-- that is ALREADY a stored spectator is `invalid/turn_seat_spectator` when the move changes the turn or the phase; a stats-only move that
+-- keeps both stays valid (the standalone UNO call during a Team-Up leave pause).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXC3', 80, false);
+  v_other timestamptz := pg_temp.mk('GXC4', 81, false);
+  v_out jsonb;
+begin
+  v_out := public.apply_uno_move('GXC3', v_v, jsonb_build_object('winner_player_id', '00000000-0000-0000-0000-0000000000ee'), '[]'::jsonb);
+  perform pg_temp.assert_eq('6bc nonexistent winner', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/winner');
+  v_out := public.apply_uno_move('GXC3', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(811)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6bc other game winner', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/winner');
+  perform pg_temp.assert_eq('6bc refusals wrote nothing', (pg_temp.sess('GXC3')).updated_at = v_v, true);
+  perform pg_temp.assert_eq('6bc explicit null winner', public.apply_uno_move('GXC3', v_v, '{"winner_player_id":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6bc omitted winner', public.apply_uno_move('GXC3', (pg_temp.sess('GXC3')).updated_at, '{"status_message":"x"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6bc own game winner', public.apply_uno_move('GXC3', (pg_temp.sess('GXC3')).updated_at, jsonb_build_object('winner_player_id', pg_temp.pid(801)), '[]'::jsonb)->>'status', 'applied');
+
+  -- a stored spectator that still holds cards (a Team-Up leave pause marks the leaver a spectator and keeps the hand)
+  update public.players set spectator = true where id = pg_temp.pid(812);
+  v_v := (pg_temp.sess('GXC4')).updated_at;
+  v_out := public.apply_uno_move('GXC4', v_v, '{"current_turn_index":1}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6bc handoff to a stored spectator', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/turn_seat_spectator');
+  perform pg_temp.assert_eq('6bc phase change onto a stored spectator seat', public.apply_uno_move('GXC4', v_v,
+    '{"current_turn_index":1,"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'reason', 'turn_seat_spectator');
+  perform pg_temp.assert_eq('6bc refusals wrote nothing (2)', (pg_temp.sess('GXC4')).updated_at = v_v, true);
+  perform pg_temp.assert_eq('6bc handoff to a seat that plays', public.apply_uno_move('GXC4', v_v, '{"current_turn_index":2}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  -- the turn already sits on the spectator seat: a stats-only call that keeps turn and phase is still applied
+  update public.uno_sessions set current_turn_index = 1 where game_id = 'GXC4';
+  perform pg_temp.assert_eq('6bc stats-only call keeps the turn', public.apply_uno_move('GXC4', (pg_temp.sess('GXC4')).updated_at, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(812), 'stats', '{"k":1}'::jsonb)))->>'status', 'applied');
+end $$;
+
 rollback;

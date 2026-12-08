@@ -845,6 +845,8 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       const mvPatch = args.p_session_patch as Row
       const mvWrites = args.p_hand_writes as Row[]
       const invalid = (reason: string) => Promise.resolve({ data: { status: 'invalid', reason }, error: null })
+      // `finished` is reserved for finish_uno_session: a move that publishes it is `invalid/phase_finished` (as in the SQL)
+      if (mvPatch.phase === 'finished') return invalid('phase_finished')
       if (new Set(mvWrites.map((w) => w.player_id)).size !== mvWrites.length) return invalid('hand_write_duplicate')
       const mvOrder = (mvPatch.turn_order ?? sess.turn_order) as string[]
       const mvSeat = mvOrder[Number(mvPatch.current_turn_index ?? sess.current_turn_index)]

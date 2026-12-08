@@ -86,7 +86,16 @@ describe('callFinishRpc', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
     const updating = { won: false, error: DB_UPDATING_MESSAGE }
     expect(await call({ error: { code: 'PGRST202', message: 'Could not find the function' } })).toEqual(updating)
-    expect(await call({ error: { code: '42883', message: 'function does not exist' } })).toEqual(updating)
+    expect(
+      await call({ error: { code: '42883', message: 'function public.finish_uno_session(uuid, text) does not exist' } })
+    ).toEqual(updating)
+    // a deployed finish function whose BODY calls a helper that does not resolve is a real failure, not an old database
+    expect(
+      await call({ error: { code: '42883', message: 'function public.some_helper(uuid) does not exist' } })
+    ).toEqual({
+      won: false,
+      error: INTERNAL_ERROR_MESSAGE,
+    })
     expect(recover).not.toHaveBeenCalled()
   })
 

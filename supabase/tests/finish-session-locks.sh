@@ -239,8 +239,9 @@ track "$MX_PID"
 wait_for "claim mutex held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 1179796557 and l.objid = $MX and l.objsubid = 2 and a.datname = current_database() and a.application_name = 'fin-$RUN-mutex')"
 # The refused claimant STAYS CONNECTED while a second connection checks the namespace lock: a claim that took the lock and still answered
 # false would release it as soon as its own connection closed, so a check made after the close could never see it.
-CL_OUT="$(mktemp)"
-CL_SQL="$(mktemp)"
+# both files live in TMPD, which the exit trap removes (a failed assertion below exits before any explicit cleanup)
+CL_OUT="$(mktemp -p "$TMPD")"
+CL_SQL="$(mktemp -p "$TMPD")"
 printf 'select %s as got \\gset\n\\echo got=:got\nselect pg_sleep(60);\n' "$(claim_expr "$MX")" >"$CL_SQL"
 PGAPPNAME=fin-$RUN-claimant psqlw -f "$CL_SQL" >"$CL_OUT" 2>&1 &
 CL_PID=$!
@@ -248,7 +249,7 @@ track "$CL_PID"
 for _ in $(seq 1 100); do grep -q '^got=' "$CL_OUT" && break; sleep 0.1; done
 grep -q '^got=f$' "$CL_OUT" || fail "a claim succeeded while the claim mutex was held (claimant said: $(cat "$CL_OUT"))"
 wait_for "refused claimant still connected" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-claimant')"
-[ "$(psqlq -c "select exists (select 1 from pg_locks l where l.locktype = 'advisory' and l.granted and l.classid = 1179796556 and l.objid = $MX and l.objsubid = 2)")" = "f" ] || fail "a refused claim holds the namespace lock while connected"
+[ "$(psqlq -c "select exists (select 1 from pg_locks l where l.locktype = 'advisory' and l.granted and l.classid = 1179796556 and l.objid = $MX and l.objsubid = 2 and l.database = (select oid from pg_database where datname = current_database()))")" = "f" ] || fail "a refused claim holds the namespace lock while connected"
 psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-claimant'" >/dev/null
 for _ in $(seq 1 100); do kill -0 "$CL_PID" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$CL_PID" 2>/dev/null && fail "the claimant client did not exit after its backend was terminated"

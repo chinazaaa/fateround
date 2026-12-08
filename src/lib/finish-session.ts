@@ -76,7 +76,7 @@ export async function callFinishRpc(
 ): Promise<FinishResult> {
   const { data, error } = await supabase.rpc(rpc, args)
   if (error) {
-    if (isMissingDbFunction(error)) {
+    if (isMissingDbFunction(error, rpc)) {
       internalErrorMessage(context, `${rpc} is not installed yet: ${error.message}`)
       return { won: false, error: DB_UPDATING_MESSAGE }
     }

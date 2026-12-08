@@ -176,5 +176,21 @@ describe('isOlderUnoSession', () => {
       false
     )
     expect(isOlderUnoSession({ updated_at: 'garbage' }, { updated_at: '2026-01-01T00:00:01Z' })).toBe(false)
+    // the version trigger advances updated_at by >= 1 microsecond: a sub-millisecond difference still orders
+    expect(
+      isOlderUnoSession(
+        { updated_at: '2026-01-01T00:00:01.123001+00:00' },
+        { updated_at: '2026-01-01T00:00:01.123999Z' }
+      )
+    ).toBe(true)
+    expect(
+      isOlderUnoSession(
+        { updated_at: '2026-01-01T00:00:01.123999Z' },
+        { updated_at: '2026-01-01T00:00:01.123001+00:00' }
+      )
+    ).toBe(false)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.123400Z' }, { updated_at: '2026-01-01T00:00:01.1234+00:00' })
+    ).toBe(false)
   })
 })
