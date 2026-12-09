@@ -426,6 +426,18 @@ begin
     return jsonb_build_object('status', 'lost', 'reason', 'game_ended', 'games_flipped', false);
   end if;
 
+  -- The same departing-seat wait as the repair above, for a LIVE finish: a three-player knockout leave writes the still-playing session
+  -- (rotation without the leaver) BEFORE it deletes the leaver's state row. A finish that read that session in the gap would publish
+  -- with the departing seat's row still there, and the knockout scorer (which never recomputes a finished room) would store its old
+  -- score. A state row outside the rotation of an ACTIVE game is `lost` (retryable, nothing written or published); once the leave
+  -- deletes the row the same finish publishes. (The rotation cannot change below: a patch naming another one is `invalid`.)
+  if v_game.status = 'active' and exists (
+       select 1 from public.scrabble_player_state st
+       where st.game_id = v_id and not (st.player_id = any (coalesce(v_session.turn_order, '{}'::uuid[])))
+     ) then
+    return jsonb_build_object('status', 'lost', 'reason', 'leave_pending', 'games_flipped', false);
+  end if;
+
   -- ---- validation continues (nothing is written until all of it passes; the patch's type conversion already ran above) ----
   -- A finish never changes the round's rotation (compared with the session row LOCKED above, not the caller's earlier read): a
   -- supplied rotation could add, substitute, duplicate or drop a seat. A patch without a rotation is the normal case.

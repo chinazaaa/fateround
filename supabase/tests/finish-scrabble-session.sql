@@ -258,6 +258,27 @@ begin
   perform pg_temp.assert_eq('3i repair after the seat is gone publishes', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,true');
 end $$;
 
+-- 3j. A LIVE finish while a departing seat still has its state row (a knockout leave wrote the still-playing session with the leaver
+--     out of the rotation, and has not deleted the row yet): `lost` / leave_pending, nothing written or published, no marker owed.
+--     Once the row is deleted the same finish publishes and ranks only the seated players.
+do $$
+declare
+  v_out jsonb;
+  v_v timestamptz;
+begin
+  perform pg_temp.mk('GS3J', 41);
+  update public.scrabble_sessions set turn_order = array[pg_temp.pid(411), pg_temp.pid(412)] where game_id = 'GS3J';
+  select updated_at into v_v from public.scrabble_sessions where game_id = 'GS3J';
+  v_out := public.finish_scrabble_session('GS3J', v_v, '{"status_message":"done"}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('3j live finish while the leaver seat exists is lost', v_out->>'status' || ',' || (v_out->>'reason') || ',' || (v_out->>'games_flipped'), 'lost,leave_pending,false');
+  perform pg_temp.assert_eq('3j the session is untouched', (pg_temp.sess('GS3J')).phase || ',' || (pg_temp.sess('GS3J')).status_message, 'playing,playing');
+  perform pg_temp.assert_eq('3j nothing was published', (pg_temp.g('GS3J')).status, 'active');
+  perform pg_temp.assert_eq('3j no marker owed', (pg_temp.g('GS3J')).finish_bookkeeping is null, true);
+  delete from public.scrabble_player_state where game_id = 'GS3J' and player_id = pg_temp.pid(413);
+  v_out := public.finish_scrabble_session('GS3J', v_v, '{"status_message":"done"}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('3j the retry after the seat is gone publishes', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'finished,true');
+end $$;
+
 -- 3c. A finished session whose game was ALREADY published (a leave or another finish got there first): the repair flips nothing,
 --     leaves the published finished_at and marker alone, and reports that finished_at.
 do $$

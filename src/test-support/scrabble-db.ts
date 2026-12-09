@@ -65,6 +65,8 @@ export function makeScrabbleDb(init: {
     beforeRpc?: (name: string, args: Row) => void
     /** Runs after a direct write to the session row (the leave path's own update), before its next statement. */
     afterSessionWrite?: () => void
+    /** Runs after a direct delete of a player-state row (the leave path's seat removal), before its next statement. */
+    afterStateDelete?: () => void
     rpcError?: string
     rpcErrorCode?: string
     rpcResult?: Row
@@ -109,6 +111,14 @@ export function makeScrabbleDb(init: {
       return w && 'rack' in w ? { ...s, rack: w.rack } : s
     })
     return totalTiles(session, states) === totalTiles(after, afterStates)
+  }
+
+  /** A state row outside the session's rotation on an ACTIVE game: a leave wrote the session and has not deleted the seat yet. */
+  function leavePending(): boolean {
+    return (
+      game.status === 'active' &&
+      states.some((st) => !((session.turn_order as string[] | undefined) ?? []).includes(st.player_id as string))
+    )
   }
 
   function patchProblem(patch: unknown): string | null {
@@ -175,6 +185,8 @@ export function makeScrabbleDb(init: {
             ...(session.updated_at !== args.p_expected_updated_at ? {} : { reason: 'state_write' }),
             games_flipped: false,
           })
+        // the real RPC waits for the departing seat: publishing now would start the bookkeeping with its old score
+        if (leavePending()) return ok({ status: 'lost', reason: 'leave_pending', games_flipped: false })
         const flipped = game.status === 'active'
         if (flipped) flipGame()
         return ok({ status: 'already_finished', games_flipped: flipped })
@@ -188,6 +200,8 @@ export function makeScrabbleDb(init: {
       const problem = patchProblem(patch)
       if (problem) return ok({ status: 'invalid', reason: problem, games_flipped: false })
       if (!writes) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
+      // the same departing-seat wait for a live finish (a knockout leave writes the playing session before it deletes the seat)
+      if (leavePending()) return ok({ status: 'lost', reason: 'leave_pending', games_flipped: false })
       if ('turn_order' in patch && JSON.stringify(patch.turn_order) !== JSON.stringify(session.turn_order))
         return ok({ status: 'invalid', reason: 'turn_order', games_flipped: false })
       if (!tilesConserved(patch, writes)) return ok({ status: 'invalid', reason: 'tiles', games_flipped: false })
@@ -251,6 +265,7 @@ export function makeScrabbleDb(init: {
       if (op === 'delete' && table === 'scrabble_player_state') {
         const keep = states.filter((st) => st.player_id !== filters.player_id)
         states.splice(0, states.length, ...keep)
+        hooks.afterStateDelete?.()
         return { data: [], error: null }
       }
       return { data: [], error: null }
