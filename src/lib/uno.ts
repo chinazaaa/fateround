@@ -534,10 +534,31 @@ export function isUnoPlayerOut(handCount: number, spectator?: boolean | null): b
   return handCount === 0 || spectator === true
 }
 
+/** Why a seat cannot act, or null when it can: the ONE notion of seat eligibility (the SQL twin is uno_seat_block + a hand check). */
+export type UnoSeatBlock = 'absent' | 'departed' | 'eliminated' | 'spectator' | 'no_hand'
+
 /**
- * Advance `steps` active players from `fromIndex` in `direction` (1 forward,
- * -1 reversed), skipping players who are out of cards or knocked out by the
- * High Stakes 25-card limit.
+ * Seat eligibility, in one place: a seat can act (take the turn, be a swap / draw / roulette target) when it is in the rotation,
+ * holds cards, has not departed (a Team-Up leaver publishes the marker in left_player_ids before its hand row is deleted), is not
+ * knocked out, and is not a STORED spectator (switched to watching, or a Team-Up leave pause: it keeps its hand and slot, the loader
+ * tags its hand row, and apply_uno_move refuses a turn handed to it).
+ */
+export function unoSeatBlock(session: UnoSession, hands: UnoPlayerHand[], playerId: string): UnoSeatBlock | null {
+  if (!(session.turn_order ?? []).includes(playerId)) return 'absent'
+  if (unoLeftPlayerIds(session).includes(playerId)) return 'departed'
+  if (((session.eliminated_player_ids as string[] | null) ?? []).includes(playerId)) return 'eliminated'
+  if (hands.find((h) => h.player_id === playerId)?.spectator === true) return 'spectator'
+  if (unoHandCount(hands, playerId) === 0) return 'no_hand'
+  return null
+}
+
+export function isUnoSeatEligible(session: UnoSession, hands: UnoPlayerHand[], playerId: string): boolean {
+  return unoSeatBlock(session, hands, playerId) === null
+}
+
+/**
+ * Advance `steps` eligible players from `fromIndex` in `direction` (1 forward, -1 reversed), skipping every seat that
+ * {@link unoSeatBlock} blocks (out of cards, knocked out by the High Stakes 25-card limit, departed, watching).
  */
 export function unoNextTurnIndex(
   session: UnoSession,
@@ -550,21 +571,13 @@ export function unoNextTurnIndex(
   const len = order.length
   if (len === 0) return 0
   const dir = direction < 0 ? -1 : 1
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
-  // A Team-Up leaver publishes the departure marker before the hand row is deleted: a seat in left_player_ids is out even while
-  // its hand is still visible (apply_uno_move refuses a turn on a departed seat).
-  for (const id of unoLeftPlayerIds(session)) eliminated.add(id)
 
   let idx = fromIndex
   for (let s = 0; s < steps; s += 1) {
     let advanced = false
     for (let attempt = 0; attempt < len; attempt += 1) {
       idx = (((idx + dir) % len) + len) % len
-      const pid = order[idx]!
-      // A STORED spectator (switched to watching, or a Team-Up leave pause) keeps its hand and slot but cannot act; apply_uno_move
-      // rejects a turn handed to it, so selection skips it (the loader tags the hand rows).
-      const isSpectator = hands.find((h) => h.player_id === pid)?.spectator === true
-      if (!eliminated.has(pid) && !isSpectator && unoHandCount(hands, pid) > 0) {
+      if (isUnoSeatEligible(session, hands, order[idx]!)) {
         advanced = true
         break
       }
@@ -574,9 +587,9 @@ export function unoNextTurnIndex(
   return idx
 }
 
+/** Seats a turn cycle runs through: the same eligibility as {@link unoNextTurnIndex} (Reverse / Skip All count what they traverse). */
 function activePlayerCount(session: UnoSession, hands: UnoPlayerHand[]): number {
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
-  return (session.turn_order ?? []).filter((id) => !eliminated.has(id) && unoHandCount(hands, id) > 0).length
+  return (session.turn_order ?? []).filter((id) => isUnoSeatEligible(session, hands, id)).length
 }
 
 export function anyPlayerCanPlay(hands: UnoPlayerHand[], session: UnoSession): boolean {
@@ -1510,6 +1523,15 @@ async function persistSession(
   if (outcome?.status === 'invalid' && (outcome.reason === 'session_missing' || outcome.reason === 'game_waiting')) {
     return { won: false }
   }
+  // a seat the move targets (the next turn, a cards write) switched to watching after the producer read the roster: a roster race,
+  // not a bad payload. The claim is lost (409) and a fresh load skips that seat. A producer that names a spectator ITSELF
+  // (`turn_seat_spectator`, `hand_write_*` of its own making) stays an internal error.
+  if (
+    outcome?.status === 'invalid' &&
+    (outcome.reason === 'turn_seat_watching' || outcome.reason === 'hand_write_watching')
+  ) {
+    return { won: false }
+  }
   return { won: false, error: internalErrorMessage('uno', `apply_uno_move answered ${outcome?.status ?? 'nothing'}`) }
 }
 
@@ -1877,12 +1899,19 @@ function handMapAfter(
 export function rotateActiveHands(
   session: UnoSession,
   handMap: Map<string, UnoCard[]>,
-  direction: number
+  direction: number,
+  /** The loaded hand rows (they carry the stored-spectator tags); the cards come from `handMap`. */
+  hands: UnoPlayerHand[] = []
 ): { playerId: string; cards: UnoCard[] }[] {
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
-  // Departed Team-Up seats neither give nor receive a hand, even while their hand row is still visible (the delete follows the marker).
-  for (const id of unoLeftPlayerIds(session)) eliminated.add(id)
-  const seq = (session.turn_order ?? []).filter((id) => !eliminated.has(id) && (handMap.get(id)?.length ?? 0) > 0)
+  // Only ELIGIBLE seats (unoSeatBlock) neither give nor receive a hand: a departed seat (its row is deleted after the marker), a
+  // knocked-out or stored-spectator seat keeps its cards (apply_uno_move refuses a cards write to a watching seat).
+  const view = [
+    ...hands.filter((h) => handMap.has(h.player_id)).map((h) => ({ ...h, cards: handMap.get(h.player_id)! })),
+    ...[...handMap.keys()]
+      .filter((id) => !hands.some((h) => h.player_id === id))
+      .map((id) => ({ player_id: id, cards: handMap.get(id)! }) as unknown as UnoPlayerHand),
+  ] as UnoPlayerHand[]
+  const seq = (session.turn_order ?? []).filter((id) => isUnoSeatEligible(session, view, id))
   const n = seq.length
   if (n < 2) return seq.map((id) => ({ playerId: id, cards: handMap.get(id) ?? [] }))
   const H = seq.map((id) => handMap.get(id) ?? [])
@@ -1987,9 +2016,8 @@ export async function processUnoPlay(
   // Only enter the swap phase if there's actually another player to swap with — otherwise a
   // no-timer game would hang on the picker. Without a target the 7 just plays as a number.
   // (a departed Team-Up seat whose hand row is still visible is not a target: the delete follows the marker)
-  const sevenLeft = unoLeftPlayerIds(session)
   const sevenHasTarget = (session.turn_order ?? []).some(
-    (id) => id !== playerId && !sevenLeft.includes(id) && unoHandCount(hands, id) > 0
+    (id) => id !== playerId && isUnoSeatEligible(session, hands, id)
   )
   const isSeven = rules.zeroSeven && card.kind === 'number' && card.value === 7 && !wentOut && sevenHasTarget
   let rotatedWrites: { playerId: string; cards: UnoCard[] }[] | null = null
@@ -2128,7 +2156,7 @@ export async function processUnoPlay(
         // Rotate every active hand one seat in the direction of play (this play's post-settle
         // hands are the source). The UNO-call obligation is recomputed from the new sizes below.
         const handMap = handMapAfter(hands, playerId, newHand, missed)
-        rotatedWrites = rotateActiveHands(session, handMap, advance.direction)
+        rotatedWrites = rotateActiveHands(session, handMap, advance.direction, hands)
         status = `${name} played a 0 — everyone passed their hand · ${playerName(playerNames, nextPlayerId)}'s turn`
       }
       // A 0 can leave a player on exactly one card — flag the first such seat (turn order) to
@@ -3572,16 +3600,20 @@ export async function processUnoSwap(
   const currentId = currentPlayerId(session)
   if (currentId !== playerId) return { error: 'Not your turn' }
   if (targetId === playerId) return { error: 'Pick another player to swap with' }
-  if (!(session.turn_order ?? []).includes(targetId)) return { error: 'That player is not in the game' }
-  if (((session.eliminated_player_ids as string[] | null) ?? []).includes(targetId)) {
-    return { error: 'That player is knocked out' }
+  // the same eligibility the picker, the 7's target test and the timeout pick use (unoSeatBlock); a departed Team-Up seat keeps a
+  // visible hand until the leave's delete lands, a STORED spectator keeps its hand and slot but cannot act
+  const swapBlock = unoSeatBlock(session, hands, targetId)
+  if (swapBlock) {
+    return {
+      error: {
+        absent: 'That player is not in the game',
+        eliminated: 'That player is knocked out',
+        departed: 'That player has left the game',
+        spectator: 'That player is watching',
+        no_hand: 'That player has no cards to swap',
+      }[swapBlock],
+    }
   }
-  // A departed Team-Up seat keeps a visible hand until the leave's delete lands: swapping with it would write cards into a row that
-  // is about to vanish (the swapper's old hand would be lost, or the leave's cleanup would delete it).
-  if (unoLeftPlayerIds(session).includes(targetId)) return { error: 'That player has left the game' }
-  if (unoHandCount(hands, targetId) === 0) return { error: 'That player has no cards to swap' }
-  // A STORED spectator keeps its hand and slot but cannot act (the loader tags the hand row): a swap would hand it a hand it never plays.
-  if (hands.find((h) => h.player_id === targetId)?.spectator === true) return { error: 'That player is watching' }
 
   const myCards = handForPlayer(hands, playerId)
   const theirCards = handForPlayer(hands, targetId)
@@ -4039,14 +4071,7 @@ async function expireUnoTurnOnce(
 
   if (session.phase === 'swap_target') {
     // Auto-swap with the first other active player on timeout.
-    const timeoutLeft = unoLeftPlayerIds(session)
-    const targetId = (session.turn_order ?? []).find(
-      (id) =>
-        id !== currentId &&
-        !timeoutLeft.includes(id) &&
-        unoHandCount(hands, id) > 0 &&
-        hands.find((h) => h.player_id === id)?.spectator !== true
-    )
+    const targetId = (session.turn_order ?? []).find((id) => id !== currentId && isUnoSeatEligible(session, hands, id))
     if (targetId) return settle(processUnoSwap(supabase, gameId, currentId, targetId, session.updated_at))
     // No one to swap with — just resume play.
     const direction = session.direction < 0 ? -1 : 1

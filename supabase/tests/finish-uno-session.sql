@@ -593,8 +593,16 @@ begin
   perform pg_temp.assert_eq('6am unknown column', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{"nope":1}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6am null player id', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[{"player_id":null,"cards":[]}]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6am bad key', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(151), 'owner', 'x')))->>'status', 'invalid');
-  perform pg_temp.assert_eq('6am duplicate (mixed case)', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb,
-    '[{"player_id":"abcdef00-0000-0000-0000-00000000abcd","cards":[]},{"player_id":"ABCDEF00-0000-0000-0000-00000000ABCD","stats":{}}]'::jsonb)->>'status', 'invalid');
+  -- the uuid has a REAL hand in GUF: only the canonicalising duplicate check can reject the pair (were it spelling-sensitive, both
+  -- entries would pass and the move would apply, and a missing hand would answer hand_write_missing instead)
+  update public.games set status = 'waiting' where id = 'GUF';
+  insert into public.players (id, game_id, name) values ('abcdef00-0000-0000-0000-00000000abce', 'GUF', 'D');
+  update public.games set status = 'active' where id = 'GUF';
+  insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUF', 'abcdef00-0000-0000-0000-00000000abce', '[{"id":"d1"}]', 3);
+  v_out := public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb,
+    '[{"player_id":"abcdef00-0000-0000-0000-00000000abce","cards":[]},{"player_id":"ABCDEF00-0000-0000-0000-00000000ABCE","stats":{}}]'::jsonb);
+  perform pg_temp.assert_eq('6am duplicate (mixed case)', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/hand_write_duplicate');
+  perform pg_temp.assert_eq('6am duplicate (mixed case): the hand was not written', (select cards from public.uno_player_hands where game_id = 'GUF' and player_id = 'abcdef00-0000-0000-0000-00000000abce'), '[{"id":"d1"}]'::jsonb);
   perform pg_temp.assert_eq('6am duplicate spectators', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[pg_temp.pid(151), pg_temp.pid(151)])->>'status', 'invalid');
   perform pg_temp.assert_eq('6am null spectator', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[null]::uuid[])->>'status', 'invalid');
   perform pg_temp.assert_eq('6am malformed: nothing written', pg_temp.hand('GUF', 15, 1), '[{"id":"z"}]'::jsonb);
@@ -1080,7 +1088,7 @@ end $$;
 
 -- 6bc. CodeRabbit 6250703661: apply_uno_move answers `invalid/winner` (never raises the foreign-key violation) for a well-formed winner
 -- uuid that names no player, or a player of another game; omitted, explicit null and a seat of this game stay valid. A handoff to a seat
--- that is ALREADY a stored spectator is `invalid/turn_seat_spectator` when the move changes the turn or the phase; a stats-only move that
+-- that is ALREADY a stored spectator is `invalid/turn_seat_watching` (a roster race: the caller answers a lost claim) when the move changes the turn or the phase; a stats-only move that
 -- keeps both stays valid (the standalone UNO call during a Team-Up leave pause).
 do $$
 declare
@@ -1101,14 +1109,14 @@ begin
   update public.players set spectator = true where id = pg_temp.pid(812);
   v_v := (pg_temp.sess('GXC4')).updated_at;
   v_out := public.apply_uno_move('GXC4', v_v, '{"current_turn_index":1}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6bc handoff to a stored spectator', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/turn_seat_spectator');
+  perform pg_temp.assert_eq('6bc handoff to a stored spectator', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/turn_seat_watching');
   perform pg_temp.assert_eq('6bc refusal wrote nothing (2)', (pg_temp.sess('GXC4')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6bc handoff to a seat that plays', public.apply_uno_move('GXC4', v_v, '{"current_turn_index":2}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   -- the turn already sits on the stored spectator seat: a PHASE-only move (the index is untouched, so only the phase guard can refuse it)
   update public.uno_sessions set current_turn_index = 1 where game_id = 'GXC4';
   v_v := (pg_temp.sess('GXC4')).updated_at;
   v_out := public.apply_uno_move('GXC4', v_v, '{"phase":"choose_color"}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6bc phase-only change on a stored spectator seat', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/turn_seat_spectator');
+  perform pg_temp.assert_eq('6bc phase-only change on a stored spectator seat', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/turn_seat_watching');
   perform pg_temp.assert_eq('6bc phase-only refusal wrote nothing', ((pg_temp.sess('GXC4')).updated_at = v_v, (pg_temp.sess('GXC4')).phase)::text, '(t,playing)');
   -- ... and a stats-only call that keeps turn and phase is still applied
   perform pg_temp.assert_eq('6bc stats-only call keeps the turn', public.apply_uno_move('GXC4', (pg_temp.sess('GXC4')).updated_at, '{}'::jsonb,
@@ -1222,6 +1230,78 @@ begin
   v_v := pg_temp.mk('GXT4', 28, true);
   perform pg_temp.assert_eq('6bn omitted winner', public.finish_uno_session('GXT4', v_v, '{}'::jsonb, '[]'::jsonb,
     jsonb_build_object('winner_id', pg_temp.pid(281), 'points', 30))->>'status', 'finished');
+end $$;
+
+-- 6bo. CodeRabbit 6268503372: ONE seat predicate (uno_seat_block) for every seat a move targets. A CARDS write with cards never lands on
+-- a stored spectator (`hand_write_watching`) or an eliminated seat (`hand_write_eliminated`); the EMPTY hand a knockout or going out writes
+-- is fine; stats-only writes are exempt. The predicate itself answers departed / eliminated / spectator and is service_role only.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXY1', 35, false);
+  v_out jsonb;
+  v_g text := 'GXY1';
+begin
+  update public.players set spectator = true where id = pg_temp.pid(352);
+  v_out := public.apply_uno_move(v_g, v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(352), 'cards', '[{"id":"x"}]'::jsonb)));
+  perform pg_temp.assert_eq('6bo cards to a stored spectator', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/hand_write_watching');
+  perform pg_temp.assert_eq('6bo refused: nothing written', ((pg_temp.sess(v_g)).updated_at = v_v, pg_temp.hand(v_g, 35, 2))::text, '(t,"[{""id"": ""b1""}]")');
+  perform pg_temp.assert_eq('6bo an EMPTY hand for the spectator (knockout shape) is fine', public.apply_uno_move(v_g, v_v, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(352), 'cards', '[]'::jsonb)))->>'status', 'applied');
+  v_v := (pg_temp.sess(v_g)).updated_at;
+  perform pg_temp.assert_eq('6bo stats-only for the spectator is fine', public.apply_uno_move(v_g, v_v, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(352), 'stats', '{"k":1}'::jsonb)))->>'status', 'applied');
+  v_v := (pg_temp.sess(v_g)).updated_at;
+  update public.uno_sessions set eliminated_player_ids = array[pg_temp.pid(353)::text] where game_id = v_g;
+  v_v := (pg_temp.sess(v_g)).updated_at;
+  v_out := public.apply_uno_move(v_g, v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(353), 'cards', '[{"id":"x"}]'::jsonb)));
+  perform pg_temp.assert_eq('6bo cards to an eliminated seat', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/hand_write_eliminated');
+  -- the predicate: departed beats eliminated beats spectator; a seated player is null
+  perform pg_temp.assert_eq('6bo predicate: departed', public.uno_seat_block(v_g, pg_temp.pid(351), jsonb_build_array(pg_temp.pid(351)::text), array[]::text[]), 'departed');
+  perform pg_temp.assert_eq('6bo predicate: eliminated', public.uno_seat_block(v_g, pg_temp.pid(351), '[]'::jsonb, array[pg_temp.pid(351)::text]), 'eliminated');
+  perform pg_temp.assert_eq('6bo predicate: spectator', public.uno_seat_block(v_g, pg_temp.pid(352), null, null), 'spectator');
+  perform pg_temp.assert_eq('6bo predicate: a seated player', public.uno_seat_block(v_g, pg_temp.pid(351), null, null) is null, true);
+  perform pg_temp.assert_eq('6bo predicate is service_role only', (
+    has_function_privilege('anon', 'public.uno_seat_block(text, uuid, jsonb, text[])', 'execute'),
+    has_function_privilege('authenticated', 'public.uno_seat_block(text, uuid, jsonb, text[])', 'execute'),
+    has_function_privilege('service_role', 'public.uno_seat_block(text, uuid, jsonb, text[])', 'execute'))::text, '(f,f,t)');
+end $$;
+
+-- 6bp. CodeRabbit 6268503372: spectate_player flips a seat under the games lock a move takes. The seat that holds the turn of a LIVE round
+-- is refused (`turn_holder`; the flag is not written); a seat off turn, a finished round's turn holder and a non-UNO game apply; a repeat
+-- is `already`; a game that is not active and an unknown player are refused; service_role only. (The ordering against a concurrent move is
+-- in finish-session-locks.sh, cases J and K.)
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXY2', 36, false);
+  v_out jsonb;
+begin
+  v_out := public.spectate_player('GXY2', pg_temp.pid(361));
+  perform pg_temp.assert_eq('6bp the turn holder of a live round is refused', v_out->>'status', 'turn_holder');
+  perform pg_temp.assert_eq('6bp ... and stays a player', (select spectator from public.players where id = pg_temp.pid(361)), false);
+  v_out := public.spectate_player('gxy2', pg_temp.pid(362));
+  perform pg_temp.assert_eq('6bp a seat off turn applies (game id upper-cased)', v_out->>'status', 'applied');
+  perform pg_temp.assert_eq('6bp ... and returns the row', v_out->'player'->>'id', pg_temp.pid(362)::text);
+  perform pg_temp.assert_eq('6bp ... flag written', (select spectator from public.players where id = pg_temp.pid(362)), true);
+  perform pg_temp.assert_eq('6bp a repeat', public.spectate_player('GXY2', pg_temp.pid(362))->>'status', 'already');
+  perform pg_temp.assert_eq('6bp unknown player', public.spectate_player('GXY2', pg_temp.pid(999))->>'status', 'player_missing');
+  perform pg_temp.assert_eq('6bp unknown game', public.spectate_player('NOPE', pg_temp.pid(361))->>'status', 'game_inactive');
+  -- a finished round no longer pins the turn holder
+  update public.uno_sessions set phase = 'finished' where game_id = 'GXY2';
+  perform pg_temp.assert_eq('6bp finished round', public.spectate_player('GXY2', pg_temp.pid(361))->>'status', 'applied');
+  -- a game that is not active
+  update public.games set status = 'finished' where id = 'GXY2';
+  perform pg_temp.assert_eq('6bp game not active', public.spectate_player('GXY2', pg_temp.pid(363))->>'status', 'game_inactive');
+  -- a non-UNO game (no session row) flips freely
+  insert into public.games (id, title, host_token, game_type, status) values ('GXY3', 'spectate other', 'tok-gxy3', 'trivia', 'waiting');
+  insert into public.players (id, game_id, name) values (pg_temp.pid(371), 'GXY3', 'A');
+  update public.games set status = 'active' where id = 'GXY3';
+  perform pg_temp.assert_eq('6bp a game without a UNO session', public.spectate_player('GXY3', pg_temp.pid(371))->>'status', 'applied');
+  begin perform public.spectate_player(null, pg_temp.pid(371)); raise exception 'FAIL 6bp: null game id accepted';
+  exception when raise_exception then if sqlerrm like 'FAIL%' then raise; end if; end;
+  perform pg_temp.assert_eq('6bp spectate_player is service_role only', (
+    has_function_privilege('anon', 'public.spectate_player(text, uuid)', 'execute'),
+    has_function_privilege('authenticated', 'public.spectate_player(text, uuid)', 'execute'),
+    has_function_privilege('service_role', 'public.spectate_player(text, uuid)', 'execute'))::text, '(f,f,t)');
 end $$;
 
 rollback;
