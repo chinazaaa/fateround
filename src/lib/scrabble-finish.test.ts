@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import {
   canScrabblePlayAgain,
+  decideScrabblePlayAgain,
+  isScrabbleResetRoundCurrent,
   finishExpiredScrabbleGame,
   finishScrabbleGameEarly,
   processScrabbleExchange,
@@ -610,11 +612,22 @@ describe('a leave that ends the round never publishes a finish another writer al
     expect(retry.data).toMatchObject({ status: 'finished', games_flipped: true })
   })
 
-  it("a leave never publishes a round that Play Again started in the gap since the leave's session write", async () => {
+  it('a leave never publishes a round that Play Again started in the gap after its seat deletion', async () => {
     const db = setup()
-    // the host / timer finish repairs and publishes round A inside the gap, and the host starts round B before the leave resumes
-    db.hooks.afterSessionWrite = () => {
-      db.hooks.afterSessionWrite = undefined
+    let repaired: Record<string, unknown> | undefined
+    // the seat is gone, so the host / timer finish repairs and PUBLISHES round A inside the gap; the host then replays and starts
+    // round B before the leave resumes
+    db.hooks.afterStateDelete = () => {
+      db.hooks.afterStateDelete = undefined
+      void db.supabase
+        .rpc('finish_scrabble_session', {
+          p_game_id: 'G',
+          p_expected_updated_at: 'x',
+          p_session_patch: {},
+          p_state_writes: [],
+          p_round: null,
+        })
+        .then((r: { data: unknown }) => (repaired = r.data as Record<string, unknown>))
       db.game.status = 'active'
       db.game.finished_at = null
       db.game.finish_bookkeeping = null
@@ -622,6 +635,7 @@ describe('a leave that ends the round never publishes a finish another writer al
       db.game.session_started_at = '2026-01-02T00:00:00.000Z'
     }
     expect(await removeScrabblePlayer(db.supabase, 'G', 'B', 'Bob')).toEqual({ error: null })
+    expect(repaired).toMatchObject({ status: 'already_finished', games_flipped: true })
     // round B is still running: the leave's publication was bound to round A
     expect(db.game.status).toBe('active')
     expect(db.game.finished_at).toBeNull()
@@ -763,6 +777,23 @@ describe('Play Again never skips the publication of a leave-ended round', () => 
     expect(db.rpcCalls.map((c) => c.name)).toEqual(['finish_scrabble_session'])
     expect(db.game.status).toBe('finished')
     expect(db.game.finish_bookkeeping).not.toBeNull()
+  })
+
+  it('the decision names the round the repair published, and the reset stays bound to it', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    const decision = await decideScrabblePlayAgain(db.supabase, 'G', 'active')
+    expect(decision).toEqual({ allowed: true, round: { sessionsPlayed: 1, startedAt: '2026-01-01T00:00:00.000Z' } })
+    const round = decision.round!
+    // no intervening replay: the reset of round A still applies
+    expect(await isScrabbleResetRoundCurrent(db.supabase, 'G', round)).toBe(true)
+    // another Play Again replayed A (lobby) and started B meanwhile: the reset no longer applies
+    db.game.status = 'active'
+    db.game.sessions_played = 2
+    db.game.session_started_at = '2026-01-02T00:00:00.000Z'
+    expect(await isScrabbleResetRoundCurrent(db.supabase, 'G', round)).toBe(false)
+    // ... even when B already finished (same status as A's), the round identity differs
+    db.game.status = 'finished'
+    expect(await isScrabbleResetRoundCurrent(db.supabase, 'G', round)).toBe(false)
   })
 
   it('a repair that cannot publish (the leaver seat is still there) refuses the replay and publishes nothing', async () => {

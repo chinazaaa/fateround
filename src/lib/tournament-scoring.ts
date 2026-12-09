@@ -193,23 +193,26 @@ async function applyKnockoutCut(
  * A no-op for games that aren't a Scrabble knockout room, and idempotent per room
  * via the active→finished CAS.
  */
-export async function resolveKnockoutGroupRoom(supabase: SupabaseClient, gameId: string): Promise<void> {
+export async function resolveKnockoutGroupRoom(
+  supabase: SupabaseClient,
+  gameId: string
+): Promise<'done' | 'incomplete'> {
   const { data: room } = await supabase
     .from('tournament_games')
     .select('id, tournament_id, round_number, member_ids, status, is_bye')
     .eq('game_id', gameId)
     .maybeSingle()
-  if (!room || room.is_bye || room.status === 'finished') return
+  if (!room || room.is_bye || room.status === 'finished') return 'done'
 
   const { data: tournament } = await supabase
     .from('tournaments')
     .select('format, status, game_type, game_config')
     .eq('id', room.tournament_id)
     .maybeSingle()
-  if (!tournament || tournament.format !== 'knockout' || tournament.status === 'finished') return
+  if (!tournament || tournament.format !== 'knockout' || tournament.status === 'finished') return 'done'
   // Only the room-based (Scrabble) knockout resolves here; trivia knockout is a
   // single game scored through awardTournamentPlacements.
-  if (resolveGroupSize(tournament.game_config, tournament.game_type) <= 2) return
+  if (resolveGroupSize(tournament.game_config, tournament.game_type) <= 2) return 'done'
 
   // Score this room: map each seated game player to its tournament roster slot by
   // name (unique per tournament), restricted to this room's members, and read the
@@ -220,7 +223,7 @@ export async function resolveKnockoutGroupRoom(supabase: SupabaseClient, gameId:
     supabase.from('scrabble_player_state').select('player_id, score').eq('game_id', gameId),
     supabase
       .from('tournament_players')
-      .select('id, player_name')
+      .select('id, player_name, is_eliminated')
       .in('id', memberIds.length ? memberIds : ['__none__']),
   ])
   // If any of the three score-loading queries failed, bail *before* the CAS. The
@@ -228,9 +231,10 @@ export async function resolveKnockoutGroupRoom(supabase: SupabaseClient, gameId:
   // committing here on a transient error would store empty/partial scores, and
   // since a score-less player ranks at the top of the cut (never eliminated), that
   // would let a legitimately low-scoring player survive — with no path to redo it.
+  // `incomplete` tells a tracked caller (the finish bookkeeping) that the room is still unscored, so its marker is kept and retried.
   if (gamePlayersRes.error || statesRes.error || tpsRes.error) {
     console.error(`resolveKnockoutGroupRoom: failed to load scoring data for room ${room.id}`)
-    return
+    return 'incomplete'
   }
   const scoreByPlayerId = new Map((statesRes.data ?? []).map((s) => [s.player_id as string, Number(s.score ?? 0)]))
   const tpByName = new Map((tpsRes.data ?? []).map((t) => [t.player_name.toLowerCase(), t.id as string]))
@@ -238,6 +242,12 @@ export async function resolveKnockoutGroupRoom(supabase: SupabaseClient, gameId:
   for (const gp of gamePlayersRes.data ?? []) {
     const tpId = tpByName.get((gp.name as string).toLowerCase())
     if (tpId) placements[tpId] = scoreByPlayerId.get(gp.id as string) ?? 0
+  }
+  // A room member who is still in the field but no longer has a seat LEFT mid-game (their players row is deleted after the leave's
+  // session write, possibly before whoever publishes the finish reads it): they scored zero. Omitted, they would rank as a bye
+  // or walkover at the top of the cut. Taken from the stable roster (member_ids), never from a stale state row.
+  for (const tp of tpsRes.data ?? []) {
+    if (!tp.is_eliminated && !(tp.id in placements)) placements[tp.id as string] = 0
   }
 
   // Claim the room finished (CAS): only the request that flips it from active stores
@@ -248,9 +258,11 @@ export async function resolveKnockoutGroupRoom(supabase: SupabaseClient, gameId:
     .eq('id', room.id)
     .neq('status', 'finished')
     .select('id')
-  if (claimError || !claimed?.length) return
+  if (claimError) return 'incomplete'
+  if (!claimed?.length) return 'done'
 
   await applyKnockoutGroupCut(supabase, room.tournament_id, room.round_number)
+  return 'done'
 }
 
 /**

@@ -47,7 +47,7 @@ import { clearCheckersSessionData, canCheckersPlayAgain } from '@/lib/checkers'
 import { clearDraughts10SessionData, canDraughts10PlayAgain } from '@/lib/draughts10'
 import { clearAyoSessionData, canAyoPlayAgain } from '@/lib/ayo'
 import { clearDescribeItSessionData, canDescribeItPlayAgain } from '@/lib/describe-it'
-import { clearScrabbleSessionData, canScrabblePlayAgain } from '@/lib/scrabble'
+import { clearScrabbleSessionData, decideScrabblePlayAgain, isScrabbleResetRoundCurrent } from '@/lib/scrabble'
 import { clearNpatSessionData } from '@/lib/npat'
 import { clearLandmineSessionData } from '@/lib/landmine'
 import { clearSudokuSessionData } from '@/lib/sudoku'
@@ -135,6 +135,8 @@ type ClearableSessionGameType = Extract<
   | 'troll_run'
   | 'gofish'
 >
+
+const SCRABBLE_ROUND_CHANGED = 'The game moved on to another round. Try again.'
 
 /**
  * Per-game session-data clearers run on Play Again — only the entry matching the
@@ -225,9 +227,12 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   const wordRushCanReplay = isWordRushGame(gameType) ? canWordRushPlayAgain(game) : false
   // Service-role client (host already authorized above): the repair path calls `finish_scrabble_session`, which is revoked
   // from anon/authenticated.
-  const scrabbleCanReplay = isScrabbleGame(gameType)
-    ? await canScrabblePlayAgain(getSupabaseAdmin(), gameId, game.status)
-    : false
+  const scrabbleDecision = isScrabbleGame(gameType)
+    ? await decideScrabblePlayAgain(getSupabaseAdmin(), gameId, game.status)
+    : { allowed: false }
+  const scrabbleCanReplay = scrabbleDecision.allowed
+  // The round a repair published for this request: the reset below applies only while the game still names it.
+  const scrabbleRound = scrabbleDecision.round
   const mahjongCanReplay = isMahjongGame(gameType) ? await canMahjongPlayAgain(supabase, gameId, game.status) : false
   const canReturnToLobby =
     game.status === 'waiting' ||
@@ -481,6 +486,11 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     }
   }
 
+  // The repair's bookkeeping awaited above can outlast another Play Again that replayed the round and started the next one: do not
+  // reset that round's players. (The games write below is bound to the same round again.)
+  if (scrabbleRound && !(await isScrabbleResetRoundCurrent(getSupabaseAdmin(), gameId, scrabbleRound)))
+    return NextResponse.json({ error: SCRABBLE_ROUND_CHANGED }, { status: 409 })
+
   // Service role: `players` is RLS read-only for anon (core-gameplay lockdown), so the
   // anon client silently updates 0 rows here — leaving everyone auto-ready. Use admin.
   const { error: spectatorResetError } = await resetSpectatorsForLobby(
@@ -490,13 +500,23 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   )
   if (spectatorResetError) return NextResponse.json({ error: spectatorResetError }, { status: 500 })
 
-  const { data: updated, error: gameError } = await getSupabaseAdmin()
-    .from('games')
-    .update(gameUpdate)
-    .eq('id', gameId)
-    .select()
-    .single()
+  let gameQuery = getSupabaseAdmin().from('games').update(gameUpdate).eq('id', gameId)
+  if (scrabbleRound) {
+    gameQuery = gameQuery.eq('status', 'finished')
+    gameQuery =
+      scrabbleRound.sessionsPlayed === null
+        ? gameQuery.is('sessions_played', null)
+        : gameQuery.eq('sessions_played', scrabbleRound.sessionsPlayed)
+    gameQuery =
+      scrabbleRound.startedAt === null
+        ? gameQuery.is('session_started_at', null)
+        : gameQuery.eq('session_started_at', scrabbleRound.startedAt)
+  }
+  const { data: updated, error: gameError } = await gameQuery.select().single()
 
+  // PGRST116: the bound update matched no row (the round changed since the repair): the next round stays as it is
+  if (scrabbleRound && gameError?.code === 'PGRST116')
+    return NextResponse.json({ error: SCRABBLE_ROUND_CHANGED }, { status: 409 })
   if (gameError)
     return NextResponse.json({ error: internalErrorMessage('games/code/play-again', gameError) }, { status: 500 })
 
