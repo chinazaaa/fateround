@@ -118,6 +118,18 @@ track() { WORKERS+=("$1"); }
 # Ownership is the EXACT reserving backend (pid + start time captured when it took the lock) in THIS database, never just the
 # name: a run that lost its reservation and another run that drew the same RUN both use 'finns-RUN' and the same lock key.
 ns_held() { [ "$(psqlq -c "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.classid = 1179796556 and l.objid = $((16#$RUN)) and l.objsubid = 2 and l.granted and a.pid = ${NS_BPID:-0} and extract(epoch from a.backend_start)::text = '${NS_BSTART:-}' and a.datname = current_database() and a.application_name = 'finns-$RUN')" 2>/dev/null)" = "t" ]; }
+# Fixture creation is fenced against a namespace transfer: a run that lost its reservation connection (and whose RUN suffix another run has
+# claimed and cleaned up meanwhile) must not insert FINL*$S rows under a suffix it no longer owns. Each fixture setup is ONE transaction that
+# takes the claim mutex (held until commit, so no other run can claim or clean up this RUN between the check and the insert) and then
+# re-verifies the EXACT reservation (backend pid + start time) before any insert; a lost reservation raises and nothing is created.
+fixture() {
+  {
+    printf 'begin;\nselect pg_advisory_xact_lock(1179796557, %s);\n' "$((16#$RUN))"
+    printf "do \$fx\$ begin if not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.classid = 1179796556 and l.objid = $((16#$RUN)) and l.objsubid = 2 and l.granted and a.pid = ${NS_BPID:-0} and extract(epoch from a.backend_start)::text = '${NS_BSTART:-}' and a.datname = current_database() and a.application_name = 'finns-$RUN') then raise exception 'the namespace reservation is no longer held: no fixture was created'; end if; end \$fx\$;\n"
+    cat
+    printf '\ncommit;\n'
+  } | psqlq
+}
 cleanup_fixtures() {
   # ONE transaction: the claim mutex first (waited for, bounded; a concurrent claim of this RUN is refused while it is held), then the ownership check, then
   # the termination and the delete. A reservation that is already gone (another run may own this RUN suffix now) raises before any
@@ -301,10 +313,20 @@ untrack "$MX_PID"
 # the refused claim took nothing, and with the mutex free the claim goes through (and ends with its session)
 [ "$(psqlq -c "select $(claim_expr "$MX")")" = "t" ] || fail "a claim was refused with the claim mutex free (a refused claim left its reservation behind)"
 
+# ---- Self-check: the fixture fence ----------------------------------------------------------------------------
+# A fixture setup under a reservation this run does not hold (a wrong backend identity stands in for a lost reservation connection whose
+# RUN another run has taken over) must fail and create nothing, in the same transaction that would have inserted it.
+if NS_BPID=0 fixture >/dev/null 2>&1 <<SQL; then
+insert into public.games (id, title, host_token, game_type, status) values ('FINLU$S', 'fence test', 'tok-finlu$S', 'uno', 'waiting');
+SQL
+  fail "a fixture was created under a reservation this run does not hold"
+fi
+[ "$(psqlq -c "select count(*) from public.games where id = 'FINLU$S'")" = "0" ] || fail "the refused fixture left a row behind"
+
 # ---- Case A: Uno ---------------------------------------------------------------------------------------------
 CASE=A
 ns_held || fail "the run namespace reservation was lost before case ${CASE}"
-psqlq <<SQL
+fixture <<SQL
 insert into public.games (id, title, host_token, game_type, status, uno_series_scoring, uno_series_target)
   values ('FINLU$S', 'lock test U', 'tok-finlu$S', 'uno', 'waiting', true, 1000);
 insert into public.players (id, game_id, name) values ('$P1', 'FINLU$S', 'A'), ('$P2', 'FINLU$S', 'B');
@@ -346,7 +368,7 @@ ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # Session R moves the game on to the next round (a rematch: sessions_played + 1, a new session start) and keeps its transaction
 # open. Session X is an expiry finish that was decided about the PREVIOUS round (it names sessions_played = 1). X must be observed
 # WAITING on R and, once R commits, answer `lost` from the locked games row: the next round is not finished.
-psqlq <<SQL
+fixture <<SQL
 insert into public.games (id, title, host_token, game_type, status, sessions_played, session_started_at)
   values ('FINLB$S', 'lock test B', 'tok-finlb$S', 'uno', 'waiting', 1, '2026-01-01T00:00:00Z');
 insert into public.players (id, game_id, name) values ('$P3', 'FINLB$S', 'A'), ('$P4', 'FINLB$S', 'B');
@@ -383,7 +405,7 @@ ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # F publishes the round and keeps its transaction open. W claims an OLDER session version (the finish bumped it): W must wait,
 # then answer `already_finished` - NOT `lost` for the stale version and NOT a second `finished` - because the locked session is
 # already finished: it re-ranks nothing, rewrites no hand and awards no points.
-psqlq <<SQL
+fixture <<SQL
 insert into public.games (id, title, host_token, game_type, status, uno_series_scoring, uno_series_target)
   values ('FINLC$S', 'lock test C', 'tok-finlc$S', 'uno', 'waiting', true, 1000);
 insert into public.players (id, game_id, name) values ('$P5', 'FINLC$S', 'A'), ('$P6', 'FINLC$S', 'B');
@@ -419,7 +441,7 @@ CASE=D
 ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # F publishes the round and keeps its transaction open (the games and session locks held). M is a move built from the SAME version:
 # it must be observed BLOCKED BY F and, once F commits, answer `lost`: the published hand is not overwritten.
-psqlq <<SQL
+fixture <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('FINLD$S', 'lock test D', 'tok-finld$S', 'uno', 'waiting');
 insert into public.players (id, game_id, name) values ('$P7', 'FINLD$S', 'A'), ('$P8', 'FINLD$S', 'B');
 update public.games set status = 'active' where id = 'FINLD$S';
@@ -454,7 +476,7 @@ ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # M applies a move and keeps its transaction open. F is a finish decided from the version the move REPLACED (an expiry that read the
 # session before the move): it must be observed BLOCKED BY M and, once M commits, answer `lost` from the locked row: nothing is ranked,
 # the move's hand stays and the round is not published.
-psqlq <<SQL
+fixture <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('FINLE$S', 'lock test E', 'tok-finle$S', 'uno', 'waiting');
 insert into public.players (id, game_id, name) values ('$P9', 'FINLE$S', 'A'), ('$P10', 'FINLE$S', 'B');
 update public.games set status = 'active' where id = 'FINLE$S';
@@ -487,7 +509,7 @@ CASE=F
 ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # M1 applies a move and keeps its transaction open. M2 was built from the same version: it must be observed BLOCKED BY M1 and, once M1
 # commits, answer `lost`: exactly one move lands and the second move's hand write never does.
-psqlq <<SQL
+fixture <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('FINLF$S', 'lock test F', 'tok-finlf$S', 'uno', 'waiting');
 insert into public.players (id, game_id, name) values ('$P11', 'FINLF$S', 'A'), ('$P12', 'FINLF$S', 'B');
 update public.games set status = 'active' where id = 'FINLF$S';
@@ -520,7 +542,7 @@ ns_held || fail "the run namespace reservation was lost before case ${CASE}"
 # A ends the game (status finished, the session row untouched and still `playing`) and keeps its transaction open: only the GAMES row is
 # locked. M is a move from the session's current version: it must be observed BLOCKED BY A (the move takes the games lock first) and, once
 # A commits, answer `lost` from the locked status. A move that read the games row without locking it would apply to the ended game.
-psqlq <<SQL
+fixture <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('FINLG$S', 'lock test G', 'tok-finlg$S', 'uno', 'waiting');
 insert into public.players (id, game_id, name) values ('$P13', 'FINLG$S', 'A'), ('$P14', 'FINLG$S', 'B');
 update public.games set status = 'active' where id = 'FINLG$S';
@@ -548,7 +570,7 @@ reap "$W1" "case G first backend"
 # ---- Case H: a move racing a plain session write -------------------------------------------------------------
 CASE=H
 ns_held || fail "the run namespace reservation was lost before case ${CASE}"
-psqlq <<SQL
+fixture <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('FINLH$S', 'lock test H', 'tok-finlh$S', 'uno', 'waiting');
 insert into public.players (id, game_id, name) values ('$P15', 'FINLH$S', 'A'), ('$P16', 'FINLH$S', 'B');
 update public.games set status = 'active' where id = 'FINLH$S';

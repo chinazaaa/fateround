@@ -1976,7 +1976,11 @@ export async function processUnoPlay(
   const isZero = rules.zeroSeven && card.kind === 'number' && card.value === 0 && !wentOut
   // Only enter the swap phase if there's actually another player to swap with — otherwise a
   // no-timer game would hang on the picker. Without a target the 7 just plays as a number.
-  const sevenHasTarget = (session.turn_order ?? []).some((id) => id !== playerId && unoHandCount(hands, id) > 0)
+  // (a departed Team-Up seat whose hand row is still visible is not a target: the delete follows the marker)
+  const sevenLeft = unoLeftPlayerIds(session)
+  const sevenHasTarget = (session.turn_order ?? []).some(
+    (id) => id !== playerId && !sevenLeft.includes(id) && unoHandCount(hands, id) > 0
+  )
   const isSeven = rules.zeroSeven && card.kind === 'number' && card.value === 7 && !wentOut && sevenHasTarget
   let rotatedWrites: { playerId: string; cards: UnoCard[] }[] | null = null
 
@@ -3557,6 +3561,9 @@ export async function processUnoSwap(
   if (((session.eliminated_player_ids as string[] | null) ?? []).includes(targetId)) {
     return { error: 'That player is knocked out' }
   }
+  // A departed Team-Up seat keeps a visible hand until the leave's delete lands: swapping with it would write cards into a row that
+  // is about to vanish (the swapper's old hand would be lost, or the leave's cleanup would delete it).
+  if (unoLeftPlayerIds(session).includes(targetId)) return { error: 'That player has left the game' }
   if (unoHandCount(hands, targetId) === 0) return { error: 'That player has no cards to swap' }
 
   const myCards = handForPlayer(hands, playerId)
@@ -3994,6 +4001,18 @@ async function expireUnoTurnOnce(
     return settle(processUnoChoose(supabase, gameId, currentId, dominantColor(hand), session.updated_at))
   }
 
+  // Colour Roulette is a pending wild, not ordinary play: the top card is a wild with no colour yet, which the playability check
+  // below would accept as a number-card play (and processUnoPlay refuses with 'Resolve the current card first', leaving the turn
+  // overdue forever). No colour yet -> pick one; a colour set -> reveal one card (each expiry reveals one, as each Draw click does).
+  // Both carry the observed version, so the timer cannot act on a replacement turn.
+  if (session.phase === 'color_roulette') {
+    return settle(
+      session.required_color
+        ? processUnoDraw(supabase, gameId, currentId, session.updated_at)
+        : processUnoChoose(supabase, gameId, currentId, dominantColor(hand), session.updated_at)
+    )
+  }
+
   if (session.phase === 'challenge_window') {
     // Auto-accept on timeout — the safe default.
     return settle(processUnoChallenge(supabase, gameId, currentId, false, session.updated_at))
@@ -4001,7 +4020,10 @@ async function expireUnoTurnOnce(
 
   if (session.phase === 'swap_target') {
     // Auto-swap with the first other active player on timeout.
-    const targetId = (session.turn_order ?? []).find((id) => id !== currentId && unoHandCount(hands, id) > 0)
+    const timeoutLeft = unoLeftPlayerIds(session)
+    const targetId = (session.turn_order ?? []).find(
+      (id) => id !== currentId && !timeoutLeft.includes(id) && unoHandCount(hands, id) > 0
+    )
     if (targetId) return settle(processUnoSwap(supabase, gameId, currentId, targetId, session.updated_at))
     // No one to swap with — just resume play.
     const direction = session.direction < 0 ? -1 : 1

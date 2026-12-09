@@ -151,6 +151,23 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
       (patch.phase !== undefined && patch.phase !== sess.phase)
     if (changesTurnOrPhase && ((sess.left_player_ids ?? []) as string[]).includes(nextSeat))
       return { status: 'invalid', reason: 'turn_seat_departed' }
+    // ... nor a seat the RESULTING elimination list knocked out, judged when the turn, the phase or that list changes (a stats-only
+    // call that changes none of them is exempt), like the SQL
+    const resultingEliminated = ((patch.eliminated_player_ids ?? sess.eliminated_player_ids ?? []) as string[]) ?? []
+    if (
+      (changesTurnOrPhase ||
+        JSON.stringify(resultingEliminated) !== JSON.stringify((sess.eliminated_player_ids ?? []) as string[])) &&
+      resultingEliminated.includes(nextSeat)
+    )
+      return { status: 'invalid', reason: 'turn_seat_eliminated' }
+    // a CARDS write never lands on a departed seat or a missing hand row (a stats-only write is exempt), like the SQL
+    for (const w of writes) {
+      if (!('cards' in w)) continue
+      if (((sess.left_player_ids ?? []) as string[]).includes(String(w.player_id)))
+        return { status: 'invalid', reason: 'hand_write_departed' }
+      if (!tables.uno_player_hands.some((r) => r.game_id === sess.game_id && r.player_id === w.player_id))
+        return { status: 'invalid', reason: 'hand_write_missing' }
+    }
     // the spectator check is unconditional (a kept turn included), like the SQL; a stats-only call sends no spectator ids
     if (((args.p_spectator_ids ?? []) as string[]).includes(nextSeat))
       return { status: 'invalid', reason: 'turn_seat_spectator' }
@@ -2883,5 +2900,110 @@ describe('every UNO processor reports a lost claim as skipped, never as success'
     expect(result.error).toBeUndefined()
     expect(result.won).toBe(false)
     expect(t.games[0].status).toBe('active')
+  })
+})
+
+describe('review 6257168109: swaps with a departed seat, an overdue Colour Roulette, the move fake', () => {
+  const swapping = () => {
+    const t = going({ uno_team_mode: true })
+    Object.assign(t.uno_sessions[0], {
+      phase: 'swap_target',
+      last_play_player_id: 'A',
+      // B departed (the marker is recorded before the hand delete): B's hand row is still visible
+      left_player_ids: ['B'],
+    })
+    return t
+  }
+
+  it('a swap with a departed seat that still shows a hand is refused and writes nothing', async () => {
+    const t = swapping()
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    const r = await processUnoSwap(db.supabase, 'G', 'A', 'B')
+    expect(r.error).toBe('That player has left the game')
+    expect(rec.rpcs).toEqual([])
+    expect(t.uno_player_hands[0].cards).toEqual([num('A1', 'red', 5)])
+  })
+
+  it('the timeout swap picks a seated target, never the departed seat ahead of it in the rotation', async () => {
+    const t = swapping()
+    t.uno_sessions[0].turn_deadline_at = '2020-01-01T00:00:00.000Z'
+    const db = makeDb(t)
+    const rec = recordWrites(db)
+    expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({})
+    const move = rec.rpcs.find((c) => c.name === 'apply_uno_move')!
+    const writes = move.args.p_hand_writes as { player_id: string }[]
+    expect(writes.map((w) => w.player_id).sort()).toEqual(['A', 'C'])
+  })
+
+  describe('an overdue Colour Roulette is resolved by the expiry, not refused as ordinary play', () => {
+    const overdue = (extra: Record<string, unknown>) => {
+      const t = going()
+      Object.assign(t.uno_sessions[0], {
+        phase: 'color_roulette',
+        color_roulette_player_id: 'A',
+        color_roulette_reveals: 0,
+        pending_wild: 'wild_color_roulette',
+        top_card: { id: 'wr', color: 'wild', kind: 'wild_color_roulette' },
+        required_color: null,
+        draw_pile: [num('p1', 'green', 1), num('p2', 'blue', 2)],
+        discard_pile: [],
+        last_play_player_id: 'D',
+        turn_deadline_at: '2020-01-01T00:00:00.000Z',
+        ...extra,
+      })
+      return t
+    }
+
+    it('no colour yet: the expiry picks one (it does not play a card onto the wild)', async () => {
+      const t = overdue({})
+      const db = makeDb(t)
+      const rec = recordWrites(db)
+      expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({})
+      expect(t.uno_sessions[0].phase).toBe('color_roulette')
+      expect(t.uno_sessions[0].required_color).toBe('red')
+      expect(t.uno_player_hands[0].cards).toEqual([num('A1', 'red', 5)])
+      expect(
+        rec.rpcs.filter((c) => c.name === 'apply_uno_move' || c.name === 'finish_uno_session').length
+      ).toBeLessThanOrEqual(1)
+    })
+
+    it('a colour set: the expiry reveals one card for the target', async () => {
+      const t = overdue({ required_color: 'blue' })
+      expect(await processUnoExpireTurn(makeDb(t).supabase, 'G')).toEqual({})
+      // the last pile card (blue) matches: the roulette resolves and the target took it
+      expect(t.uno_sessions[0].phase).toBe('playing')
+      expect((t.uno_player_hands[0].cards as unknown[]).length).toBe(2)
+    })
+  })
+
+  describe('the apply_uno_move fake judges the resulting elimination list and cards writes', () => {
+    const call = (t: Tables, args: Record<string, unknown>) =>
+      (makeDb(t).supabase as unknown as { rpc: (n: string, a: unknown) => Promise<{ data: unknown }> }).rpc(
+        'apply_uno_move',
+        { p_game_id: 'G', p_expected_updated_at: t.uno_sessions[0].updated_at, p_spectator_ids: null, ...args }
+      )
+
+    it('hands the turn to a seat the same move eliminates: rejected; a stats-only call is not', async () => {
+      const t = going()
+      const bad = await call(t, {
+        p_session_patch: { current_turn_index: 1, eliminated_player_ids: ['B'] },
+        p_hand_writes: [],
+      })
+      expect(bad.data).toEqual({ status: 'invalid', reason: 'turn_seat_eliminated' })
+      const t2 = going()
+      t2.uno_sessions[0].eliminated_player_ids = ['A']
+      const ok = await call(t2, { p_session_patch: {}, p_hand_writes: [{ player_id: 'B', stats: { x: 1 } }] })
+      expect((ok.data as { status: string }).status).toBe('applied')
+    })
+
+    it('a cards write to a departed seat is rejected, its stats-only write is not', async () => {
+      const t = going()
+      t.uno_sessions[0].left_player_ids = ['B']
+      const bad = await call(t, { p_session_patch: {}, p_hand_writes: [{ player_id: 'B', cards: [] }] })
+      expect(bad.data).toEqual({ status: 'invalid', reason: 'hand_write_departed' })
+      const ok = await call(t, { p_session_patch: {}, p_hand_writes: [{ player_id: 'B', stats: { x: 1 } }] })
+      expect((ok.data as { status: string }).status).toBe('applied')
+    })
   })
 })

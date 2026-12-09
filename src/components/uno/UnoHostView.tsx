@@ -113,11 +113,19 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
     setPlayers(plrsRes.data ?? [])
     // never regress to an older turn than a realtime row that landed while the reads were pending
     const fetched = sessionRes.data as UnoSession | null
-    let handsNow: Awaited<ReturnType<typeof fetchUnoHands>> = handsRes
+    let handsNow: Awaited<ReturnType<typeof fetchUnoHands>> | null = handsRes
     if (isOlderUnoSession(fetched, sessionRef.current)) {
       // The hands read belongs to the OLDER session and a refetch triggered by the newer row may already have applied newer hands:
       // discard this response and read the hands again (after the newer row landed); keep what is on screen if that fails.
-      handsNow = await fetchUnoHands(gameCode, { hostToken, resumeToken: hostResumeTokenRef.current })
+      // The re-read can itself be overtaken by another move (whose own hand refetch may already have applied newer hands): accept
+      // it only when the live session did not move during the request, else read again (bounded); still moving -> keep the screen.
+      handsNow = null
+      for (let attempt = 0; attempt < 3 && !handsNow; attempt += 1) {
+        const seen = sessionRef.current?.updated_at
+        const res = await fetchUnoHands(gameCode, { hostToken, resumeToken: hostResumeTokenRef.current })
+        if (!res) break
+        if (sessionRef.current?.updated_at === seen) handsNow = res
+      }
     } else {
       setSession(fetched)
     }

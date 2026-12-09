@@ -20,7 +20,11 @@ describe('UNO web views discard the hands of a superseded reload', () => {
     it(`${file} re-reads the hands instead of applying the older response`, () => {
       const source = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8')
       const body = source.slice(source.indexOf('isOlderUnoSession(fetched'))
-      expect(body.slice(0, 1500)).toMatch(/handsNow = await fetchUnoHands/)
+      const head = body.slice(0, 2500)
+      // the re-read is bounded and accepted only when the live session did not move during the request (review 6257168109)
+      expect(head).toMatch(/const res = await fetchUnoHands/)
+      expect(head).toMatch(/sessionRef\.current\?\.updated_at === seen\) handsNow = res/)
+      expect(head).toMatch(/attempt < 3/)
       expect(source).not.toMatch(/setHands\((handsData|handsRes)\)/)
     })
   }

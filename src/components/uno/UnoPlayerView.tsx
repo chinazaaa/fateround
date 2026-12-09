@@ -103,9 +103,17 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     // discard this response and read the hands again (after the newer row landed).
     let handsNow = handsData
     if (stale) {
-      handsNow = await fetchUnoHands(gameCode, {
-        resumeToken: getPlayerSession(gameCode)?.resumeToken ?? myResumeTokenRef.current ?? undefined,
-      })
+      // The re-read can itself be overtaken by another move (whose own hand refetch may already have applied newer hands): accept
+      // it only when the live session did not move during the request, else read again (bounded); still moving -> keep the screen.
+      handsNow = null
+      for (let attempt = 0; attempt < 3 && !handsNow; attempt += 1) {
+        const seen = sessionRef.current?.updated_at
+        const res = await fetchUnoHands(gameCode, {
+          resumeToken: getPlayerSession(gameCode)?.resumeToken ?? myResumeTokenRef.current ?? undefined,
+        })
+        if (!res) break
+        if (sessionRef.current?.updated_at === seen) handsNow = res
+      }
     }
     // null = the fetch failed. Leave the previous hands in place rather than clearing them —
     // an empty hand is meaningful state here ("you are out"), so a transport blip must not

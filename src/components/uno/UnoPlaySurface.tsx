@@ -321,7 +321,7 @@ export function UnoPlaySurface({
 
   // 0-7 rule: candidates to swap hands with (other seated players still holding cards).
   const swapTargets = (session.turn_order ?? [])
-    .filter((id) => id !== myPlayerId && (handCounts[id] ?? 0) > 0)
+    .filter((id) => id !== myPlayerId && (handCounts[id] ?? 0) > 0 && !(session.left_player_ids ?? []).includes(id))
     .map((id) => byId.get(id))
     .filter((p): p is Player => !!p)
 

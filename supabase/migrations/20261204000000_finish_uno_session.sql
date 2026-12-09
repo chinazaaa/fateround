@@ -137,6 +137,7 @@ declare
   v_elem jsonb;
   v_winner text;
   v_winner_uuid uuid;
+  v_patch_winner uuid;
   v_points bigint;
   v_totals jsonb;
   v_total bigint;
@@ -307,6 +308,17 @@ begin
     end;
     if not exists (select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = v_winner_uuid) then
       return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
+    end if;
+    -- The award follows the published round winner: a patch that EXPLICITLY sets winner_player_id must name the awarded seat (or a
+    -- seat with no hand row any more: the round winner left after going out and the award went to the next finisher, which is what
+    -- the application sends). An explicit draw (null) awards nobody. An omitted key leaves the winner to the stored row.
+    if p_session_patch ? 'winner_player_id' then
+      v_patch_winner := (jsonb_populate_record(v_session, p_session_patch)).winner_player_id;
+      if v_patch_winner is null
+         or (v_patch_winner <> v_winner_uuid
+             and exists (select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = v_patch_winner)) then
+        return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
+      end if;
     end if;
   end if;
 
@@ -580,6 +592,32 @@ begin
   end loop;
   if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_hand_writes) e) <> jsonb_array_length(p_hand_writes) then
     return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_duplicate');
+  end if;
+  if p_spectator_ids is not null
+     and (array_ndims(p_spectator_ids) > 1
+          or (select count(distinct sid) from unnest(p_spectator_ids) sid) <> cardinality(p_spectator_ids)
+          or exists (select 1 from unnest(p_spectator_ids) sid where sid is null)) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'spectators');
+  end if;
+  -- A CARDS write must land on a seat that can still hold them: not a departed seat (a Team-Up leave records the departure before it
+  -- deletes the hand, so a swap with that seat would write the mover's old cards into a row that is about to vanish, or the leave's
+  -- cleanup would delete the cards just handed over), and a row that still exists (the rows are locked here, so a delete cannot slip
+  -- in before the write: an UPDATE of zero rows would report success with only half of an exchange written). A stats-only write is
+  -- unaffected: it never moves cards, and a departed penalty setter's counters are still credited.
+  if exists (
+    select 1 from jsonb_array_elements(p_hand_writes) e
+     where e ? 'cards' and coalesce(v_next.left_player_ids, '[]'::jsonb) ? (((e->>'player_id')::uuid)::text)
+  ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_departed');
+  end if;
+  if (select count(*) from (
+        select 1 from public.uno_player_hands h
+         where h.game_id = v_id
+           and h.player_id in (select (e->>'player_id')::uuid from jsonb_array_elements(p_hand_writes) e where e ? 'cards')
+         for update
+      ) locked)
+     <> (select count(*) from jsonb_array_elements(p_hand_writes) e where e ? 'cards') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_missing');
   end if;
   if p_spectator_ids is not null
      and (array_ndims(p_spectator_ids) > 1

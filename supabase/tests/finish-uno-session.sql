@@ -599,10 +599,11 @@ begin
   perform pg_temp.assert_eq('6am null spectator', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[null]::uuid[])->>'status', 'invalid');
   perform pg_temp.assert_eq('6am malformed: nothing written', pg_temp.hand('GUF', 15, 1), '[{"id":"z"}]'::jsonb);
   perform pg_temp.assert_eq('6am malformed: the version did not advance', (pg_temp.sess('GUF')).updated_at::text, current_setting('t.guf_version'));
-  -- a hand write for a player who left is ignored, not rejected
-  perform pg_temp.assert_eq('6am departed player ignored', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb,
-    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'cards', '[]'::jsonb)))->>'status', 'applied');
-  perform pg_temp.assert_eq('6am departed player: the other game''s hand is untouched', pg_temp.hand('GUC', 11, 1), '[{"id":"a1"}]'::jsonb);
+  -- a CARDS write for a player with no hand row in THIS game (pid(111) still exists in GUC: a player of another game) is `invalid`,
+  -- and nothing lands (a zero-row update would otherwise report success with half of an exchange written)
+  perform pg_temp.assert_eq('6am foreign player cards write', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'cards', '[]'::jsonb)))->>'reason', 'hand_write_missing');
+  perform pg_temp.assert_eq('6am foreign player: the other game''s hand is untouched', pg_temp.hand('GUC', 11, 1), '[{"id":"a1"}]'::jsonb);
   -- a patch value that cannot be converted is `invalid`, not a raised error; valid uuids and empty patches stay accepted
   perform pg_temp.assert_eq('6am bad patch value', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{"winner_player_id":"not-a-uuid"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6am valid uuid patch value', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, jsonb_build_object('winner_player_id', pg_temp.pid(151)), '[]'::jsonb)->>'status', 'applied');
@@ -721,8 +722,13 @@ begin
   update public.uno_player_hands set cards = '[{"id":"b1"}]'::jsonb where game_id = 'GXP1' and player_id = pg_temp.pid(962);
   perform pg_temp.assert_eq('6ap a phase change while the turn seat is handless', public.apply_uno_move('GXP1', (pg_temp.sess('GXP1')).updated_at,
     '{"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'reason', 'turn_seat_without_hand');
-  -- a write that touches the on-turn seat's cards is judged on the resulting hand (here: still empty)
+  -- a write that touches the on-turn seat's cards is judged on the resulting hand (here: still empty); the seat's hand ROW is gone, so
+  -- the cards write is refused before that (a cards write needs a row to land on, see 6bn)
   perform pg_temp.assert_eq('6ap an empty on-turn hand written', public.apply_uno_move('GXP1', (pg_temp.sess('GXP1')).updated_at,
+    '{"status_message":"x"}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(961), 'cards', '[]'::jsonb)))->>'reason', 'hand_write_missing');
+  -- with the row present and emptied, the resulting-hand rule still judges it
+  insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GXP1', pg_temp.pid(961), '[]'::jsonb, 0);
+  perform pg_temp.assert_eq('6ap an empty on-turn hand written (row present)', public.apply_uno_move('GXP1', (pg_temp.sess('GXP1')).updated_at,
     '{"status_message":"x"}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(961), 'cards', '[]'::jsonb)))->>'reason', 'turn_seat_without_hand');
 end $$;
 
@@ -1144,6 +1150,77 @@ begin
   perform pg_temp.assert_eq('6bd finish same-game ref', public.finish_uno_session('GXN1', (pg_temp.sess('GXN1')).updated_at,
     jsonb_build_object('uno_pending_player', pg_temp.pid(823)), '[]'::jsonb)->>'status', 'finished');
   perform pg_temp.assert_eq('6bd finish explicit null', public.finish_uno_session('GXN2', v_b, '{"wd4_player_id":null}'::jsonb, '[]'::jsonb)->>'status', 'finished');
+end $$;
+
+-- 6bn. CodeRabbit 6257168109. (a) A CARDS write never lands on a departed seat (a Team-Up leave records the departure before it deletes
+-- the hand: a swap would write the mover's cards into a row about to vanish) nor on a missing row (absent entirely, not merely in another
+-- game); a seat that has not left is unaffected. A STATS-ONLY write is still accepted for a departed seat and for a player whose hand
+-- row is gone (a penalty setter's counters ride a forced draw), and the draw's own required hand write lands.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXT1', 25, false);
+  v_out jsonb;
+  v_cards jsonb := '[{"id":"s1"}]'::jsonb;
+begin
+  update public.uno_sessions set left_player_ids = jsonb_build_array(pg_temp.pid(252)::text) where game_id = 'GXT1';
+  v_v := (pg_temp.sess('GXT1')).updated_at;
+  -- a swap of seats 1 and 2 where seat 2 has departed (its hand row is still there)
+  v_out := public.apply_uno_move('GXT1', v_v, '{}'::jsonb, jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(251), 'cards', '[{"id":"b1"}]'::jsonb),
+    jsonb_build_object('player_id', pg_temp.pid(252), 'cards', '[{"id":"a1"}]'::jsonb)));
+  perform pg_temp.assert_eq('6bn cards write to a departed seat', v_out->>'reason', 'hand_write_departed');
+  perform pg_temp.assert_eq('6bn departed: the mover keeps its cards', pg_temp.hand('GXT1', 25, 1), '[{"id":"a1"}]'::jsonb);
+  perform pg_temp.assert_eq('6bn departed: nothing written', (pg_temp.sess('GXT1')).updated_at = v_v, true);
+  -- the departed seat's hand row is gone (the leave's delete landed): an absent player, distinct from another game's player
+  delete from public.uno_player_hands where game_id = 'GXT1' and player_id = pg_temp.pid(253);
+  v_out := public.apply_uno_move('GXT1', v_v, '{}'::jsonb, jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(251), 'cards', '[{"id":"c1"}]'::jsonb),
+    jsonb_build_object('player_id', pg_temp.pid(253), 'cards', '[{"id":"a1"}]'::jsonb)));
+  perform pg_temp.assert_eq('6bn cards write to an absent hand row', v_out->>'reason', 'hand_write_missing');
+  perform pg_temp.assert_eq('6bn absent: the mover keeps its cards (no half exchange)', pg_temp.hand('GXT1', 25, 1), '[{"id":"a1"}]'::jsonb);
+  -- stats-only writes for the departed seat and for the deleted player are fine, and the forced draw's hand write lands
+  v_out := public.apply_uno_move('GXT1', v_v, '{"current_turn_index":0}'::jsonb, jsonb_build_array(
+    jsonb_build_object('player_id', pg_temp.pid(251), 'cards', v_cards),
+    jsonb_build_object('player_id', pg_temp.pid(252), 'stats', '{"k":1}'::jsonb),
+    jsonb_build_object('player_id', pg_temp.pid(253), 'stats', '{"k":2}'::jsonb)), null, false, true);
+  perform pg_temp.assert_eq('6bn stats-only writes for a departed seat and a deleted player', v_out->>'status', 'applied');
+  perform pg_temp.assert_eq('6bn the draw''s required hand write landed', pg_temp.hand('GXT1', 25, 1), v_cards);
+  perform pg_temp.assert_eq('6bn the departed seat''s counters were credited',
+    (select stats from public.uno_player_hands where game_id = 'GXT1' and player_id = pg_temp.pid(252)), '{"k":1}'::jsonb);
+  -- a seat that has not left takes a cards write
+  perform pg_temp.assert_eq('6bn a seated seat', public.apply_uno_move('GXT1', (pg_temp.sess('GXT1')).updated_at, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(251), 'cards', '[{"id":"q"}]'::jsonb)))->>'status', 'applied');
+end $$;
+
+-- 6bn (b). The series award follows the round winner: an EXPLICIT winner_player_id that differs from the awarded seat is `series`
+-- (nothing written, nothing credited); an explicit draw (null) awards nobody; a matching winner, an omitted winner and the heir case
+-- (the round winner has no hand row any more, the award went to the next finisher) stay valid.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXT2', 26, true);
+  v_out jsonb;
+  v_before text;
+  v_a uuid := pg_temp.pid(261);
+  v_b uuid := pg_temp.pid(262);
+begin
+  v_before := (pg_temp.sess('GXT2'))::text;
+  v_out := public.finish_uno_session('GXT2', v_v, jsonb_build_object('winner_player_id', v_a), '[]'::jsonb, jsonb_build_object('winner_id', v_b, 'points', 30));
+  perform pg_temp.assert_eq('6bn mismatched winner', v_out->>'reason', 'series');
+  v_out := public.finish_uno_session('GXT2', v_v, '{"winner_player_id":null}'::jsonb, '[]'::jsonb, jsonb_build_object('winner_id', v_b, 'points', 30));
+  perform pg_temp.assert_eq('6bn explicit draw with an award', v_out->>'reason', 'series');
+  perform pg_temp.assert_eq('6bn refusals wrote nothing', ((pg_temp.sess('GXT2'))::text = v_before, (pg_temp.g('GXT2')).uno_series_scores)::text, '(t,{})');
+  -- the heir case: the round winner (seat 3) lost its hand row after going out, the award goes to seat 2
+  delete from public.uno_player_hands where game_id = 'GXT2' and player_id = pg_temp.pid(263);
+  v_out := public.finish_uno_session('GXT2', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(263)), '[]'::jsonb, jsonb_build_object('winner_id', v_b, 'points', 30));
+  perform pg_temp.assert_eq('6bn heir case', v_out->>'status', 'finished');
+  perform pg_temp.assert_eq('6bn heir credited', (pg_temp.g('GXT2')).uno_series_scores, jsonb_build_object(v_b::text, 30));
+  -- matching winner, and an omitted winner
+  v_v := pg_temp.mk('GXT3', 27, true);
+  perform pg_temp.assert_eq('6bn matching winner', public.finish_uno_session('GXT3', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(271)), '[]'::jsonb,
+    jsonb_build_object('winner_id', pg_temp.pid(271), 'points', 30))->>'status', 'finished');
+  v_v := pg_temp.mk('GXT4', 28, true);
+  perform pg_temp.assert_eq('6bn omitted winner', public.finish_uno_session('GXT4', v_v, '{}'::jsonb, '[]'::jsonb,
+    jsonb_build_object('winner_id', pg_temp.pid(281), 'points', 30))->>'status', 'finished');
 end $$;
 
 rollback;

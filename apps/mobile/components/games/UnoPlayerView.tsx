@@ -145,10 +145,18 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       if (stale) {
         // The hands read belongs to the OLDER session, and a hand refetch triggered by the newer row may already have applied newer
         // hands: this response must not overwrite them. Discard it and read the hands again (after the newer row landed).
-        const fresh = await postUnoHands(code, {
-          resumeToken: session?.resumeToken ?? myResumeTokenRef.current ?? undefined,
-        }).catch(() => null)
-        if (!fresh) return { state: sessionData, ok: true } // keep the hands on screen rather than regress them
+        // The re-read can itself be overtaken (another move lands, and its own hand refetch may apply newer hands before this
+        // response returns): accept it only when the live session did not move during the request, else read again (bounded).
+        let fresh: Awaited<ReturnType<typeof postUnoHands>> | null = null
+        for (let attempt = 0; attempt < 3 && !fresh; attempt += 1) {
+          const seen = sessionRef.current?.updated_at
+          const res = await postUnoHands(code, {
+            resumeToken: session?.resumeToken ?? myResumeTokenRef.current ?? undefined,
+          }).catch(() => null)
+          if (!res) return { state: sessionData, ok: true } // keep the hands on screen rather than regress them
+          if (sessionRef.current?.updated_at === seen) fresh = res
+        }
+        if (!fresh) return { state: sessionRef.current, ok: true } // still moving: the newer row's own hand updates stand
         nextHands = fresh.hands ?? []
       }
       setHands(nextHands)
@@ -660,7 +668,11 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const drawReshuffles = drawDepleted && (session.discard_count ?? 0) > 0
 
   const swapTargets = orderedPlayers.filter(
-    (p) => p.id !== bootstrap.myPlayerId && (handCounts[p.id] ?? 0) > 0 && (session.turn_order ?? []).includes(p.id)
+    (p) =>
+      p.id !== bootstrap.myPlayerId &&
+      (handCounts[p.id] ?? 0) > 0 &&
+      (session.turn_order ?? []).includes(p.id) &&
+      !(session.left_player_ids ?? []).includes(p.id)
   )
 
   return (
