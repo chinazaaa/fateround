@@ -154,6 +154,8 @@ let beforeSeatDelete: (() => void) | null = null
 let beforeEverySeatDelete: (() => void) | null = null
 /** Runs once, just BEFORE end_game_if_host_alone is evaluated (a stalled leave: the world moves on meanwhile). */
 let beforeEndCheck: (() => void) | null = null
+/** Runs after the end check committed its finish and before the route reads the game again (a Play Again and a new finish land in between). */
+let afterEndAnswer: (() => void) | null = null
 /** Every games update the route attempted: its patch and how many rows it matched. */
 let gameUpdateLog: Array<{ patch: Row; matched: number }> = []
 /** Every rounds update the route attempted. */
@@ -336,6 +338,8 @@ let settleResults: Array<Record<string, unknown>> = []
 let failFinishRounds = false
 /** Only the Two Truths reveal write (a rounds update that folds `ttl_metadata`) fails: the round status update still lands. */
 let failTtlMetadataUpdate = false
+/** The finish timestamp the guarded removal reports for a finished game (default: the row's own): lets a test report finish A while the row holds finish B. */
+let reportedFinishedAt: string | null = null
 /** The next N reads of the games table that select exactly these columns fail (the game cannot be read). */
 let failGamesReads: { cols: string; count: number } | null = null
 /** Every settle_host_leave call: its arguments and whether the leaver's seat row existed when it ran. */
@@ -534,7 +538,7 @@ async function rpc(name: string, args: Record<string, unknown>) {
             // (the finish's identity, read under the lock, travels with the refusal)
             data: {
               status: 'game_finished',
-              finished_at: g.finished_at ?? FINISHED_AT,
+              finished_at: reportedFinishedAt ?? g.finished_at ?? FINISHED_AT,
               result_reason: g.result_reason ?? null,
               generation_matches:
                 g.sessions_played === ((a as { p_sessions_played?: number | null }).p_sessions_played ?? null),
@@ -547,13 +551,13 @@ async function rpc(name: string, args: Record<string, unknown>) {
       return { data: { status: 'session_changed' }, error: null }
     }
     // The locked row decides who the host IS: an ordinary (non-host-leave) removal of the CURRENT host seat is refused (the SQL
-    // answers session_changed and deletes nothing), however the seat became the host's after the caller read the game.
+    // answers host_changed and deletes nothing), however the seat became the host's after the caller read the game.
     if (
       !(a as { p_host_leave?: boolean }).p_host_leave &&
       g.host_player_id === a.p_player_id &&
       (g.status === 'waiting' || g.status === 'active')
     ) {
-      return { data: { status: 'session_changed' }, error: null }
+      return { data: { status: 'host_changed' }, error: null }
     }
     // The host leaving ALONE: finished under the lock that would delete the seat; the seat is kept.
     if (
@@ -650,6 +654,9 @@ async function rpc(name: string, args: Record<string, unknown>) {
     endArgs.push(args as Record<string, unknown>)
     const answer = endModel(args as Parameters<typeof endModel>[0])
     endCalls.push(answer)
+    const afterEnd = afterEndAnswer
+    afterEndAnswer = null
+    afterEnd?.()
     if (endCommitThenLose > 0) {
       // The finish COMMITTED; only the response is lost.
       endCommitThenLose--
@@ -751,6 +758,8 @@ beforeEach(() => {
   failPlayerDelete = false
   afterPlayerDelete = null
   beforeEndCheck = null
+  afterEndAnswer = null
+  reportedFinishedAt = null
   beforeSeatDelete = null
   beforeEverySeatDelete = null
   afterFirstGamesRead = null
@@ -1224,6 +1233,10 @@ describe('DELETE /api/players: the handoff commits WITH the guarded seat deletio
       })
     )
     expect(res.status).toBe(409)
+    // No generation changed: the answer says the host changed, not that the game was reset.
+    const message = ((await res.json()) as { error: string }).error
+    expect(message).toMatch(/became the host/i)
+    expect(message).not.toMatch(/reset/i)
     expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
   })
 
@@ -2555,6 +2568,46 @@ describe('DELETE /api/players: a Two Truths reveal that fails AFTER its round cl
     }
   })
 
+  it('a finish ANOTHER leave committed (this leave only observes it) keeps its Two Truths reveal retryable: a failed reveal is not a success', async () => {
+    setup('two_truths')
+    seedTwoTruthsRound()
+    beforeSeatDelete = () =>
+      Object.assign(tables.games[0], { status: 'finished', result_reason: 'host_ended', finished_at: FINISHED_AT })
+    failTtlMetadataUpdate = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { error: string }).error).toMatch(/try again/i)
+      expect(bookkeeping.calls).toEqual([])
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      failTtlMetadataUpdate = false
+      const done = await leave()
+      expect(done.status).toBe(200)
+      expect(published().lie_index).toBe(2)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('the observed finish is bound to its identity: a replay that finished since (another finish) is not revealed or wiped', async () => {
+    setup('two_truths')
+    seedTwoTruthsRound()
+    // The removal reports finish A while the row now holds a later finish B (a Play Again opened and ended in between).
+    reportedFinishedAt = FINISHED_AT
+    beforeSeatDelete = () =>
+      Object.assign(tables.games[0], {
+        status: 'finished',
+        result_reason: 'host_ended',
+        finished_at: '2026-06-06T06:06:06.000Z',
+      })
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.rounds[0].status).toBe('active')
+    expect(published().lie_index).toBeUndefined()
+    expect(bookkeeping.calls).toEqual([])
+  })
+
   it('control: the same race with a reveal that works is a retained success', async () => {
     setup('two_truths')
     seedTwoTruthsRound()
@@ -2618,20 +2671,26 @@ describe('DELETE /api/players: bookkeeping after a host-left finish needs a veri
     expect(res.status).toBe(200)
     expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
   })
-  it('a finish that is confirmed to be a different one is skipped without an error log (control)', async () => {
+  it('a finish that is confirmed to be a different one is skipped without an error log or a bookkeeping call', async () => {
     hostOnly('trivia')
-    afterFirstGamesRead = null
-    beforeEndCheck = null
+    // The end check answers finish A; before the route verifies it the room has been reopened and finished again (finish B).
+    afterEndAnswer = () => Object.assign(tables.games[0], { finished_at: '2026-06-06T06:06:06.000Z' })
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
-      // The Play Again that reopened the room finishes it again before the bookkeeping runs.
-      afterPlayerDelete = null
       const res = await leave()
       expect(res.status).toBe(200)
+      expect(endCalls[0]).toMatchObject({ status: 'finished', finished_at: FINISHED_AT })
+      expect(bookkeeping.calls).toEqual([])
+      expect(log).not.toHaveBeenCalled()
     } finally {
       log.mockRestore()
     }
-    expect(bookkeeping.calls).toHaveLength(1)
+  })
+  it('control: the matching finish runs its bookkeeping exactly once', async () => {
+    hostOnly('trivia')
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
   })
 })
 

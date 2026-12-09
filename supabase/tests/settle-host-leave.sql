@@ -467,7 +467,9 @@ select pg_temp.assert_eq('17 it deletes exactly the locked rows that no seat ref
 select pg_temp.remk('STU', 'active');
 update public.games set host_player_id = pg_temp.late('STU') where id = 'STU';
 delete from public.players where id = pg_temp.early('STU');
-select pg_temp.assert_eq('M the removal-path finish when asked: host_ended', public.remove_player_if_game_open('STU', pg_temp.late('STU'), p_host_leave => true, p_sessions_played => (pg_temp.g('STU')).sessions_played, p_track_bookkeeping => true)->>'status', 'host_ended');
+create temp table stu_first as select public.remove_player_if_game_open('STU', pg_temp.late('STU'), p_host_leave => true, p_sessions_played => (pg_temp.g('STU')).sessions_played, p_track_bookkeeping => true) as r;
+select pg_temp.assert_eq('M the removal-path finish when asked: host_ended', (select r->>'status' from stu_first), 'host_ended');
+select pg_temp.assert_eq('M ...and the first response carries the finish timestamp (the route runs the finish work from it)', (select (r->>'finished_at')::timestamptz from stu_first), (select finished_at from public.games where id = 'STU' and finished_at is not null));
 select pg_temp.assert_eq('M ...records the marker bound to its finished_at', ((pg_temp.g('STU')).finish_bookkeeping->>'finished_at')::timestamptz, (pg_temp.g('STU')).finished_at);
 select pg_temp.assert_eq('M ...with no attempt made yet', (pg_temp.g('STU')).finish_bookkeeping->>'attempts', '0');
 update public.games set finish_bookkeeping = jsonb_set(finish_bookkeeping, '{attempts}', '2') where id = 'STU';
@@ -538,7 +540,7 @@ select pg_temp.assert_eq('10 nobody eligible left: the nomination is simply empt
 -- 0. A plain (non-host-leave) removal of the locked CURRENT host seat is refused by the database, never deleted without a handoff.
 select pg_temp.remk('STY', 'active');
 update public.games set host_player_id = pg_temp.late('STY') where id = 'STY';
-select pg_temp.assert_eq('0 generic plain removal of the current host seat: refused', public.remove_player_if_game_open('STY', pg_temp.late('STY'))->>'status', 'session_changed');
+select pg_temp.assert_eq('0 generic plain removal of the current host seat: refused', public.remove_player_if_game_open('STY', pg_temp.late('STY'))->>'status', 'host_changed');
 select pg_temp.assert_eq('0 ...the seat stays', (select count(*) from public.players where id = pg_temp.late('STY')), 1::bigint);
 
 -- 13. A lobby host (a WAITING game) with a successor hands over in the SAME transaction as the seat deletion.

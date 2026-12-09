@@ -557,7 +557,8 @@ begin
   -- The locked row decides who the host IS: a plain (non-host-leave) removal of the CURRENT host seat (a handoff committed after
   -- the caller read the game) would delete it with no successor written, so it is refused and the caller retries as a host leave.
   if not p_host_leave and v_game.host_player_id = p_player_id and v_game.status in ('waiting', 'active') then
-    return jsonb_build_object('status', 'session_changed');
+    -- Its own status: no generation changed (a claim or a transfer made the leaver the host), so "the game was reset" would be untrue.
+    return jsonb_build_object('status', 'host_changed');
   end if;
   if p_host_leave and v_game.status in ('waiting', 'active') and v_game.host_player_id = p_player_id
      and v_game.sessions_played is not distinct from p_sessions_played

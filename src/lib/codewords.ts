@@ -721,10 +721,18 @@ export async function removePlayerIfGameOpen(
   error: string | null
   gameFinished: boolean
   hostEnded?: { finishedAt: string }
+  /**
+   * A host leave that found the game ALREADY finished by a host-left finish of ITS OWN generation (another leave committed it; the seat
+   * stays): the finish this request only OBSERVED, never committed. Its bookkeeping is not re-run; only the repeatable, finish-bound
+   * Two Truths reveal is, so a reveal that failed for the committing request is retried by this leave of the kept seat.
+   */
+  observedFinish?: { finishedAt: string }
   /** Refused before any write: the seat's participant cannot be told from another one of the same name. */
   participantAmbiguous?: true
   /** Refused before any write: the seat was renamed after the caller read its name (a definite, repeatable refusal, not a storage failure). */
   seatRenamed?: true
+  /** An ordinary leave of a seat that is the host's NOW (a claim or a transfer committed after the caller read the game): nothing was removed; retry as a host leave. */
+  hostChanged?: true
   /** A host leave of another generation (a Play Again installed a new one): nothing was changed, retry against the current one. */
   sessionChanged?: true
   /** The host handoff COMMITTED with the seat deletion (the same transaction): the caller must not settle it again. */
@@ -746,6 +754,7 @@ export async function removePlayerIfGameOpen(
   const answer = data as {
     status?: string
     finished_at?: string
+    result_reason?: string
     generation_matches?: boolean
     handoff_settled?: boolean
   } | null
@@ -761,6 +770,7 @@ export async function removePlayerIfGameOpen(
   // The seat was renamed after the caller read its name: nothing was deleted; the leave can simply be repeated.
   if (status === 'seat_renamed') return { error: SEAT_RENAMED_MESSAGE, gameFinished: false, seatRenamed: true }
   if (status === 'session_changed') return { error: null, gameFinished: false, sessionChanged: true }
+  if (status === 'host_changed') return { error: null, gameFinished: false, hostChanged: true }
   // A host leave whose generation is not the one the finished game belongs to (a Play Again opened and finished another since): the
   // finish is another session's, so nothing of it is retained or cleaned by this stale leave (it would unsubscribe the seat from the
   // new game): the caller retries against the current one.
@@ -773,6 +783,13 @@ export async function removePlayerIfGameOpen(
     gameFinished: status === 'game_finished' || status === 'host_ended',
     ...(status === 'deleted' && answer?.handoff_settled === true ? { handoffSettled: true as const } : {}),
     ...(status === 'host_ended' && answer?.finished_at ? { hostEnded: { finishedAt: answer.finished_at } } : {}),
+    ...(status === 'game_finished' &&
+    hostLeave &&
+    answer?.generation_matches === true &&
+    answer?.result_reason === 'host_ended' &&
+    answer?.finished_at
+      ? { observedFinish: { finishedAt: answer.finished_at } }
+      : {}),
   }
 }
 
@@ -791,8 +808,11 @@ export async function removeCodewordsPlayer(
   error: string | null
   gameFinished: boolean
   hostEnded?: { finishedAt: string }
-  /** The leave was refused as stale (another generation / the host changed): nothing was removed. */
+  observedFinish?: { finishedAt: string }
+  /** The leave was refused as stale (another generation): nothing was removed. */
   sessionChanged?: true
+  /** The seat became the host's after the caller read the game: nothing was removed. */
+  hostChanged?: true
   handoffSettled?: true
 }> {
   return removePlayerIfGameOpen(supabase, gameId, playerId, undefined, hostLeave)

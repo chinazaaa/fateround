@@ -2341,6 +2341,8 @@ const TWO_TRUTHS_REVEAL_FAILED_MESSAGE =
 const CODEWORDS_ENDED_REMOVAL_MESSAGE =
   'The round has ended and your seat was kept. Repeating the leave will not work; reload to see the result.'
 const STALE_LEAVE_MESSAGE = 'The game was reset while you were leaving — try again'
+// The seat became the host's (a claim or a transfer committed) after this leave read the game: nothing was removed, and the repeat leaves as the host.
+const HOST_CHANGED_LEAVE_MESSAGE = 'You became the host while you were leaving, so nothing was changed — try again'
 // A removal made with the HOST TOKEN carries no host-leave handoff (that is built only for a leave from the host's own seat), so the
 // database refuses it when the locked game row says the target IS the host's seat (a plain delete would leave the room without a host
 // or nominee). That is a definite, repeatable refusal, not a stale session: the host leaves from their own seat, which hands the room over.
@@ -2607,17 +2609,20 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       .maybeSingle()
     const removedTeam = (roleRow?.team as 'red' | 'blue' | undefined) ?? null
 
-    const { error, gameFinished, hostEnded, sessionChanged, handoffSettled } = await removeCodewordsPlayer(
+    const { error, gameFinished, hostEnded, sessionChanged, hostChanged, handoffSettled } = await removeCodewordsPlayer(
       getSupabaseAdmin(),
       id,
       playerId,
       ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: false } : undefined
     )
     // The game moved to another generation (or the host changed) after this leave captured it: nothing was removed.
-    if (sessionChanged) {
+    if (sessionChanged || hostChanged) {
       ctx.handoff = null
       if (hostToken) return NextResponse.json({ error: HOST_SEAT_VIA_TOKEN_MESSAGE }, { status: 400 })
-      return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
+      return NextResponse.json(
+        { error: hostChanged ? HOST_CHANGED_LEAVE_MESSAGE : STALE_LEAVE_MESSAGE },
+        { status: 409 }
+      )
     }
     // The handoff committed in the transaction that deleted the seat: settling it again would only add a way to fail.
     if (handoffSettled) ctx.handoff = null
@@ -2791,10 +2796,13 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
         ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: false } : undefined
       )
   // The game moved to another generation (a Play Again) after this leave captured it: nothing was changed.
-  if (removal.sessionChanged) {
+  if (removal.sessionChanged || removal.hostChanged) {
     ctx.handoff = null
     if (hostToken) return NextResponse.json({ error: HOST_SEAT_VIA_TOKEN_MESSAGE }, { status: 400 })
-    return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
+    return NextResponse.json(
+      { error: removal.hostChanged ? HOST_CHANGED_LEAVE_MESSAGE : STALE_LEAVE_MESSAGE },
+      { status: 409 }
+    )
   }
   // The seat was renamed while it was being removed: a definite refusal, decided before any write, so no read-back is needed
   // (and one that fails must not turn it into an unknown outcome). A new request reads the new name.
@@ -2809,6 +2817,13 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     // Two Truths reveal then failed, the leave button would drop the credential on a success answer and nothing would retry the
     // reveal: answer the repeatable failure (a repeat leave of the kept seat re-runs the idempotent reveal).
     if (revealFailed) return NextResponse.json({ error: TWO_TRUTHS_REVEAL_FAILED_MESSAGE }, { status: 500 })
+  }
+  // A finish another leave committed (same generation) that this leave only observed under the lock: its bookkeeping is not ours, but a
+  // Two Truths reveal that failed for the committing request is retried here, bound to the finish the database named.
+  if (removal.observedFinish && ctx.handoff && isTwoTruthsGame(gameType)) {
+    if (await cleanupHostEndedFinish(ctx.handoff, removal.observedFinish.finishedAt)) {
+      return NextResponse.json({ error: TWO_TRUTHS_REVEAL_FAILED_MESSAGE }, { status: 500 })
+    }
   }
   let seat: 'deleted' | 'retained' | 'unknown' = 'deleted'
   let seatRekeyed = false
