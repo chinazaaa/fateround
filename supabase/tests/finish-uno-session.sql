@@ -1096,14 +1096,54 @@ begin
   v_v := (pg_temp.sess('GXC4')).updated_at;
   v_out := public.apply_uno_move('GXC4', v_v, '{"current_turn_index":1}'::jsonb, '[]'::jsonb);
   perform pg_temp.assert_eq('6bc handoff to a stored spectator', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/turn_seat_spectator');
-  perform pg_temp.assert_eq('6bc phase change onto a stored spectator seat', public.apply_uno_move('GXC4', v_v,
-    '{"current_turn_index":1,"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'reason', 'turn_seat_spectator');
-  perform pg_temp.assert_eq('6bc refusals wrote nothing (2)', (pg_temp.sess('GXC4')).updated_at = v_v, true);
+  perform pg_temp.assert_eq('6bc refusal wrote nothing (2)', (pg_temp.sess('GXC4')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6bc handoff to a seat that plays', public.apply_uno_move('GXC4', v_v, '{"current_turn_index":2}'::jsonb, '[]'::jsonb)->>'status', 'applied');
-  -- the turn already sits on the spectator seat: a stats-only call that keeps turn and phase is still applied
+  -- the turn already sits on the stored spectator seat: a PHASE-only move (the index is untouched, so only the phase guard can refuse it)
   update public.uno_sessions set current_turn_index = 1 where game_id = 'GXC4';
+  v_v := (pg_temp.sess('GXC4')).updated_at;
+  v_out := public.apply_uno_move('GXC4', v_v, '{"phase":"choose_color"}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('6bc phase-only change on a stored spectator seat', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/turn_seat_spectator');
+  perform pg_temp.assert_eq('6bc phase-only refusal wrote nothing', ((pg_temp.sess('GXC4')).updated_at = v_v, (pg_temp.sess('GXC4')).phase)::text, '(t,playing)');
+  -- ... and a stats-only call that keeps turn and phase is still applied
   perform pg_temp.assert_eq('6bc stats-only call keeps the turn', public.apply_uno_move('GXC4', (pg_temp.sess('GXC4')).updated_at, '{}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(812), 'stats', '{"k":1}'::jsonb)))->>'status', 'applied');
+end $$;
+
+-- 6bd. CodeRabbit 6252908195: uno_pending_player / wd4_player_id naming a well-formed uuid that is no player, or a player of ANOTHER game,
+-- are `invalid/player_ref` in BOTH functions (never the foreign-key violation raised from the session update), checked before anything
+-- is written; an omitted key, an explicit null and a player of this game stay valid.
+do $$
+declare
+  v_a timestamptz := pg_temp.mk('GXN1', 82, false);
+  v_b timestamptz := pg_temp.mk('GXN2', 83, false);
+  v_f text;
+  v_ghost text := '00000000-0000-0000-0000-0000000000ee';
+  v_out jsonb;
+begin
+  foreach v_f in array array['uno_pending_player', 'wd4_player_id'] loop
+    v_out := public.apply_uno_move('GXN1', v_a, jsonb_build_object(v_f, v_ghost), '[]'::jsonb);
+    perform pg_temp.assert_eq('6bd move ' || v_f || ' nonexistent', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/player_ref');
+    v_out := public.apply_uno_move('GXN1', v_a, jsonb_build_object(v_f, pg_temp.pid(831)), '[]'::jsonb);
+    perform pg_temp.assert_eq('6bd move ' || v_f || ' other game', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/player_ref');
+    v_out := public.finish_uno_session('GXN1', v_a, jsonb_build_object(v_f, v_ghost), '[]'::jsonb);
+    perform pg_temp.assert_eq('6bd finish ' || v_f || ' nonexistent', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/player_ref');
+    v_out := public.finish_uno_session('GXN1', v_a, jsonb_build_object(v_f, pg_temp.pid(831)), '[]'::jsonb);
+    perform pg_temp.assert_eq('6bd finish ' || v_f || ' other game', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/player_ref');
+  end loop;
+  perform pg_temp.assert_eq('6bd refusals wrote nothing', ((pg_temp.sess('GXN1')).updated_at = v_a, (pg_temp.g('GXN1')).status)::text, '(t,active)');
+  -- valid: same-game reference, explicit null, omitted key
+  perform pg_temp.assert_eq('6bd move same-game refs', public.apply_uno_move('GXN1', v_a,
+    jsonb_build_object('uno_pending_player', pg_temp.pid(821), 'wd4_player_id', pg_temp.pid(822)), '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6bd move stored', ((pg_temp.sess('GXN1')).uno_pending_player, (pg_temp.sess('GXN1')).wd4_player_id)::text,
+    '(' || pg_temp.pid(821) || ',' || pg_temp.pid(822) || ')');
+  perform pg_temp.assert_eq('6bd move omitted keys keep them', public.apply_uno_move('GXN1', (pg_temp.sess('GXN1')).updated_at, '{"status_message":"x"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6bd omitted kept', (pg_temp.sess('GXN1')).uno_pending_player, pg_temp.pid(821));
+  perform pg_temp.assert_eq('6bd move explicit nulls', public.apply_uno_move('GXN1', (pg_temp.sess('GXN1')).updated_at,
+    '{"uno_pending_player":null,"wd4_player_id":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6bd nulls stored', ((pg_temp.sess('GXN1')).uno_pending_player is null, (pg_temp.sess('GXN1')).wd4_player_id is null)::text, '(t,t)');
+  perform pg_temp.assert_eq('6bd finish same-game ref', public.finish_uno_session('GXN1', (pg_temp.sess('GXN1')).updated_at,
+    jsonb_build_object('uno_pending_player', pg_temp.pid(823)), '[]'::jsonb)->>'status', 'finished');
+  perform pg_temp.assert_eq('6bd finish explicit null', public.finish_uno_session('GXN2', v_b, '{"wd4_player_id":null}'::jsonb, '[]'::jsonb)->>'status', 'finished');
 end $$;
 
 rollback;

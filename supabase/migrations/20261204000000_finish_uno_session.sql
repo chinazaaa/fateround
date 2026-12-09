@@ -338,6 +338,18 @@ begin
      ) then
     return jsonb_build_object('status', 'invalid', 'reason', 'winner', 'games_flipped', false);
   end if;
+  -- the two player references on the session (uno_pending_player, wd4_player_id) must name a player of THIS game: the foreign key only
+  -- proves the player exists, and a well-formed uuid naming nobody would pass the cast and raise from the session update instead of
+  -- answering `invalid`. An omitted key and an explicit null are unchanged.
+  if exists (
+    select 1 from unnest(array[
+      case when p_session_patch ? 'uno_pending_player' then (jsonb_populate_record(v_session, p_session_patch)).uno_pending_player end,
+      case when p_session_patch ? 'wd4_player_id' then (jsonb_populate_record(v_session, p_session_patch)).wd4_player_id end
+    ]) as t(ref)
+    where ref is not null and not exists (select 1 from public.players p where p.id = ref and p.game_id = v_id)
+  ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'player_ref', 'games_flipped', false);
+  end if;
   -- A gameplay finish never writes departure markers: a patch that named a seat in left_player_ids would publish that seat as departed
   -- although it never left, and the cleanup that follows a departure reads a marker as a committed one. An omitted or unchanged list
   -- is the normal case.
@@ -516,6 +528,18 @@ begin
      and v_next.winner_player_id is not null
      and not exists (select 1 from public.players p where p.id = v_next.winner_player_id and p.game_id = v_id) then
     return jsonb_build_object('status', 'invalid', 'reason', 'winner');
+  end if;
+  -- the two player references on the session (uno_pending_player, wd4_player_id) must name a player of THIS game: the foreign key only
+  -- proves the player exists, and a well-formed uuid naming nobody would pass the cast and raise from the session update instead of
+  -- answering `invalid`. An omitted key and an explicit null are unchanged.
+  if exists (
+    select 1 from unnest(array[
+      case when p_session_patch ? 'uno_pending_player' then v_next.uno_pending_player end,
+      case when p_session_patch ? 'wd4_player_id' then v_next.wd4_player_id end
+    ]) as t(ref)
+    where ref is not null and not exists (select 1 from public.players p where p.id = ref and p.game_id = v_id)
+  ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'player_ref');
   end if;
   if p_session_patch->>'phase' = 'finished' then
     return jsonb_build_object('status', 'invalid', 'reason', 'phase_finished');
