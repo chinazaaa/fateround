@@ -22,7 +22,12 @@ import {
   UNO_MIN_PLAYERS,
   UNO_TEAM_PLAYERS,
 } from '@/lib/uno'
-import { UNO_SESSION_SELECT, isCompleteUnoSessionRow, isOlderUnoSession } from '@/lib/supabase-selects'
+import {
+  UNO_SESSION_SELECT,
+  isCompleteUnoSessionRow,
+  isOlderUnoSession,
+  reconcileUnoHands,
+} from '@/lib/supabase-selects'
 import { ReplayReadyRing } from '@/components/ReplayReadyRing'
 import { supabase } from '@/lib/supabase'
 import { fetchUnoHands } from '@/lib/hands-client'
@@ -71,6 +76,8 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const sessionRef = useRef<UnoSession | null>(null)
   sessionRef.current = session
   const [hands, setHands] = useState<UnoPlayerHand[]>([])
+  // Bumped by every realtime hand row (applyHandRow): a reload's hands read that began before a bump is not trusted (reconcileUnoHands).
+  const handsGenRef = useRef(0)
   // The authoritative resume token, mirrored to a ref so the hand fetch can use it without a
   // dependency cycle (loadGameState is defined before useGameViewBootstrap resolves the token).
   // It's the fallback when the localStorage session isn't populated yet — see the fetch below.
@@ -82,6 +89,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     // Hands come from /api/uno/hands, not the table: other players' `cards` must never reach
     // this client (see lib/hand-redaction.ts). Own cards come back in full, everyone else's as
     // `card_count` — and in Team-Up mode the caller's teammate's hand also comes back in full.
+    const gen0 = handsGenRef.current
     const [sessionRes, handsData] = await Promise.all([
       supabase.from('uno_sessions').select(UNO_SESSION_SELECT).eq('game_id', gameCode).maybeSingle(),
       // Prefer the localStorage session token, falling back to the bootstrap-resolved token via a
@@ -101,20 +109,16 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     if (sessionData && sessionData !== sessionRef.current) setSession(sessionData)
     // The hands read belongs to the OLDER session and a refetch triggered by the newer row may already have applied newer hands:
     // discard this response and read the hands again (after the newer row landed).
-    let handsNow = handsData
-    if (stale) {
-      // The re-read can itself be overtaken by another move (whose own hand refetch may already have applied newer hands): accept
-      // it only when the live session did not move during the request, else read again (bounded); still moving -> keep the screen.
-      handsNow = null
-      for (let attempt = 0; attempt < 3 && !handsNow; attempt += 1) {
-        const seen = sessionRef.current?.updated_at
-        const res = await fetchUnoHands(gameCode, {
+    const handsNow = await reconcileUnoHands(handsData, {
+      stale,
+      gen0,
+      gen: () => handsGenRef.current,
+      version: () => sessionRef.current?.updated_at,
+      read: () =>
+        fetchUnoHands(gameCode, {
           resumeToken: getPlayerSession(gameCode)?.resumeToken ?? myResumeTokenRef.current ?? undefined,
-        })
-        if (!res) break
-        if (sessionRef.current?.updated_at === seen) handsNow = res
-      }
-    }
+        }),
+    })
     // null = the fetch failed. Leave the previous hands in place rather than clearing them —
     // an empty hand is meaningful state here ("you are out"), so a transport blip must not
     // masquerade as one.
@@ -195,6 +199,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const applyHandRow = useCallback(
     (row: Record<string, unknown>): boolean => {
       const next = row as unknown as UnoPlayerHand
+      handsGenRef.current += 1
       // Once `cards` is revoked from anon, realtime payloads carry no cards at all. Applying
       // one verbatim to OUR OWN row would blank the hand — and because `isOut` is derived from
       // an empty hand, it would read as "you are out" mid-game. In Team-Up the same is true of

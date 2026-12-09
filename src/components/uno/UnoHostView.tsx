@@ -34,6 +34,7 @@ import {
   UNO_SESSION_SELECT,
   isCompleteUnoSessionRow,
   isOlderUnoSession,
+  reconcileUnoHands,
 } from '@/lib/supabase-selects'
 import { appOrigin } from '@/lib/site'
 import { useHostAutoReady } from '@/hooks/useHostAutoReady'
@@ -81,6 +82,8 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   const sessionRef = useRef<UnoSession | null>(null)
   sessionRef.current = session
   const [hands, setHands] = useState<UnoPlayerHand[]>([])
+  // Bumped by every realtime hand row (applyHandRow): a reload's hands read that began before a bump is not trusted (reconcileUnoHands).
+  const handsGenRef = useRef(0)
   const [starting, setStarting] = useState(false)
   const [playingAgain, setPlayingAgain] = useState(false)
   const [hostActing, setHostActing] = useState(false)
@@ -99,6 +102,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   useScrollHostViewToTop({ gameStatus: game?.status, tab })
 
   const load = useCallback(async (): Promise<boolean> => {
+    const gen0 = handsGenRef.current
     const [gameRes, plrsRes, sessionRes, handsRes] = await Promise.all([
       supabase.from('games').select(GAME_SELECT).eq('id', gameCode).maybeSingle(),
       supabase.from('players').select(PLAYER_SELECT).eq('game_id', gameCode).order('joined_at'),
@@ -113,22 +117,15 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
     setPlayers(plrsRes.data ?? [])
     // never regress to an older turn than a realtime row that landed while the reads were pending
     const fetched = sessionRes.data as UnoSession | null
-    let handsNow: Awaited<ReturnType<typeof fetchUnoHands>> | null = handsRes
-    if (isOlderUnoSession(fetched, sessionRef.current)) {
-      // The hands read belongs to the OLDER session and a refetch triggered by the newer row may already have applied newer hands:
-      // discard this response and read the hands again (after the newer row landed); keep what is on screen if that fails.
-      // The re-read can itself be overtaken by another move (whose own hand refetch may already have applied newer hands): accept
-      // it only when the live session did not move during the request, else read again (bounded); still moving -> keep the screen.
-      handsNow = null
-      for (let attempt = 0; attempt < 3 && !handsNow; attempt += 1) {
-        const seen = sessionRef.current?.updated_at
-        const res = await fetchUnoHands(gameCode, { hostToken, resumeToken: hostResumeTokenRef.current })
-        if (!res) break
-        if (sessionRef.current?.updated_at === seen) handsNow = res
-      }
-    } else {
-      setSession(fetched)
-    }
+    const stale = isOlderUnoSession(fetched, sessionRef.current)
+    if (!stale) setSession(fetched)
+    const handsNow = await reconcileUnoHands(handsRes, {
+      stale,
+      gen0,
+      gen: () => handsGenRef.current,
+      version: () => sessionRef.current?.updated_at,
+      read: () => fetchUnoHands(gameCode, { hostToken, resumeToken: hostResumeTokenRef.current }),
+    })
     if (handsNow) setHands(handsNow)
     return true
   }, [gameCode, hostToken])
@@ -161,6 +158,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   const applyHandRow = useCallback(
     (row: Record<string, unknown>): boolean => {
       const next = row as unknown as UnoPlayerHand
+      handsGenRef.current += 1
       // The host's OWN row needs the same treatment as the player view gives its own: mergeHandRow
       // spreads the payload, and a redacted one carries no `cards`, so merging it blanks the
       // host's hand until the debounced reload lands. Since Host+Play is the default, that is the

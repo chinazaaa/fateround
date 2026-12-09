@@ -69,7 +69,12 @@ import {
 import { getPlayerSession } from '@/lib/secure-session'
 import { playSound } from '@/lib/sounds'
 import { getSupabase } from '@/lib/supabase'
-import { UNO_SESSION_SELECT, isCompleteUnoSessionRow, isOlderUnoSession } from '@/lib/supabase-selects'
+import {
+  UNO_SESSION_SELECT,
+  isCompleteUnoSessionRow,
+  isOlderUnoSession,
+  reconcileUnoHands,
+} from '@/lib/supabase-selects'
 import { usePlayerSessionActions } from '@/lib/player-session'
 import { cardHandLeaderboard } from '@/lib/finish-leaderboards'
 import { useUnoQuickChat } from '@/hooks/useUnoQuickChat'
@@ -115,6 +120,8 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   // can't read `session` directly (stale closure).
   const sessionRef = useRef<UnoSession | null>(null)
   sessionRef.current = session
+  // Bumped by every realtime hand row (applyHandRow): a reload's hands read that began before a bump is not trusted (reconcileUnoHands).
+  const handsGenRef = useRef(0)
 
   const loadGameState = useCallback(
     async (_game: Game, _players: Player[]): Promise<{ state: UnoSession | null; ok: boolean }> => {
@@ -123,6 +130,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // back in full, everyone else's as `card_count`. In Team-Up mode the caller's teammate's
       // hand also comes back in full (resolved server-side). See src/lib/hand-redaction.ts.
       const session = await getPlayerSession(code)
+      const gen0 = handsGenRef.current
       const [sessionRes, handsRes] = await Promise.all([
         getSupabase().from('uno_sessions').select(UNO_SESSION_SELECT).eq('game_id', code).maybeSingle(),
         // Fall back to the bootstrap-resolved token: this runs BEFORE the player is resolved on
@@ -141,24 +149,18 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       const stale = isOlderUnoSession(fetched, live)
       const sessionData = stale ? live : fetched
       if (sessionData !== live) setSession(sessionData)
-      let nextHands = handsRes.hands ?? []
-      if (stale) {
-        // The hands read belongs to the OLDER session, and a hand refetch triggered by the newer row may already have applied newer
-        // hands: this response must not overwrite them. Discard it and read the hands again (after the newer row landed).
-        // The re-read can itself be overtaken (another move lands, and its own hand refetch may apply newer hands before this
-        // response returns): accept it only when the live session did not move during the request, else read again (bounded).
-        let fresh: Awaited<ReturnType<typeof postUnoHands>> | null = null
-        for (let attempt = 0; attempt < 3 && !fresh; attempt += 1) {
-          const seen = sessionRef.current?.updated_at
-          const res = await postUnoHands(code, {
-            resumeToken: session?.resumeToken ?? myResumeTokenRef.current ?? undefined,
-          }).catch(() => null)
-          if (!res) return { state: sessionData, ok: true } // keep the hands on screen rather than regress them
-          if (sessionRef.current?.updated_at === seen) fresh = res
-        }
-        if (!fresh) return { state: sessionRef.current, ok: true } // still moving: the newer row's own hand updates stand
-        nextHands = fresh.hands ?? []
-      }
+      // The hands read can belong to an older session OR predate a hand row realtime applied while it was pending (even with EQUAL session
+      // versions): discard it and read again; a re-read that is itself overtaken (bounded) keeps the hands on screen.
+      const resumeToken = session?.resumeToken ?? myResumeTokenRef.current ?? undefined
+      const reconciled = await reconcileUnoHands(handsRes, {
+        stale,
+        gen0,
+        gen: () => handsGenRef.current,
+        version: () => sessionRef.current?.updated_at,
+        read: () => postUnoHands(code, { resumeToken }).catch(() => null),
+      })
+      if (!reconciled) return { state: sessionRef.current ?? sessionData, ok: true }
+      const nextHands = reconciled.hands ?? []
       setHands(nextHands)
       return { state: sessionData, ok: true }
     },
@@ -225,6 +227,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const applyHandRow = useCallback(
     (row: Record<string, unknown>): boolean => {
       const next = row as unknown as UnoPlayerHand
+      handsGenRef.current += 1
       const myPlayerId = bootstrap.myPlayerId
       // Once `cards` is revoked from anon, realtime payloads carry no cards at all. Applying one
       // verbatim to OUR OWN row would blank the hand — and because the out-check is derived from

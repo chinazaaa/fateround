@@ -17,14 +17,14 @@ describe('UNO views follow the effective Team-Up rule', () => {
 // A reload that read an older session than a realtime row already on screen must not apply its (older) hands over the newer ones.
 describe('UNO web views discard the hands of a superseded reload', () => {
   for (const file of ['UnoPlayerView.tsx', 'UnoHostView.tsx']) {
-    it(`${file} re-reads the hands instead of applying the older response`, () => {
+    it(`${file} reconciles the hands of a reload (older session OR a hand row applied meanwhile) instead of applying the response`, () => {
       const source = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8')
-      const body = source.slice(source.indexOf('isOlderUnoSession(fetched'))
-      const head = body.slice(0, 2500)
-      // the re-read is bounded and accepted only when the live session did not move during the request (review 6257168109)
-      expect(head).toMatch(/const res = await fetchUnoHands/)
-      expect(head).toMatch(/sessionRef\.current\?\.updated_at === seen\) handsNow = res/)
-      expect(head).toMatch(/attempt < 3/)
+      // the generation is captured BEFORE the requests and bumped by every realtime hand row (review 6260449923); the re-read itself
+      // is bounded and checked in supabase-selects.test.ts (reconcileUnoHands)
+      expect(source).toMatch(/const gen0 = handsGenRef\.current\n\s+const \[/)
+      expect(source).toMatch(/handsGenRef\.current \+= 1/)
+      expect(source).toMatch(/reconcileUnoHands\((handsData|handsRes), \{/)
+      expect(source).toMatch(/gen0,/)
       expect(source).not.toMatch(/setHands\((handsData|handsRes)\)/)
     })
   }

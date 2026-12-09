@@ -194,3 +194,39 @@ describe('isOlderUnoSession', () => {
     ).toBe(false)
   })
 })
+
+describe('reconcileUnoHands', () => {
+  const opts = (over: Partial<Parameters<typeof import('./supabase-selects').reconcileUnoHands<string>>[1]> = {}) => ({
+    stale: false,
+    gen0: 0,
+    gen: () => 0,
+    version: () => 'v2',
+    read: async () => 'H2',
+    ...over,
+  })
+
+  it('applies the first response when the session is not older and no hand row landed since the reload began', async () => {
+    const { reconcileUnoHands } = await import('./supabase-selects')
+    expect(await reconcileUnoHands('H1', opts())).toBe('H1')
+  })
+
+  it('discards the first response when a hand row landed meanwhile even though the session versions are EQUAL', async () => {
+    const { reconcileUnoHands } = await import('./supabase-selects')
+    expect(await reconcileUnoHands('H1', opts({ gen0: 0, gen: () => 1 }))).toBe('H2')
+  })
+
+  it('discards the first response when the session read was older', async () => {
+    const { reconcileUnoHands } = await import('./supabase-selects')
+    expect(await reconcileUnoHands('H1', opts({ stale: true }))).toBe('H2')
+  })
+
+  it('rejects a re-read that was itself overtaken (bounded) and a failed re-read: the caller keeps the screen', async () => {
+    const { reconcileUnoHands } = await import('./supabase-selects')
+    let n = 0
+    let reads = 0
+    const moving = opts({ stale: true, gen: () => n, read: async () => (n++, reads++, 'Hx') })
+    expect(await reconcileUnoHands('H1', moving)).toBeNull()
+    expect(reads).toBe(3)
+    expect(await reconcileUnoHands('H1', opts({ stale: true, read: async () => null }))).toBeNull()
+  })
+})

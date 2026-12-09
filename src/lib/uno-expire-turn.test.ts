@@ -312,6 +312,8 @@ describe('processUnoExpireTurn: a lost claim and a late-overdue idle answer', ()
     expect(rpcs).toEqual(['apply_uno_move', 'apply_uno_move'])
     // the retry claims the version it re-read: a stale 'v1' would be refused by the database
     expect(rpcArgs.map((a) => a.p_expected_updated_at)).toEqual(['v1', 'v2'])
+    // ... and the retry still hands the turn to p2 (the real RPC accepts an unchanged turn when no cards are written)
+    expect((rpcArgs[1].p_session_patch as Record<string, unknown>).current_turn_index).toBe(1)
   })
 
   it('a lost claim onto a turn that moved on keeps its conflict answer (no retry)', async () => {

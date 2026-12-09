@@ -26,6 +26,8 @@
 # Case H (a move racing a plain session write): a transaction that updates the session row (any writer that does not go through the
 # functions) holds the SESSION lock; a move built from the previous version waits on it and then answers `lost`: the version is read
 # from the LOCKED row, never from an earlier snapshot.
+# Case I (a finish whose hand write races a delete of that hand): the finish waits on the hand row lock and, once the row is gone,
+# answers `invalid` without publishing the result. Every raw writer above (B, G, H, I) runs behind the same namespace fence as the fixtures.
 #
 # Sessions are coordinated through pg_stat_activity and an advisory-lock gate, not timing. The second worker is observed
 # BLOCKED BY THE FIRST WORKER'S BACKEND (pg_blocking_pids), not merely waiting on some lock, before the gate opens. Fixtures are committed
@@ -122,10 +124,17 @@ ns_held() { [ "$(psqlq -c "select exists (select 1 from pg_locks l join pg_stat_
 # claimed and cleaned up meanwhile) must not insert FINL*$S rows under a suffix it no longer owns. Each fixture setup is ONE transaction that
 # takes the claim mutex (held until commit, so no other run can claim or clean up this RUN between the check and the insert) and then
 # re-verifies the EXACT reservation (backend pid + start time) before any insert; a lost reservation raises and nothing is created.
+# The fence itself (shared by the fixture setup and EVERY raw writer below): inside the caller's transaction, the claim mutex first, then the
+# exact reservation. A raw writer that stalls after reading its version and loses its reservation must not write into a replacement
+# run's rows that reuse the same suffix: its transaction raises before the write.
+ns_fence_sql() {
+  printf 'select pg_advisory_xact_lock(1179796557, %s);\n' "$((16#$RUN))"
+  printf "do \$fx\$ begin if not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.classid = 1179796556 and l.objid = $((16#$RUN)) and l.objsubid = 2 and l.granted and a.pid = ${NS_BPID:-0} and extract(epoch from a.backend_start)::text = '${NS_BSTART:-}' and a.datname = current_database() and a.application_name = 'finns-$RUN') then raise exception 'the namespace reservation is no longer held: nothing was written'; end if; end \$fx\$;\n"
+}
 fixture() {
   {
-    printf 'begin;\nselect pg_advisory_xact_lock(1179796557, %s);\n' "$((16#$RUN))"
-    printf "do \$fx\$ begin if not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.classid = 1179796556 and l.objid = $((16#$RUN)) and l.objsubid = 2 and l.granted and a.pid = ${NS_BPID:-0} and extract(epoch from a.backend_start)::text = '${NS_BSTART:-}' and a.datname = current_database() and a.application_name = 'finns-$RUN') then raise exception 'the namespace reservation is no longer held: no fixture was created'; end if; end \$fx\$;\n"
+    printf 'begin;\n'
+    ns_fence_sql
     cat
     printf '\ncommit;\n'
   } | psqlq
@@ -145,7 +154,7 @@ cleanup_fixtures() {
       raise exception 'the namespace reservation is no longer held';
     end if;
     perform pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'fin-$RUN-%' and pid <> pg_backend_pid();
-    delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S');
+    delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S', 'FINLI$S');
   end \$cleanup\$" >/dev/null 2>&1 || {
     echo "cleanup: the run's sessions and fixtures (FINL*$S) were left alone or could not be removed (reservation lost, mutex busy, a locked fixture row or a database error)" >&2
     return 1
@@ -269,6 +278,8 @@ P22=00000000-0000-0000-$RUN-00000000f022
 P23=00000000-0000-0000-$RUN-00000000f023
 P24=00000000-0000-0000-$RUN-00000000f024
 P25=00000000-0000-0000-$RUN-00000000f025
+P26=00000000-0000-0000-$RUN-00000000f026
+P27=00000000-0000-0000-$RUN-00000000f027
 
 # ---- Self-check: the claim mutex ------------------------------------------------------------------------------
 # A claim (the statement every run uses to reserve its RUN) must be refused while the claim mutex of that RUN is held: this is what keeps
@@ -322,6 +333,16 @@ SQL
   fail "a fixture was created under a reservation this run does not hold"
 fi
 [ "$(psqlq -c "select count(*) from public.games where id = 'FINLU$S'")" = "0" ] || fail "the refused fixture left a row behind"
+# The same fence in front of a RAW writer (cases B, G, H, I): under a reservation this run does not hold the writer's transaction must raise
+# before its update. The target row exists here only to prove the update never ran.
+fixture <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLU$S', 'fence test', 'tok-finlu$S', 'uno', 'waiting');
+SQL
+if psqlq -c "begin; $(NS_BPID=0 ns_fence_sql) update public.games set title = 'raw write' where id = 'FINLU$S'; commit;" >/dev/null 2>&1; then
+  fail "a raw writer wrote under a reservation this run does not hold"
+fi
+[ "$(psqlq -c "select title from public.games where id = 'FINLU$S'")" = "fence test" ] || fail "the refused raw writer changed the row"
+psqlq -c "delete from public.games where id = 'FINLU$S'" >/dev/null || fail "could not remove the raw-fence fixture"
 
 # ---- Case A: Uno ---------------------------------------------------------------------------------------------
 CASE=A
@@ -378,7 +399,7 @@ insert into public.uno_player_hands (game_id, player_id, cards, player_order) va
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLB$S'")
 start_gate
-PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.games set sessions_played = 2, session_started_at = '2026-02-01T00:00:00Z' where id = 'FINLB$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) update public.games set sessions_played = 2, session_started_at = '2026-02-01T00:00:00Z' where id = 'FINLB$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
 wait_for "the rematch holds the games lock" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
@@ -551,7 +572,7 @@ insert into public.uno_player_hands (game_id, player_id, cards, player_order) va
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLG$S'")
 start_gate
-PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.games set status = 'finished', finished_at = now() where id = 'FINLG$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) update public.games set status = 'finished', finished_at = now() where id = 'FINLG$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
 wait_for "the game ender holds the games lock" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
@@ -579,7 +600,7 @@ insert into public.uno_player_hands (game_id, player_id, cards, player_order) va
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLH$S'")
 start_gate
-PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.uno_sessions set status_message = 'other writer' where game_id = 'FINLH$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) update public.uno_sessions set status_message = 'other writer' where game_id = 'FINLH$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
 wait_for "the other writer holds the session row" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
@@ -594,5 +615,37 @@ reap "$W_H" "case H"
 reap "$W1" "case H first backend"
 [ "$(cat "$OUT_H")" = "lost" ] || fail "case H: expected the move built from the replaced version to be 'lost', got '$(cat "$OUT_H")'"
 [ "$(psqlq -c "select (select status_message from public.uno_sessions where game_id = 'FINLH$S') || '/' || (select cards->0->>'id' || '#' || jsonb_array_length(cards) from public.uno_player_hands where game_id = 'FINLH$S' and player_id = '$P15')")" = "other writer/a#1" ] || fail "case H: the stale move overwrote the other writer's session or wrote a hand"
+
+# ---- Case I: a finish whose draw writes a hand racing a leave that deletes that hand --------------------------
+CASE=I
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
+# D deletes the penalised seat's hand row (a leave's cleanup: the session version does not move) and keeps its transaction open. F is a
+# finish whose draw spends the last cards on that seat's missed-UNO penalty (a CARDS write for it). F's up-front validation can pass
+# while D is uncommitted; F must WAIT on the hand row (locked, as apply_uno_move locks it) and, once D commits, answer `invalid`: the
+# result is not published and the game stays active (an UPDATE of zero rows would otherwise report `finished`).
+fixture <<SQL
+insert into public.games (id, title, host_token, game_type, status) values ('FINLI$S', 'lock test I', 'tok-finli$S', 'uno', 'waiting');
+insert into public.players (id, game_id, name) values ('$P26', 'FINLI$S', 'A'), ('$P27', 'FINLI$S', 'B');
+update public.games set status = 'active' where id = 'FINLI$S';
+insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLI$S', array['$P26'::uuid, '$P27'::uuid], 'playing');
+insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLI$S', '$P26', '[{"id":"a"}]', 0), ('FINLI$S', '$P27', '[{"id":"x"}]', 1);
+SQL
+VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLI$S'")
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) delete from public.uno_player_hands where game_id = 'FINLI$S' and player_id = '$P27'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the leave holds the hand row" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_I="$TMPD/out_I"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_uno_session('FINLI$S', '$VER', '{\"status_message\":\"drawn\"}'::jsonb, '[{\"player_id\":\"$P27\",\"cards\":[{\"id\":\"pen\"}]}]'::jsonb)->>'status'" >"$OUT_I" 2>&1 &
+W_I=$!
+track $W_I
+wait_for "the finish waits on the hand row" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the finish answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_I" "case I"
+reap "$W1" "case I first backend"
+[ "$(cat "$OUT_I")" = "invalid" ] || fail "case I: expected the finish whose hand write lost its row to be 'invalid', got '$(cat "$OUT_I")'"
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLI$S') || '/' || (select phase from public.uno_sessions where game_id = 'FINLI$S') || '/' || (select updated_at = '$VER' from public.uno_sessions where game_id = 'FINLI$S')")" = "active/playing/true" ] || fail "case I: the finish published a result although its hand write had no row"
 
 echo "finish-session-locks: ok"

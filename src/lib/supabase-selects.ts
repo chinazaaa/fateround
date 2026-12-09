@@ -156,6 +156,35 @@ export function isCompleteUnoSessionRow(row: Record<string, unknown>): boolean {
 }
 
 /**
+ * The hands of a reload, reconciled with realtime hand rows that landed while the reload's requests were pending. A response is used
+ * as is only when its session read was not older than the live one AND no hand row was applied since the reload began (`gen0` is the
+ * hand-update generation captured BEFORE the requests): the session read and the hands read are independent requests, so even with
+ * EQUAL session versions the hands read can predate a move whose hand rows realtime already applied, and applying it would restore
+ * the old hands. Otherwise the response is discarded and the hands are read again, accepted only when neither the live session nor
+ * the generation moved during that read (bounded). Resolves null when no trustworthy read exists: the caller keeps what is on screen.
+ */
+export async function reconcileUnoHands<T>(
+  first: T | null,
+  opts: {
+    stale: boolean
+    gen0: number
+    gen: () => number
+    version: () => string | null | undefined
+    read: () => Promise<T | null>
+  }
+): Promise<T | null> {
+  if (!opts.stale && opts.gen() === opts.gen0) return first
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const seen = opts.version()
+    const g = opts.gen()
+    const res = await opts.read()
+    if (!res) return null
+    if (opts.version() === seen && opts.gen() === g) return res
+  }
+  return null
+}
+
+/**
  * True when `next` is an OLDER version of the session than `prev` (by `updated_at`), so applying it would regress the
  * view. A reload reads the session before its hands request resolves, so a realtime row that landed in between is
  * newer and schedules no reload of its own; every apply path uses this one ordering.

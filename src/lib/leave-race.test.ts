@@ -1651,6 +1651,9 @@ describe('review round fixes (6178630509): a delegated timer action acts only on
       expect(result.conflict).toBeUndefined()
       expect(result.skipped).toBeUndefined()
       expect(rec.rpcs.length).toBeGreaterThan(0)
+      // the RPC is recorded before it executes: the retried expiry must have COMMITTED its action's effect (a lost, discarded retry
+      // would answer {} too and leave the overdue turn where it was)
+      c.effect(t)
     })
 
     it(`${c.name}: a retry authorised for one overdue turn never acts on a replacement turn that went overdue after the re-observation`, async () => {

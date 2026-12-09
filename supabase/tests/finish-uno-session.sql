@@ -1178,11 +1178,12 @@ begin
     jsonb_build_object('player_id', pg_temp.pid(253), 'cards', '[{"id":"a1"}]'::jsonb)));
   perform pg_temp.assert_eq('6bn cards write to an absent hand row', v_out->>'reason', 'hand_write_missing');
   perform pg_temp.assert_eq('6bn absent: the mover keeps its cards (no half exchange)', pg_temp.hand('GXT1', 25, 1), '[{"id":"a1"}]'::jsonb);
-  -- stats-only writes for the departed seat and for the deleted player are fine, and the forced draw's hand write lands
+  -- stats-only writes for the departed seat and for the deleted player are fine, and the forced draw's hand write lands. NOT best-effort
+  -- (p_best_effort_stats = false), as production sends a forced draw: the missing stats target must not make the ordinary path reject.
   v_out := public.apply_uno_move('GXT1', v_v, '{"current_turn_index":0}'::jsonb, jsonb_build_array(
     jsonb_build_object('player_id', pg_temp.pid(251), 'cards', v_cards),
     jsonb_build_object('player_id', pg_temp.pid(252), 'stats', '{"k":1}'::jsonb),
-    jsonb_build_object('player_id', pg_temp.pid(253), 'stats', '{"k":2}'::jsonb)), null, false, true);
+    jsonb_build_object('player_id', pg_temp.pid(253), 'stats', '{"k":2}'::jsonb)), null, false, false);
   perform pg_temp.assert_eq('6bn stats-only writes for a departed seat and a deleted player', v_out->>'status', 'applied');
   perform pg_temp.assert_eq('6bn the draw''s required hand write landed', pg_temp.hand('GXT1', 25, 1), v_cards);
   perform pg_temp.assert_eq('6bn the departed seat''s counters were credited',

@@ -289,6 +289,19 @@ begin
   if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_hand_writes) e) <> jsonb_array_length(p_hand_writes) then
     return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_duplicate', 'games_flipped', false);
   end if;
+  -- The CARDS writes land on rows that are LOCKED here, as apply_uno_move locks them (order: games -> session -> hands): a draw that
+  -- spends the last cards on a missed-UNO penalty writes the penalised seat's hand, and a leave that deletes that hand (without moving
+  -- the session version) must not slip in between this check and the write, where the UPDATE would hit zero rows and the result would
+  -- still be published. A row that is already gone is `invalid`; one that exists stays locked until the write below commits.
+  if (select count(*) from (
+        select 1 from public.uno_player_hands h
+         where h.game_id = v_id
+           and h.player_id in (select (e->>'player_id')::uuid from jsonb_array_elements(p_hand_writes) e where e ? 'cards')
+         for update
+      ) locked)
+     <> (select count(*) from jsonb_array_elements(p_hand_writes) e where e ? 'cards') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
+  end if;
 
   if p_series is not null then
     -- IS DISTINCT FROM: a missing key makes jsonb_typeof() NULL, and a plain `<>` would let that through.
