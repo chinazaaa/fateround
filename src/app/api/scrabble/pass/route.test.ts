@@ -37,10 +37,11 @@ describe('POST /api/scrabble/pass', () => {
     state.notified = 0
   })
 
-  it('answers a lost CAS with 409 and sends no turn notification', async () => {
+  it('answers a lost CAS with a 200 skipped (installed clients reload on a 200) and sends no turn notification', async () => {
     state.result = { skipped: true }
     const res = await call()
-    expect(res.status).toBe(409)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, skipped: true })
     expect(state.notified).toBe(0)
   })
 

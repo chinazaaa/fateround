@@ -246,8 +246,6 @@ export function ScrabblePlayerView({ gameCode }: { gameCode: string }) {
       const data = await res.json()
       if (!res.ok) {
         toastError(data.error ?? 'Invalid play')
-        // 409: the game moved under this action (nothing changed) — resync, since a missed Realtime event won't (poll is off while connected).
-        if (res.status === 409) await load()
       } else {
         await load()
       }
@@ -272,8 +270,6 @@ export function ScrabblePlayerView({ gameCode }: { gameCode: string }) {
       const data = await res.json()
       if (!res.ok) {
         toastError(data.error ?? 'Exchange failed')
-        // 409: the game moved under this action (nothing changed) — resync, since a missed Realtime event won't (poll is off while connected).
-        if (res.status === 409) await load()
       } else {
         await load()
       }
@@ -298,8 +294,6 @@ export function ScrabblePlayerView({ gameCode }: { gameCode: string }) {
       const data = await res.json()
       if (!res.ok) {
         toastError(data.error ?? 'Failed to pass')
-        // 409: the game moved under this action (nothing changed) — resync, since a missed Realtime event won't (poll is off while connected).
-        if (res.status === 409) await load()
       } else {
         await load()
       }

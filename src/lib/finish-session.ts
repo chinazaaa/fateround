@@ -16,6 +16,8 @@ import { recoverFinishBookkeeping } from '@/lib/game-finish'
 export type FinishResult = {
   won: boolean
   already?: boolean
+  /** With `already`: THIS call completed the games-row flip (it published the round and owes the bookkeeping it just ran). */
+  published?: boolean
   error?: string
   roundMismatch?: boolean
 }
@@ -84,5 +86,7 @@ export async function callFinishRpc(
     if (bookkeeping.error)
       internalErrorMessage(context, `finish bookkeeping for game ${gameId} failed: ${bookkeeping.error}`)
   }
-  return outcome.status === 'finished' ? { won: true } : { won: false, already: true }
+  return outcome.status === 'finished'
+    ? { won: true }
+    : { won: false, already: true, ...(outcome.games_flipped ? { published: true } : {}) }
 }

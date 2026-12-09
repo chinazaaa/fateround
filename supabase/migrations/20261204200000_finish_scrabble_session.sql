@@ -390,6 +390,17 @@ begin
   -- Already finished: never re-tally / rewrite. Only complete the flip of a game that is still ACTIVE (a replayed game is back to
   -- `waiting` and keeps this finished session row until it is re-dealt: a stale request must not finish it again).
   if v_session.phase = 'finished' then
+    -- A leave writes the finished session (its rotation already without the leaver) BEFORE it deletes the leaver's state row. Until
+    -- that row is gone the round's scoring inputs are not ready: publishing now would start the bookkeeping (the knockout scorer reads
+    -- every state row) with the departing seat's old score, and deleting the row afterwards cannot correct a room already marked
+    -- finished. A state row outside the finished rotation on a still ACTIVE game is therefore `lost` (retryable, nothing published);
+    -- once the leave has deleted the row (published or not) the repair publishes as before.
+    if v_game.status = 'active' and exists (
+         select 1 from public.scrabble_player_state st
+         where st.game_id = v_id and not (st.player_id = any (coalesce(v_session.turn_order, '{}'::uuid[])))
+       ) then
+      return jsonb_build_object('status', 'lost', 'reason', 'leave_pending', 'games_flipped', false);
+    end if;
     -- the instant the result is PUBLISHED (taken right before the games write, after every earlier lock wait)
     v_now := clock_timestamp();
     update public.games

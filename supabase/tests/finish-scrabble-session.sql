@@ -239,6 +239,25 @@ begin
   perform pg_temp.assert_eq('3h the bare repair still publishes', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,true');
 end $$;
 
+-- 3i. A leave that wrote the finished session (rotation without the leaver) but has NOT deleted the leaver's state row yet: the repair
+--     is `lost` (retryable) and publishes nothing, so the bookkeeping never reads the departing seat's old score. Once the leave
+--     deleted the row (published or not) the repair publishes; a published game is never affected; a finished session whose seats are
+--     all in the rotation repairs as before (case 3).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GS3I', 40);
+  v_out jsonb;
+begin
+  update public.scrabble_sessions set phase = 'finished', turn_order = array[pg_temp.pid(402), pg_temp.pid(403)] where game_id = 'GS3I';
+  v_out := public.finish_scrabble_session('GS3I', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('3i repair while the leaver seat exists is lost', v_out->>'status' || ',' || (v_out->>'reason') || ',' || (v_out->>'games_flipped'), 'lost,leave_pending,false');
+  perform pg_temp.assert_eq('3i nothing was published', (pg_temp.g('GS3I')).status, 'active');
+  perform pg_temp.assert_eq('3i no marker owed', (pg_temp.g('GS3I')).finish_bookkeeping is null, true);
+  delete from public.scrabble_player_state where game_id = 'GS3I' and player_id = pg_temp.pid(401);
+  v_out := public.finish_scrabble_session('GS3I', v_v, '{}'::jsonb, '[]'::jsonb);
+  perform pg_temp.assert_eq('3i repair after the seat is gone publishes', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,true');
+end $$;
+
 -- 3c. A finished session whose game was ALREADY published (a leave or another finish got there first): the repair flips nothing,
 --     leaves the published finished_at and marker alone, and reports that finished_at.
 do $$

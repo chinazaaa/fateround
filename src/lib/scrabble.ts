@@ -162,6 +162,9 @@ async function finalizeScrabbleSession(
   }
   if (finished.error) return { error: finished.error }
   if (finished.won) return { error: null }
+  // This request repaired the finished session and PUBLISHED it (its own games flip, same round: the function compared the round
+  // identity first): the host's finish happened, whatever Play Again does next. (Not a successful play / pass / exchange: those read `won`.)
+  if (finished.already && finished.published) return { error: null }
   // The finish was decided about another round (a rematch happened): never read the retained finished session of
   // the earlier round as "someone finished it".
   if (finished.roundMismatch) return { error: null, skipped: true }
@@ -1289,6 +1292,15 @@ export async function removeScrabblePlayer(
       update.turn_deadline_at = computeDeadline(timerSeconds, Date.now())
     }
 
+    // The round this leave ends, captured BEFORE the session write: the publication below is bound to it, so a host / timer finish that
+    // repairs and publishes this round and a Play Again that starts the next one in the gap cannot have the leave finish that new round.
+    let roundStartedAt: string | null | undefined
+    if (finishing) {
+      const round = await loadRoundIdentity(supabase, gameId)
+      if (round.error) return { error: round.error }
+      roundStartedAt = round.startedAt
+    }
+
     const { error: sessionError } = await supabase.from('scrabble_sessions').update(update).eq('game_id', gameId)
     if (sessionError) return { error: internalErrorMessage('scrabble', sessionError) }
 
@@ -1296,7 +1308,9 @@ export async function removeScrabblePlayer(
     // The leave's finish is a compare-and-set: a host / timer finish that repaired the (now finished) session and published the game
     // in the gap since the session write above has already stamped `finished_at` and owns the bookkeeping; this must not publish the
     // same round a second time.
-    if (finishing) await markGameFinished(supabase, gameId, undefined, { onlyIfActive: true })
+    if (finishing) {
+      await markGameFinished(supabase, gameId, undefined, { onlyIfActive: true, onlySessionStartedAt: roundStartedAt })
+    }
     const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
     return { error: error?.message ?? null }
   }

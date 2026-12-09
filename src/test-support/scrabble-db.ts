@@ -221,6 +221,7 @@ export function makeScrabbleDb(init: {
       insert: () => ((op = 'insert'), b),
       delete: () => ((op = 'delete'), b),
       eq: (col: string, val: unknown) => ((filters[col] = val), b),
+      is: (col: string, val: unknown) => ((filters[col] = val), b),
       order: () => b,
       maybeSingle: () => Promise.resolve(single()),
       then: (res: (v: Row) => unknown, rej?: (e: unknown) => unknown) => Promise.resolve(many()).then(res, rej),

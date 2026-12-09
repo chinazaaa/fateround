@@ -519,6 +519,24 @@ describe('a leave that ends the round never publishes a finish another writer al
     expect(db.game.finish_bookkeeping).toEqual({ finished_at: published, attempts: 0 })
   })
 
+  it("a leave never publishes a round that Play Again started in the gap since the leave's session write", async () => {
+    const db = setup()
+    // the host / timer finish repairs and publishes round A inside the gap, and the host starts round B before the leave resumes
+    db.hooks.afterSessionWrite = () => {
+      db.hooks.afterSessionWrite = undefined
+      db.game.status = 'active'
+      db.game.finished_at = null
+      db.game.finish_bookkeeping = null
+      db.game.sessions_played = 2
+      db.game.session_started_at = '2026-01-02T00:00:00.000Z'
+    }
+    expect(await removeScrabblePlayer(db.supabase, 'G', 'B', 'Bob')).toEqual({ error: null })
+    // round B is still running: the leave's publication was bound to round A
+    expect(db.game.status).toBe('active')
+    expect(db.game.finished_at).toBeNull()
+    expect(db.game.finish_bookkeeping).toBeNull()
+  })
+
   it('a leave that is the only writer still publishes the finish', async () => {
     const db = setup()
     expect(await removeScrabblePlayer(db.supabase, 'G', 'B', 'Bob')).toEqual({ error: null })
@@ -572,6 +590,30 @@ describe('a lost or repeated finish is only a success once the game is published
     })
     expect((await res).data).toMatchObject({ status: 'invalid', games_flipped: false })
     expect(db.game.status).toBe('active')
+  })
+
+  it('a repair that this request published is a success even when Play Again reopened the room meanwhile', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    db.hooks.rpcResult = { status: 'already_finished', games_flipped: true }
+    db.hooks.beforeRpc = () => {
+      // the room is reopened (round B) while the repair is in flight: the retained finished session no longer matches the games row
+      db.game.status = 'waiting'
+      db.game.sessions_played = 2
+      db.game.session_started_at = '2026-01-02T00:00:00.000Z'
+    }
+    expect(await finishScrabbleGameEarly(db.supabase, 'G')).toEqual({ error: null })
+    expect(bookkeeping.calls).toBe(1)
+  })
+
+  it('a repair that published nothing (another writer published it) is still reread, not acknowledged', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    db.hooks.rpcResult = { status: 'already_finished', games_flipped: false }
+    db.hooks.beforeRpc = () => {
+      db.game.status = 'waiting'
+      db.game.sessions_played = 2
+      db.game.session_started_at = '2026-01-02T00:00:00.000Z'
+    }
+    expect(await finishScrabbleGameEarly(db.supabase, 'G')).toEqual({ error: null, skipped: true })
   })
 
   it('an already-finished answer while the game row is not finished is skipped as well', async () => {

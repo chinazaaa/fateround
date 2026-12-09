@@ -62,7 +62,7 @@ cleanup() {
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$w" 2>/dev/null || true; done
   [ -n "$TMPD" ] && rm -rf "$TMPD"
   # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
-  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
+  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
   psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2
   return 0
 }
@@ -86,9 +86,11 @@ GATE=$((100000 + 0x$RUN))
 trap exit_cleanup EXIT
 cleanup
 # worker outputs live in ONE temp directory that the exit handler removes (also after a failed assertion)
-TMPD="$(mktemp -d)"
-
 fail() { echo "FAIL: $*" >&2; exit 1; }
+# a failed mktemp must stop the run HERE (an empty TMPD would send the worker outputs to /first_A ...): the exit trap releases the reservation
+TMPD="$(mktemp -d)" || fail "could not create the worker output directory"
+[ -n "$TMPD" ] && [ -d "$TMPD" ] || fail "could not create the worker output directory"
+
 # Wait for a worker's psql child (bounded), then check its exit status: the backend can vanish from pg_stat_activity
 # before the client has written its result, so the output file is only read after the child is reaped.
 untrack() { # pid: stop tracking a reaped child
@@ -122,12 +124,12 @@ start_gate() {
   track "$GATE_PID"
   # THIS run's gate backend must hold the exact single-bigint key ($GATE < 2^32: classid 0, objid $GATE, objsubid 1) in
   # this database: a two-integer advisory lock of another backend with the same objid cannot satisfy the check
-  wait_for "gate held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 0 and l.objid = $GATE and l.objsubid = 1 and l.database = (select oid from pg_database where datname = current_database()) and a.application_name = 'slk-$RUN-gate')"
+  wait_for "gate held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 0 and l.objid = $GATE and l.objsubid = 1 and l.database = (select oid from pg_database where datname = current_database()) and a.datname = current_database() and a.application_name = 'slk-$RUN-gate')"
 }
 open_gate() {
-  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'slk-$RUN-gate'" >/dev/null
+  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-gate'" >/dev/null
   # the next case's gate is only judged once this one has really gone (its lock is released with its backend)
-  wait_for "the gate closed" "select not exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-gate')"
+  wait_for "the gate closed" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-gate')"
   # reap the local gate client (its backend was terminated, so a nonzero exit is expected) and stop tracking its PID, so the exit
   # trap can never signal an unrelated process that reused it
   for _ in $(seq 1 100); do kill -0 "$GATE_PID" 2>/dev/null || break; sleep 0.1; done
@@ -168,14 +170,14 @@ start_gate
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.finish_scrabble_session('SLKA$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P1\",\"score\":7}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT="$TMPD/out_$CASE"
 PGAPPNAME=slk-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_scrabble_session('SLKA$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P1\",\"score\":999}]'::jsonb)->>'status'" >"$OUT" 2>&1 &
 W2=$!
 track $W2
-wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-second')"
+wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
 reap "$W2" "case A second"
 reap "$W1" "case A first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST session must answer 'finished', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -198,14 +200,14 @@ start_gate
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.finish_scrabble_session('SLKB$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P3\",\"score\":7}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT="$TMPD/out_$CASE"
 PGAPPNAME=slk-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_scrabble_move('SLKB$S', '$VER', '{}'::jsonb, '[{\"player_id\":\"$P3\",\"score\":999}]'::jsonb)->>'status'" >"$OUT" 2>&1 &
 W2=$!
 track $W2
-wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-second')"
+wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
 reap "$W2" "case B second"
 reap "$W1" "case B first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST session must answer 'finished', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -227,14 +229,14 @@ start_gate
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.apply_scrabble_move('SLKC$S', '$VER', '{\"status_message\":\"first\"}'::jsonb, '[{\"player_id\":\"$P5\",\"score\":31}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT="$TMPD/out_$CASE"
 PGAPPNAME=slk-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_scrabble_move('SLKC$S', '$VER', '{\"status_message\":\"second\"}'::jsonb, '[{\"player_id\":\"$P5\",\"score\":999}]'::jsonb)->>'status'" >"$OUT" 2>&1 &
 W2=$!
 track $W2
-wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-second')"
+wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
 reap "$W2" "case C second"
 reap "$W1" "case C first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "applied" ] || fail "case $CASE: the FIRST session must answer 'applied', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -255,14 +257,14 @@ start_gate
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.apply_scrabble_move('SLKD$S', '$VER', '{\"current_turn_index\":1,\"bag\":[\"A\"]}'::jsonb, '[{\"player_id\":\"$P7\",\"score\":31,\"rack\":[\"Z\"]}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT="$TMPD/out_$CASE"
 PGAPPNAME=slk-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_scrabble_session('SLKD$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P8\",\"score\":999}]'::jsonb)->>'status'" >"$OUT" 2>&1 &
 W2=$!
 track $W2
-wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-second')"
+wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
 reap "$W2" "case D second"
 reap "$W1" "case D first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "applied" ] || fail "case $CASE: the FIRST session must answer 'applied', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -283,14 +285,14 @@ start_gate
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "update public.scrabble_sessions set status_message = 'leaving' where game_id = 'SLKF$S' returning 'updated'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT="$TMPD/out_$CASE"
 PGAPPNAME=slk-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_scrabble_session('SLKF$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P11\",\"score\":999}]'::jsonb)->>'status'" >"$OUT" 2>&1 &
 W2=$!
 track $W2
-wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-second')"
+wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
 reap "$W2" "case F second"
 reap "$W1" "case F first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "updated" ] || fail "case $CASE: the FIRST session must answer 'updated', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -312,14 +314,14 @@ start_gate
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "update public.scrabble_sessions set status_message = 'leaving' where game_id = 'SLKG$S' returning 'updated'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT="$TMPD/out_$CASE"
 PGAPPNAME=slk-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_scrabble_move('SLKG$S', '$VER', '{\"status_message\":\"moved\"}'::jsonb, '[{\"player_id\":\"$P13\",\"score\":999}]'::jsonb)->>'status'" >"$OUT" 2>&1 &
 W2=$!
 track $W2
-wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-second')"
+wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
 reap "$W2" "case G second"
 reap "$W1" "case G first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "updated" ] || fail "case $CASE: the FIRST session must answer 'updated', got '$(head -n1 "$TMPD/first_$CASE")'"
@@ -341,14 +343,14 @@ start_gate
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.games set status = 'finished', finished_at = now() where id = 'SLKE$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
-wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the first session holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
 OUT="$TMPD/out_$CASE"
 PGAPPNAME=slk-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_scrabble_move('SLKE$S', '$VER', '{}'::jsonb, '[{\"player_id\":\"$P9\",\"score\":999}]'::jsonb)->>'status'" >"$OUT" 2>&1 &
 W2=$!
 track $W2
-wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
-wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where application_name = 'slk-$RUN-$CASE-second')"
+wait_for "the move answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
 reap "$W2" "case E move"
 reap "$W1" "case E first backend"
 [ "$(cat "$OUT")" = "lost" ] || fail "case E: expected the move to be 'lost' on an ended game, got '$(cat "$OUT")'"
