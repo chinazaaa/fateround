@@ -529,20 +529,32 @@ describe('a leave that ends the round never publishes a finish another writer al
 
   it("a repair after the seat deletion publishes with its own timestamp and marker; the leave's compare-and-set then replaces nothing", async () => {
     const db = setup()
-    let published: Record<string, unknown> | undefined
-    db.hooks.afterStateDelete = () => {
-      db.hooks.afterStateDelete = undefined
-      void repair(db).then((r: { data: unknown }) => {
-        published = r.data as Record<string, unknown>
-      })
+    // the repair stamps a known time and the leave runs later at a different one, so a leave that overwrote the repair's
+    // finished_at / marker (a lost `onlyIfActive` guard) would be visible
+    const repairAt = '2030-01-01T00:00:00.000Z'
+    const leaveAt = '2030-01-01T00:00:05.000Z'
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      let published: Record<string, unknown> | undefined
+      db.hooks.afterStateDelete = () => {
+        db.hooks.afterStateDelete = undefined
+        vi.setSystemTime(new Date(repairAt))
+        void repair(db).then((r: { data: unknown }) => {
+          published = r.data as Record<string, unknown>
+        })
+        vi.setSystemTime(new Date(leaveAt))
+      }
+      vi.setSystemTime(new Date(leaveAt))
+      expect(await removeScrabblePlayer(db.supabase, 'G', 'B', 'Bob')).toEqual({ error: null })
+      expect(published).toMatchObject({ status: 'already_finished', games_flipped: true })
+      expect(db.session.phase).toBe('finished')
+      expect(db.game.status).toBe('finished')
+      // exactly one finish was published for the round (the repair's), and the leave replaced nothing
+      expect(db.game.finished_at).toBe(repairAt)
+      expect(db.game.finish_bookkeeping).toEqual({ finished_at: repairAt, attempts: 0 })
+    } finally {
+      vi.useRealTimers()
     }
-    expect(await removeScrabblePlayer(db.supabase, 'G', 'B', 'Bob')).toEqual({ error: null })
-    expect(published).toMatchObject({ status: 'already_finished', games_flipped: true })
-    expect(db.session.phase).toBe('finished')
-    expect(db.game.status).toBe('finished')
-    // exactly one finish was published for the round (the repair's), and the leave replaced nothing
-    expect(db.game.finished_at).not.toBeNull()
-    expect(db.game.finish_bookkeeping).toEqual({ finished_at: db.game.finished_at, attempts: 0 })
   })
 
   it('a knockout leave (three seats to two) is not overtaken by a live finish before its seat is deleted', async () => {
