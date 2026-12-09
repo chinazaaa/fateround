@@ -125,6 +125,10 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
       JSON.stringify(patch.left_player_ids ?? null) !== JSON.stringify(sess.left_player_ids ?? null)
     )
       return { status: 'invalid', reason: 'departures_changed' }
+    // a move never changes the rotation either (only the turn index moves within it): a supplied, different turn_order is
+    // `rotation_changed`, an omitted or unchanged one is a normal move (the SQL compares the resulting row with the locked one)
+    if ('turn_order' in patch && JSON.stringify(patch.turn_order ?? null) !== JSON.stringify(sess.turn_order ?? null))
+      return { status: 'invalid', reason: 'rotation_changed' }
     // the RPC rejects two writes to one hand BEFORE any write lands
     if (new Set(writes.map((w) => w.player_id)).size !== writes.length)
       return { status: 'invalid', reason: 'hand_write_duplicate' }
@@ -2341,6 +2345,8 @@ describe('more one-call move guarantees', () => {
     expect(t.uno_sessions[0].turn_deadline_at).toBeTruthy()
     // the resume never rewrites the departure markers (the real RPC rejects a changed list as `departures_changed`)
     expect(t.uno_sessions[0].left_player_ids).toEqual(['C'])
+    // ... nor the rotation: the departed seat C keeps its place (a [A, B, D] resume would be `rotation_changed`)
+    expect(t.uno_sessions[0].turn_order).toEqual(['A', 'B', 'C', 'D'])
   })
 
   it('processUnoCall: a failed session read is an error, not "Session not found"', async () => {
@@ -2611,6 +2617,18 @@ describe('the apply_uno_move fake mirrors the next-seat-has-hand rule', () => {
     expect((await move(t, { uno_called: true }, [{ player_id: 'A', stats: { uno_uno_calls: 1 } }])).data).toEqual({
       status: 'applied',
     })
+  })
+
+  it('rejects a changed rotation (a departed seat dropped from turn_order), and writes nothing; an unchanged or omitted one is a normal move', async () => {
+    const t = going()
+    const before = JSON.stringify(t)
+    const { data } = await move(t, { turn_order: ['A', 'B', 'D'] }, [])
+    expect(data).toEqual({ status: 'invalid', reason: 'rotation_changed' })
+    expect(JSON.stringify(t)).toBe(before)
+    expect((await move(t, { turn_order: ['A', 'B', 'C', 'D'], uno_called: true }, [])).data).toEqual({
+      status: 'applied',
+    })
+    expect((await move(t, { uno_called: false }, [])).data).toEqual({ status: 'applied' })
   })
 
   it('applies a handoff to a seat that holds cards, and a stats-only call that leaves the turn alone', async () => {

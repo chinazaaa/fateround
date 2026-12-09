@@ -187,6 +187,15 @@ describe('processUnoExpireTurn: a deadline-preserving UNO call must not strand a
     expect(rpcs).toEqual(['apply_uno_move'])
   })
 
+  it('a session cleared by Play Again before the retry reads it is a conflict, not "Session not found"; an initial request with no session keeps the refusal', async () => {
+    const { client, rpcs } = makeCounting({ sessionAt: (i) => (i < 3 ? bumped(i) : null) })
+    expect(await processUnoExpireTurn(client, 'G')).toEqual({ skipped: true, conflict: true })
+    expect(rpcs).toEqual([])
+    expect(await processUnoExpireTurn(makeCounting({ sessionAt: () => null }).client, 'G')).toEqual({
+      error: 'Session not found',
+    })
+  })
+
   it('does not retry onto a turn that moved on: a replacement seat that is not due is idle', async () => {
     const { client, rpcs } = makeCounting({
       sessionAt: (i) =>

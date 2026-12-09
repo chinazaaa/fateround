@@ -3725,7 +3725,7 @@ async function expireUnoTurn(
   // the overdue turn the previous attempt asked to be retried for: the retry must not act on a different turn
   let expectTurn: UnoObservedTurn | undefined
   for (let attempt = 0; attempt < UNO_EXPIRY_MAX_ATTEMPTS; attempt++) {
-    last = await expireUnoTurnOnce(supabase, gameId, expectTurn)
+    last = await expireUnoTurnOnce(supabase, gameId, expectTurn, attempt > 0)
     expectTurn = last.retry ? last.turn : undefined
     if (last.retry) {
       last = { skipped: true }
@@ -3779,7 +3779,9 @@ async function expireUnoTurn(
 async function expireUnoTurnOnce(
   supabase: SupabaseClient,
   gameId: string,
-  expectTurn?: UnoObservedTurn
+  expectTurn?: UnoObservedTurn,
+  /** a retry: an earlier attempt of this request already observed a round, so a session that is gone now was reset under it */
+  observedRound = false
 ): Promise<UnoExpiryAttempt> {
   const {
     error: loadError,
@@ -3792,7 +3794,9 @@ async function expireUnoTurnOnce(
     playerNames,
   } = await loadGameState(supabase, gameId)
   if (loadError) return { error: loadError }
-  if (!session) return { error: 'Session not found' }
+  // Play Again cleared the session between this request's attempts: a lost claim (a conflict, as the rechecks answer it), not a
+  // refusal. An initial request with no session keeps 'Session not found'; a failed read above stays an error.
+  if (!session) return observedRound ? { skipped: true } : { error: 'Session not found' }
   if (session.phase === 'finished') return { skipped: true, idle: true }
 
   // The expiry's own outcome decides the answer: a committed finish is success, a lost claim is a conflict and a failed

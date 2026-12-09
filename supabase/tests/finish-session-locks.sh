@@ -121,7 +121,8 @@ ns_held() { [ "$(psqlq -c "select exists (select 1 from pg_locks l join pg_stat_
 cleanup_fixtures() {
   # ONE transaction: the claim mutex first (waited for, bounded; a concurrent claim of this RUN is refused while it is held), then the ownership check, then
   # the termination and the delete. A reservation that is already gone (another run may own this RUN suffix now) raises before any
-  # destructive statement. Failures are REPORTED but never change the exit status of the run (the original failure, if any, stays).
+  # destructive statement. A failure is REPORTED and RETURNED (nonzero): the startup call fails the run, and the exit handler turns an
+  # otherwise passing run into a failure (an earlier failure keeps its own status) so a committed fixture is never left behind silently.
   psqlq -c "do \$cleanup\$ begin
     -- a BOUNDED wait for the claim mutex: another run that is checking this suffix holds it only for its claim statement, so the wait
     -- is short, and a mutex that stays busy fails (reported below) instead of hanging the exit. The reservation is checked AFTER the
@@ -133,21 +134,26 @@ cleanup_fixtures() {
     end if;
     perform pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'fin-$RUN-%' and pid <> pg_backend_pid();
     delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S');
-  end \$cleanup\$" >/dev/null 2>&1 || echo "cleanup: the run's sessions and fixtures (FINL*$S) were left alone or could not be removed (reservation lost, mutex busy or a database error)" >&2
+  end \$cleanup\$" >/dev/null 2>&1 || {
+    echo "cleanup: the run's sessions and fixtures (FINL*$S) were left alone or could not be removed (reservation lost, mutex busy, a locked fixture row or a database error)" >&2
+    return 1
+  }
 }
 cleanup() {
+  # the status the run is ending with (an earlier failure or assertion): a failed fixture cleanup must not replace it, only turn a pass into a failure
+  local rc=$?
   # stop and reap every background client this run started (they may never have reached the server)
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$w" 2>/dev/null || true; done
   [ -n "$TMPD" ] && rm -rf "$TMPD"
-  cleanup_fixtures
+  cleanup_fixtures || { [ "$rc" -ne 0 ] || rc=1; }
   # the namespace is released LAST: until the fixtures are gone no other run can draw this RUN
   [ -n "$NS_PID" ] && { kill "$NS_PID" 2>/dev/null || true; wait "$NS_PID" 2>/dev/null || true; }
   [ -n "$NS_OUT" ] && rm -f "$NS_OUT"
-  return 0
+  exit "$rc"
 }
 trap cleanup EXIT
-cleanup_fixtures
+cleanup_fixtures || { echo "FAIL: the startup cleanup of stale fixtures failed (see above)" >&2; exit 1; }
 # worker outputs live in ONE temp directory that the exit handler removes (also after a failed assertion)
 TMPD="$(mktemp -d)"
 
@@ -180,18 +186,42 @@ wait_for() { # description, sql returning t when satisfied
   done
   fail "timed out waiting for: $1"
 }
+# A background worker reports its OWN backend (pid and start time) as its first output line, and every later check or termination of that
+# worker names that exact backend: an application name alone could belong to another run that drew the same RUN after this run lost its
+# namespace reservation (the claim mutex only protects the fixture cleanup).
+ID_SQL="select pg_backend_pid() || ' ' || (select extract(epoch from backend_start)::text from pg_stat_activity where pid = pg_backend_pid())"
+read_id() { # file, description: sets ID_PID and ID_START from the worker's first line
+  ID_PID=""
+  ID_START=""
+  for _ in $(seq 1 100); do
+    grep -qE '^[0-9]+ [0-9.]+$' "$1" 2>/dev/null && break
+    sleep 0.1
+  done
+  grep -qE '^[0-9]+ [0-9.]+$' "$1" 2>/dev/null || fail "the $2 did not report its backend"
+  read -r ID_PID ID_START < <(grep -m1 -E '^[0-9]+ [0-9.]+$' "$1")
+}
+backend_is() { printf "a.pid = %s and extract(epoch from a.backend_start)::text = '%s' and a.datname = current_database() and a.application_name = '%s'" "$1" "$2" "$3"; }
+terminate_backend() { # pid, start, application name, description: ends exactly that backend, and fails when it is already gone
+  ns_held || fail "the run namespace reservation was lost before the $4 was ended"
+  [ "$(psqlq -c "select pg_terminate_backend(a.pid) from pg_stat_activity a where $(backend_is "$1" "$2" "$3")")" = "t" ] || fail "the $4 backend is gone (this run's own backend could not be ended)"
+  wait_for "the $4 backend ended" "select not exists (select 1 from pg_stat_activity a where a.pid = $1 and extract(epoch from a.backend_start)::text = '$2')"
+}
 start_gate() {
-  PGAPPNAME=fin-$RUN-gate psqlw -c "select pg_advisory_lock($GATE); select pg_sleep(120)" >/dev/null 2>&1 &
+  GATE_ID="$(mktemp -p "$TMPD")"
+  PGAPPNAME=fin-$RUN-gate psqlw -t -A -c "$ID_SQL" -c "select pg_advisory_lock($GATE)" -c "select pg_sleep(120)" >"$GATE_ID" 2>&1 &
   GATE_PID=$!
   track "$GATE_PID"
-  # THIS run's gate backend must hold the exact single-bigint key ($GATE < 2^32: classid 0, objid $GATE, objsubid 1) in
-  # this database: a two-integer advisory lock of another backend with the same objid cannot satisfy the check
-  wait_for "gate held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 0 and l.objid = $GATE and l.objsubid = 1 and l.database = (select oid from pg_database where datname = current_database()) and a.datname = current_database() and a.application_name = 'fin-$RUN-gate')"
+  read_id "$GATE_ID" gate
+  GATE_BPID=$ID_PID
+  GATE_BSTART=$ID_START
+  # THIS run's gate backend (the exact pid and start time it reported) must hold the exact single-bigint key ($GATE < 2^32: classid 0,
+  # objid $GATE, objsubid 1) in this database: a two-integer advisory lock of another backend with the same objid cannot satisfy the check
+  wait_for "gate held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 0 and l.objid = $GATE and l.objsubid = 1 and l.database = (select oid from pg_database where datname = current_database()) and $(backend_is "$GATE_BPID" "$GATE_BSTART" "fin-$RUN-gate"))"
 }
 open_gate() {
-  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-gate'" >/dev/null
-  # the next case's gate is only judged once this one has really gone (its lock is released with its backend)
-  wait_for "the gate closed" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-gate')"
+  # only the gate backend THIS run started (a gate of another run, or a replacement, is never ended); a gate that is already gone fails the run
+  terminate_backend "$GATE_BPID" "$GATE_BSTART" "fin-$RUN-gate" gate
+  rm -f "$GATE_ID"
   # reap the local gate client (its backend was terminated, so a nonzero exit is expected) and stop tracking its PID, so the exit
   # trap can never signal an unrelated process that reused it
   for _ in $(seq 1 100); do kill -0 "$GATE_PID" 2>/dev/null || break; sleep 0.1; done
@@ -233,31 +263,37 @@ P25=00000000-0000-0000-$RUN-00000000f025
 # a RUN reserved through the cleanup transaction. MX is outside the 16-bit RUN space, and derived from this run's reserved RUN, so two
 # runs (different reserved RUNs) never draw the same key: a second run cannot take the mutex while the first still asserts on it.
 MX=$((65536 + 16#$RUN))
-PGAPPNAME=fin-$RUN-mutex psqlw -c "select pg_advisory_lock(1179796557, $MX); select pg_sleep(60)" >/dev/null 2>&1 &
+MX_ID="$(mktemp -p "$TMPD")"
+PGAPPNAME=fin-$RUN-mutex psqlw -t -A -c "$ID_SQL" -c "select pg_advisory_lock(1179796557, $MX)" -c "select pg_sleep(60)" >"$MX_ID" 2>&1 &
 MX_PID=$!
 track "$MX_PID"
-wait_for "claim mutex held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 1179796557 and l.objid = $MX and l.objsubid = 2 and a.datname = current_database() and a.application_name = 'fin-$RUN-mutex')"
+read_id "$MX_ID" "claim mutex holder"
+MX_BPID=$ID_PID
+MX_BSTART=$ID_START
+wait_for "claim mutex held" "select exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'advisory' and l.granted and l.classid = 1179796557 and l.objid = $MX and l.objsubid = 2 and $(backend_is "$MX_BPID" "$MX_BSTART" "fin-$RUN-mutex"))"
 # The refused claimant STAYS CONNECTED while a second connection checks the namespace lock: a claim that took the lock and still answered
 # false would release it as soon as its own connection closed, so a check made after the close could never see it.
 # both files live in TMPD, which the exit trap removes (a failed assertion below exits before any explicit cleanup)
 CL_OUT="$(mktemp -p "$TMPD")"
 CL_SQL="$(mktemp -p "$TMPD")"
-printf 'select %s as got \\gset\n\\echo got=:got\nselect pg_sleep(60);\n' "$(claim_expr "$MX")" >"$CL_SQL"
+printf 'select %s as got \\gset\n\\echo got=:got\nselect pg_backend_pid() as bp, (select extract(epoch from backend_start)::text from pg_stat_activity where pid = pg_backend_pid()) as bs \\gset\n\\echo id=:bp :bs\nselect pg_sleep(60);\n' "$(claim_expr "$MX")" >"$CL_SQL"
 PGAPPNAME=fin-$RUN-claimant psqlw -f "$CL_SQL" >"$CL_OUT" 2>&1 &
 CL_PID=$!
 track "$CL_PID"
 for _ in $(seq 1 100); do grep -q '^got=' "$CL_OUT" && break; sleep 0.1; done
 grep -q '^got=f$' "$CL_OUT" || fail "a claim succeeded while the claim mutex was held (claimant said: $(cat "$CL_OUT"))"
-wait_for "refused claimant still connected" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-claimant')"
+for _ in $(seq 1 100); do grep -q '^id=[0-9]* [0-9.]*$' "$CL_OUT" && break; sleep 0.1; done
+read -r CL_BPID CL_BSTART < <(sed -n 's/^id=//p' "$CL_OUT" | head -n1)
+[ -n "${CL_BPID:-}" ] || fail "the refused claimant did not report its backend"
+wait_for "refused claimant still connected" "select exists (select 1 from pg_stat_activity a where $(backend_is "$CL_BPID" "$CL_BSTART" "fin-$RUN-claimant"))"
 [ "$(psqlq -c "select exists (select 1 from pg_locks l where l.locktype = 'advisory' and l.granted and l.classid = 1179796556 and l.objid = $MX and l.objsubid = 2 and l.database = (select oid from pg_database where datname = current_database()))")" = "f" ] || fail "a refused claim holds the namespace lock while connected"
-psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-claimant'" >/dev/null
+terminate_backend "$CL_BPID" "$CL_BSTART" "fin-$RUN-claimant" claimant
 for _ in $(seq 1 100); do kill -0 "$CL_PID" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$CL_PID" 2>/dev/null && fail "the claimant client did not exit after its backend was terminated"
 wait "$CL_PID" 2>/dev/null || true
 untrack "$CL_PID"
 rm -f "$CL_OUT" "$CL_SQL"
-psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-mutex'" >/dev/null
-wait_for "claim mutex released" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-mutex')"
+terminate_backend "$MX_BPID" "$MX_BSTART" "fin-$RUN-mutex" "claim mutex holder"
 for _ in $(seq 1 100); do kill -0 "$MX_PID" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$MX_PID" 2>/dev/null && fail "the mutex client did not exit after its backend was terminated"
 wait "$MX_PID" 2>/dev/null || true
