@@ -187,6 +187,13 @@ export function makeScrabbleDb(init: {
           })
         // the real RPC waits for the departing seat: publishing now would start the bookkeeping with its old score
         if (leavePending()) return ok({ status: 'lost', reason: 'leave_pending', games_flipped: false })
+        // the repair applies the live finish's rotation rule
+        const repairPatch = (args.p_session_patch ?? {}) as Row
+        if (
+          'turn_order' in repairPatch &&
+          JSON.stringify(repairPatch.turn_order) !== JSON.stringify(session.turn_order)
+        )
+          return ok({ status: 'invalid', reason: 'turn_order', games_flipped: false })
         const flipped = game.status === 'active'
         if (flipped) flipGame()
         return ok({ status: 'already_finished', games_flipped: flipped })
@@ -259,6 +266,8 @@ export function makeScrabbleDb(init: {
       }
       if (op === 'update' && table === 'scrabble_sessions') {
         Object.assign(session, payload as Row)
+        // the database trigger advances the version on EVERY write, even when the write supplies the stored timestamp
+        session.updated_at = bump()
         hooks.afterSessionWrite?.()
         return { data: [{ id: session.id }], error: null }
       }

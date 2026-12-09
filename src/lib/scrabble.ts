@@ -1194,7 +1194,13 @@ export async function canScrabblePlayAgain(
   if (gameStatus !== 'active') return false
 
   const { data: session } = await supabase.from('scrabble_sessions').select('phase').eq('game_id', gameId).maybeSingle()
-  return session?.phase === 'finished'
+  if (session?.phase !== 'finished') return false
+  // An ACTIVE game whose session is already finished is a round whose result is not published yet (a leave wrote the session and
+  // has not flipped the games row). Replaying now would reset the game and skip the publication (and its bookkeeping). Publish it
+  // first through the finish function's repair path; a repair that does not publish (error, leave still pending, round changed)
+  // refuses the replay, and the host retries. A live (`playing`) session is never touched here.
+  const repaired = await finalizeScrabbleSession(supabase, gameId, 'Game over')
+  return !repaired.error && !repaired.skipped
 }
 
 /** Play again — keep the finished session so initialize can re-deal on rematch. */

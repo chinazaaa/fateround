@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import {
+  canScrabblePlayAgain,
   finishExpiredScrabbleGame,
   finishScrabbleGameEarly,
   processScrabbleExchange,
@@ -738,5 +739,67 @@ describe('a lost or repeated finish is only a success once the game is published
       db.game.finished_at = '2026-01-01T00:00:05.000Z'
     }
     expect(await finishScrabbleGameEarly(db.supabase, 'G')).toEqual({ error: null })
+  })
+})
+
+describe('Play Again never skips the publication of a leave-ended round', () => {
+  it('an active game whose session a leave finished (games row still active) is published before the replay is allowed', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    expect(await canScrabblePlayAgain(db.supabase, 'G', 'active')).toBe(true)
+    expect(db.rpcCalls.map((c) => c.name)).toEqual(['finish_scrabble_session'])
+    expect(db.game.status).toBe('finished')
+    expect(db.game.finish_bookkeeping).not.toBeNull()
+  })
+
+  it('a repair that cannot publish (the leaver seat is still there) refuses the replay and publishes nothing', async () => {
+    const db = setup({ session: { phase: 'finished', turn_order: ['A'] } })
+    expect(await canScrabblePlayAgain(db.supabase, 'G', 'active')).toBe(false)
+    expect(db.game.status).toBe('active')
+    expect(db.game.finish_bookkeeping ?? null).toBeNull()
+  })
+
+  it('a live (playing) round is never touched and is not replayable', async () => {
+    const db = setup()
+    expect(await canScrabblePlayAgain(db.supabase, 'G', 'active')).toBe(false)
+    expect(db.rpcCalls).toEqual([])
+    expect(db.session.phase).toBe('playing')
+  })
+
+  it('a published game replays without another finish', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    expect(await canScrabblePlayAgain(db.supabase, 'G', 'finished')).toBe(true)
+    expect(db.rpcCalls).toEqual([])
+  })
+})
+
+describe('the fixture mirrors the database on version and rotation', () => {
+  it('a direct session write that supplies the stored timestamp still advances the version', async () => {
+    const db = setup()
+    const before = db.session.updated_at
+    await db.supabase.from('scrabble_sessions').update({ updated_at: before, status_message: 'x' }).eq('game_id', 'G')
+    expect(db.session.updated_at).not.toBe(before)
+    const stale = await db.supabase.rpc('apply_scrabble_move', {
+      p_game_id: 'G',
+      p_expected_updated_at: before,
+      p_session_patch: {},
+      p_state_writes: [],
+      p_start_turn_clock: false,
+    })
+    expect(stale.data).toMatchObject({ status: 'lost' })
+  })
+
+  it('the repair of a finished session rejects a changed rotation and accepts the stored one', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    const call = (turn_order: unknown) =>
+      db.supabase.rpc('finish_scrabble_session', {
+        p_game_id: 'G',
+        p_expected_updated_at: db.session.updated_at,
+        p_session_patch: { turn_order },
+        p_state_writes: [],
+        p_round: null,
+      })
+    expect((await call(['B'])).data).toMatchObject({ status: 'invalid', reason: 'turn_order', games_flipped: false })
+    expect(db.game.status).toBe('active')
+    expect((await call(db.session.turn_order)).data).toMatchObject({ status: 'already_finished', games_flipped: true })
   })
 })

@@ -401,6 +401,11 @@ begin
        ) then
       return jsonb_build_object('status', 'lost', 'reason', 'leave_pending', 'games_flipped', false);
     end if;
+    -- A finish never changes the rotation (same rule as the live path below, checked after the leave wait so a stale finish during a
+    -- pending leave stays `lost`): a supplied rotation that differs from the stored one is `invalid`, an omitted or unchanged one repairs.
+    if p_session_patch ? 'turn_order' and v_next.turn_order is distinct from v_session.turn_order then
+      return jsonb_build_object('status', 'invalid', 'reason', 'turn_order', 'games_flipped', false);
+    end if;
     -- the instant the result is PUBLISHED (taken right before the games write, after every earlier lock wait)
     v_now := clock_timestamp();
     update public.games

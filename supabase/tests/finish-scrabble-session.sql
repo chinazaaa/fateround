@@ -279,6 +279,22 @@ begin
   perform pg_temp.assert_eq('3j the retry after the seat is gone publishes', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'finished,true');
 end $$;
 
+-- 3k. The repair applies the live finish's rotation rule: a supplied turn_order that differs from the stored rotation is `invalid` /
+--     turn_order and publishes nothing; an omitted or unchanged one repairs; a pending leave is still checked first (`lost`).
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GS3K', 42);
+  v_out jsonb;
+begin
+  update public.scrabble_sessions set phase = 'finished' where game_id = 'GS3K';
+  v_out := public.finish_scrabble_session('GS3K', v_v, jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(421), pg_temp.pid(422))), '[]'::jsonb);
+  perform pg_temp.assert_eq('3k a changed rotation is invalid', v_out->>'status' || ',' || (v_out->>'reason') || ',' || (v_out->>'games_flipped'), 'invalid,turn_order,false');
+  perform pg_temp.assert_eq('3k nothing was published', (pg_temp.g('GS3K')).status, 'active');
+  perform pg_temp.assert_eq('3k no marker owed', (pg_temp.g('GS3K')).finish_bookkeeping is null, true);
+  v_out := public.finish_scrabble_session('GS3K', v_v, jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(421), pg_temp.pid(422), pg_temp.pid(423))), '[]'::jsonb);
+  perform pg_temp.assert_eq('3k the unchanged rotation repairs', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'already_finished,true');
+end $$;
+
 -- 3c. A finished session whose game was ALREADY published (a leave or another finish got there first): the repair flips nothing,
 --     leaves the published finished_at and marker alone, and reports that finished_at.
 do $$
