@@ -13,6 +13,8 @@ export type Row = Record<string, unknown>
 
 export type ScrabbleDb = ReturnType<typeof makeScrabbleDb>
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 const FORBIDDEN_PATCH_KEYS = [
   'id',
   'game_id',
@@ -58,6 +60,7 @@ export function makeScrabbleDb(init: {
     ...init.game,
   }
   const { session, states, players } = init
+  const seatIds = new Set(states.map((s) => s.player_id)) // the fixture's short seat ids, even after a seat leaves
   let version = 0
   const rpcCalls: { name: string; args: Row }[] = []
   const directWrites: string[] = []
@@ -91,6 +94,8 @@ export function makeScrabbleDb(init: {
     const seen = new Set<unknown>()
     for (const w of writes as Row[]) {
       if (!w || typeof w !== 'object' || typeof w.player_id !== 'string') return null
+      // PostgreSQL rejects an id that is not a uuid before anything else is compared (fixture seats use short ids and are exempt)
+      if (!UUID_RE.test(w.player_id) && !seatIds.has(w.player_id)) return null
       if (seen.has(w.player_id)) return null
       seen.add(w.player_id)
       if ('rack' in w && !(Array.isArray(w.rack) && (w.rack as unknown[]).every((t) => typeof t === 'string')))

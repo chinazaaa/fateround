@@ -736,7 +736,7 @@ describe('a lost or repeated finish is only a success once the game is published
         p_game_id: 'G',
         p_expected_updated_at: version,
         p_session_patch: {},
-        p_state_writes: [{ player_id: 'gone', score: 1 }],
+        p_state_writes: [{ player_id: '00000000-0000-4000-8000-00000000dead', score: 1 }],
         p_round: null,
       })
     expect((await call('older')).data).toMatchObject({ status: 'lost', games_flipped: false })
@@ -787,6 +787,32 @@ describe('Play Again never skips the publication of a leave-ended round', () => 
     expect(db.game.status).toBe('active')
     expect(await canScrabblePlayAgain(asRole('service_role') as never, 'G', 'active')).toBe(true)
     expect(db.game.status).toBe('finished')
+  })
+
+  it('the repair is bound to the round the replay check observed: a later round B is never published by it', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    // The check read round A's finished session and paused; round A is published elsewhere, Play Again + Start open round B (playing).
+    let sessionReads = 0
+    const paused = {
+      rpc: db.supabase.rpc,
+      from: (table: string) => {
+        if (table === 'scrabble_sessions' && (sessionReads += 1) === 2) {
+          db.game.status = 'active'
+          db.game.finished_at = null
+          db.game.finish_bookkeeping = null
+          db.game.sessions_played = 2
+          db.game.session_started_at = '2026-01-02T00:00:00.000Z'
+          db.session.phase = 'playing'
+        }
+        return db.supabase.from(table)
+      },
+    }
+    expect(await canScrabblePlayAgain(paused as never, 'G', 'active')).toBe(false)
+    expect(db.rpcCalls[0].args.p_round).toEqual({ session_started_at: '2026-01-01T00:00:00.000Z', sessions_played: 1 })
+    expect(db.game.status).toBe('active')
+    expect(db.game.finished_at).toBeNull()
+    expect(db.game.finish_bookkeeping).toBeNull()
+    expect(db.session.phase).toBe('playing')
   })
 
   it('a live (playing) round is never touched and is not replayable', async () => {
