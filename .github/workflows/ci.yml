@@ -1444,6 +1444,19 @@ jobs:
           DB="postgresql://postgres:postgres@127.0.0.1:54322/postgres" \
             supabase/tests/players-join-rules-lock.sh
 
+      # Host leave: the successor / finish decision of settle_host_leave, end_game_if_host_alone,
+      # remove_player_if_game_open, claim_host_transfer and the players triggers (one transaction, rolled back).
+      - name: Host leave settlement
+        run: |
+          psql "postgresql://postgres:postgres@127.0.0.1:54322/postgres" -v ON_ERROR_STOP=1 \
+            -f supabase/tests/settle-host-leave.sql
+
+      # Several sessions: each of those functions against a concurrent join, delete, update, claim or finish.
+      - name: Host leave settlement under concurrent callers
+        run: |
+          DB="postgresql://postgres:postgres@127.0.0.1:54322/postgres" \
+            supabase/tests/settle-host-leave-locks.sh
+
   security:
     name: Security Scan
     runs-on: ubuntu-latest

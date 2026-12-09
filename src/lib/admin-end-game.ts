@@ -54,9 +54,10 @@ export type AdminEndGameOptions = {
 /**
  * Bulk-finish a game's active rounds and, for Two Truths, fold each finished round's hidden lie and guesses back
  * into `ttl_metadata` (the bulk update bypasses the normal end-of-round path, so an ended game would otherwise
- * render its last round with no lie highlighted). Idempotent. `startedNoLaterThan` binds it to the rounds of a
- * finished session: Play Again deletes the old rounds and a new session's rounds start after the old
- * `finished_at`, so a late cleanup can never touch a live game's round.
+ * render its last round with no lie highlighted). Idempotent. Not bound in time: the rounds' `started_at` is
+ * stamped by the application clock and the finish's `finished_at` by the database clock, so a comparison of the two can
+ * exclude the finished session's own rounds (they would stay active and unrevealed forever). A host-left caller binds to the
+ * session another way (`completeHostLeftCleanup` checks the locked game row still names its finish).
  *
  * The messages are neutral about the game: callers know whether it is still endable and say what to retry.
  */
@@ -64,18 +65,15 @@ async function finishGameRounds(
   supabase: SupabaseClient,
   gameId: string,
   gameType: ReturnType<typeof parseGameType>,
-  endedAt: string,
-  startedNoLaterThan?: string
+  endedAt: string
 ): Promise<string | null> {
-  let update = supabase
+  const { error } = await supabase
     .from('rounds')
     .update({ status: 'finished', ended_at: endedAt })
     .eq('game_id', gameId)
     .eq('status', 'active')
-  if (startedNoLaterThan) update = update.lte('started_at', startedNoLaterThan)
-  const { error } = await update
   if (error) return internalErrorMessage('admin-end-game', error)
-  if (isTwoTruthsGame(gameType) && !(await revealFinishedTtlRounds(supabase, gameId, startedNoLaterThan))) {
+  if (isTwoTruthsGame(gameType) && !(await revealFinishedTtlRounds(supabase, gameId))) {
     return 'Could not reveal every Two Truths round'
   }
   return null
@@ -84,7 +82,7 @@ async function finishGameRounds(
 /**
  * The ONE cleanup of a finished session's leftovers: its rounds (plus the Two Truths reveal), and the per-feature
  * session data that is deleted rather than kept (Codewords chat; Anonymous Messages messages and bans, which the
- * Secret Message Board shares). Rounds are bound in time to `finishedAt`, the `finished_at` the finish wrote. The chat, messages and
+ * Secret Message Board shares). `finishedAt` is the `finished_at` the finish wrote (the round end time). Rounds are not bound by comparing it with their `started_at` (two different clocks, see `finishGameRounds`). The chat, messages and
  * bans are wiped whole, as the finish paths on dev do: those tables carry no session column and their writers stamp the
  * application clock, so a time bound would either keep a late write or compare two clocks. A cleanup that straddles a Play Again
  * can therefore reach the replay's rows (accepted limit, fence PR F1). Idempotent. Runs every step and reports the first failure
@@ -96,7 +94,7 @@ export async function cleanupFinishedSession(
   gameType: ReturnType<typeof parseGameType>,
   finishedAt: string
 ): Promise<string | null> {
-  const roundsError = await finishGameRounds(supabase, gameId, gameType, finishedAt, finishedAt)
+  const roundsError = await finishGameRounds(supabase, gameId, gameType, finishedAt)
   let wipeError: string | null = null
   if (isCodewordsGame(gameType)) {
     wipeError = (await clearCodewordsChat(supabase, gameId)).error
@@ -113,16 +111,24 @@ function sameInstant(a: string, b: string): boolean {
   return !Number.isNaN(ms(a)) && ms(a) === ms(b) && micros(a) === micros(b)
 }
 
-/** True while the game is still the finished session that `finishedAt` names (no Play Again has reopened or re-finished it since). */
-export async function isFinishedAt(supabase: SupabaseClient, gameId: string, finishedAt: string): Promise<boolean> {
-  const { data } = await supabase.from('games').select('status, finished_at').eq('id', gameId).maybeSingle()
+/**
+ * True while the game is still the finished session that `finishedAt` names (no Play Again has reopened or re-finished it since),
+ * false when it is confirmed to be something else, and null when the game could not be read (neither is then established).
+ */
+export async function isFinishedAt(
+  supabase: SupabaseClient,
+  gameId: string,
+  finishedAt: string
+): Promise<boolean | null> {
+  const { data, error } = await supabase.from('games').select('status, finished_at').eq('id', gameId).maybeSingle()
+  if (error) return null
   return data?.status === 'finished' && !!data.finished_at && sameInstant(finishedAt, data.finished_at)
 }
 
 /**
  * Finish the leftovers of a host-left finish (see `end_game_if_host_alone` / `settle_host_leave`). Does nothing unless the game is
  * currently a finished session that was ended by a host leaving, and runs the shared cleanup (rounds and Codewords chat
- * bound in time to that session's own `finished_at`), so a Play Again game under the same id (status no longer
+ * bound to the finish the locked game row still names), so a Play Again game under the same id (status no longer
  * `finished`) is never touched. Called only by the request that committed (or settled) the finish; nothing re-runs it on a later leave
  * of the retained host seat (accepted limit: a failed cleanup is logged and not retried, as on dev).
  */

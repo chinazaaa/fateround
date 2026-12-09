@@ -233,6 +233,9 @@ function builder(table: string) {
     }
     if (patch) {
       if (table === 'rounds' && failFinishRounds) return { data: null, error: { message: 'cleanup unreachable' } }
+      if (table === 'rounds' && failTtlMetadataUpdate && 'ttl_metadata' in patch) {
+        return { data: null, error: { message: 'reveal write failed' } }
+      }
       if (table === 'rounds') roundUpdateLog.push(patch)
       if (table === 'games' && failLinkageClear && Object.keys(patch).join() === 'host_user_id') {
         onSettleFail?.()
@@ -244,6 +247,10 @@ function builder(table: string) {
       return { data: rows.map((r) => ({ ...r })), error: null }
     }
     if (table === 'players' && failPlayersRead) return { data: null, error: { message: 'read failed' } }
+    if (table === 'games' && failGamesReads && failGamesReads.count > 0 && selectedCols === failGamesReads.cols) {
+      failGamesReads.count--
+      return { data: null, error: { message: 'read failed' } }
+    }
     if (table === 'games' && failHostStateRead && selectedCols?.includes('host_player_id, host_user_id')) {
       return { data: null, error: { message: 'read failed' } }
     }
@@ -327,6 +334,10 @@ let onSettleFail: (() => void) | null = null
 let settleResults: Array<Record<string, unknown>> = []
 /** The post-finish round cleanup (the rounds update) fails. */
 let failFinishRounds = false
+/** Only the Two Truths reveal write (a rounds update that folds `ttl_metadata`) fails: the round status update still lands. */
+let failTtlMetadataUpdate = false
+/** The next N reads of the games table that select exactly these columns fail (the game cannot be read). */
+let failGamesReads: { cols: string; count: number } | null = null
 /** Every settle_host_leave call: its arguments and whether the leaver's seat row existed when it ran. */
 let settleCalls: Array<{ args: SettleArgs; seatExisted: boolean }> = []
 /** Every settle_host_leave ATTEMPT, recorded at RPC entry (before any failure budget), so an unreachable call still counts. */
@@ -752,6 +763,8 @@ beforeEach(() => {
   settleResults = []
   afterSettleAnswer = null
   failFinishRounds = false
+  failTtlMetadataUpdate = false
+  failGamesReads = null
   settleCalls = []
   wipeFailBudget = 0
   wordRushSync.syncCalls = 0
@@ -1146,7 +1159,7 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
     expect(tables.rounds[0].status).toBe('active')
   })
 
-  it('a database-function finish cleans up the rounds of the session it ended, and nothing newer', async () => {
+  it('a database-function finish cleans up every active round of the session it ended (no clock comparison; a replay is excluded by the game row, above)', async () => {
     setup('trivia')
     removal.uno.onCall = null
     tables.players = tables.players.filter((p) => p.id === HOST_PID)
@@ -1155,11 +1168,11 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
     beforeEndCheck = () => Object.assign(tables.games[0], { session_started_at: 'S2' })
     tables.rounds = [
       { id: 'old', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' },
-      { id: 'newer', game_id: 'ABCD', status: 'active', started_at: '2999-01-01T00:00:00.000Z' },
+      { id: 'ahead', game_id: 'ABCD', status: 'active', started_at: '2999-01-01T00:00:00.000Z' },
     ]
     const res = await leave()
     expect(res.status).toBe(200)
-    expect(tables.rounds.map((r) => r.status)).toEqual(['finished', 'active'])
+    expect(tables.rounds.map((r) => r.status)).toEqual(['finished', 'finished'])
   })
 })
 
@@ -1277,7 +1290,7 @@ describe('DELETE /api/players: an older leave never finishes a REPLAYED session'
 })
 
 describe('DELETE /api/players: a finish observed by the settlement is cleaned up per generation', () => {
-  it('a finish of the SAME generation (only session_started_at moved) is cleaned up even when the settlement merely observed it', async () => {
+  it('a finish of the SAME generation (only session_started_at moved) that the settlement merely observed is left to the request that committed it', async () => {
     setup('trivia')
     answerWithHandoff = false
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
@@ -1297,6 +1310,24 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
       session_changed: true,
       replayed: false,
     })
+    expect(tables.rounds.map((r) => r.status)).toEqual(['active'])
+  })
+
+  it('...but one it may have committed itself (the settlement answer was lost, the retry observes the finish) is cleaned up', async () => {
+    setup('trivia')
+    answerWithHandoff = false
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
+    afterPlayerDelete = () =>
+      Object.assign(tables.games[0], {
+        status: 'finished',
+        result_reason: 'host_ended',
+        finished_at: FINISHED_AT,
+        session_started_at: 'S2',
+      })
+    settleFailBudget = 1
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: false, replayed: false })
     expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
   })
 
@@ -1311,7 +1342,9 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
         finished_at: FINISHED_AT,
         session_started_at: 'S2',
       })
-    // The settlement observed the finish at FINISHED_AT; by the time the cleanup reads the row, a NEW session has finished.
+    // The settlement observed the finish at FINISHED_AT (after an error of its own, so it owns the cleanup); by the time the cleanup
+    // reads the row, a NEW session has finished.
+    settleFailBudget = 1
     afterSettleAnswer = () => Object.assign(tables.games[0], { finished_at: '2026-05-05T06:06:06.000Z' })
     const res = await leave()
     expect(res.status).toBe(200)
@@ -2441,6 +2474,232 @@ describe('DELETE /api/players: a Two Truths host-left finish whose reveal failed
     } finally {
       log.mockRestore()
     }
+  })
+})
+
+describe('DELETE /api/players: a Two Truths reveal that fails AFTER its round closed is retried and published', () => {
+  const seedTwoTruthsRound = (startedAt = '2000-01-01T00:00:00.000Z') => {
+    tables.rounds = [
+      {
+        id: 'r1',
+        game_id: 'ABCD',
+        status: 'active',
+        started_at: startedAt,
+        ttl_metadata: { statements: ['a', 'b', 'c'] },
+      },
+    ]
+    tables.ttl_round_lies = [{ round_id: 'r1', lie_index: 2 }]
+    tables.ttl_guesses = [
+      { id: 'g1', round_id: 'r1', player_id: OTHER_PID, guessed_index: 0, is_correct: false, points: 0, guessed_at: 1 },
+    ]
+  }
+  const published = () => tables.rounds[0].ttl_metadata as { lie_index?: number; guesses?: unknown[] }
+
+  it('the round is already finished but its metadata write failed: the repeat leave publishes the lie and the guesses', async () => {
+    hostOnly('two_truths')
+    seedTwoTruthsRound()
+    failTtlMetadataUpdate = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { error: string }).error).toMatch(/try again/i)
+      // The status update landed, the reveal did not: a retry that only looked at ACTIVE rounds would leave it so forever.
+      expect(tables.rounds[0].status).toBe('finished')
+      expect(published().lie_index).toBeUndefined()
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      failTtlMetadataUpdate = false
+      const done = await leave()
+      expect(done.status).toBe(200)
+      expect(((await done.json()) as { retained?: boolean }).retained).toBe(true)
+      expect(published().lie_index).toBe(2)
+      expect(published().guesses).toHaveLength(1)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('a round the application clock stamped AFTER the database finish time is still closed and revealed', async () => {
+    hostOnly('two_truths')
+    // FINISHED_AT is database time; Two Truths stamps started_at with the application clock, which can run ahead of it.
+    seedTwoTruthsRound('2999-01-01T00:00:00.000Z')
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.rounds[0].status).toBe('finished')
+    expect(published().lie_index).toBe(2)
+    expect(published().guesses).toHaveLength(1)
+  })
+
+  it('the last successor leaves after the end check: the guarded removal finishes the game, the reveal fails, and the leave is NOT answered as a success', async () => {
+    setup('two_truths')
+    seedTwoTruthsRound()
+    beforeSeatDelete = () => {
+      tables.players = tables.players.filter((p) => p.id === HOST_PID)
+    }
+    failTtlMetadataUpdate = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      // A 200 here would make the leave button drop the credential, and nothing would ever retry the reveal.
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { error: string }).error).toMatch(/try again/i)
+      expect(tables.games[0].status).toBe('finished')
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      failTtlMetadataUpdate = false
+      const done = await leave()
+      expect(done.status).toBe(200)
+      expect(published().lie_index).toBe(2)
+      expect(published().guesses).toHaveLength(1)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('control: the same race with a reveal that works is a retained success', async () => {
+    setup('two_truths')
+    seedTwoTruthsRound()
+    beforeSeatDelete = () => {
+      tables.players = tables.players.filter((p) => p.id === HOST_PID)
+    }
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(published().lie_index).toBe(2)
+  })
+})
+
+describe('DELETE /api/players: a finish another leave committed is not cleaned up twice', () => {
+  const room = () => {
+    hostOnly('codewords')
+    tables.codewords_messages = [{ id: 'm1', game_id: 'ABCD' }]
+  }
+  it('a finish this request only OBSERVED (the racing leave cleans up after it) keeps its chat untouched', async () => {
+    room()
+    beforeEndCheck = () =>
+      Object.assign(tables.games[0], { status: 'finished', finished_at: FINISHED_AT, result_reason: 'host_ended' })
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(endCalls[0]).toMatchObject({ status: 'finished', finished_now: false })
+    expect(tables.codewords_messages).toHaveLength(1)
+  })
+  it('a finish this request committed itself wipes the chat (control)', async () => {
+    room()
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.codewords_messages).toHaveLength(0)
+  })
+  it("an end check that errored AFTER committing hides this request's own finish: the repeat that observes it still cleans up", async () => {
+    room()
+    endCommitThenLose = 1
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(endCalls.map((c) => c.finished_now)).toEqual([true, false])
+    expect(tables.codewords_messages).toHaveLength(0)
+  })
+})
+
+describe('DELETE /api/players: bookkeeping after a host-left finish needs a verified finish', () => {
+  it('a finish identity read that keeps failing is logged and runs no bookkeeping against an unverified finish', async () => {
+    hostOnly('trivia')
+    failGamesReads = { cols: 'status, finished_at', count: 99 }
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(200)
+      expect(bookkeeping.calls).toEqual([])
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('could not be verified'))
+    } finally {
+      log.mockRestore()
+    }
+  })
+  it('a single failed read is read again, and the bookkeeping the finish owes still runs', async () => {
+    hostOnly('trivia')
+    failGamesReads = { cols: 'status, finished_at', count: 1 }
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
+  })
+  it('a finish that is confirmed to be a different one is skipped without an error log (control)', async () => {
+    hostOnly('trivia')
+    afterFirstGamesRead = null
+    beforeEndCheck = null
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      // The Play Again that reopened the room finishes it again before the bookkeeping runs.
+      afterPlayerDelete = null
+      const res = await leave()
+      expect(res.status).toBe(200)
+    } finally {
+      log.mockRestore()
+    }
+    expect(bookkeeping.calls).toHaveLength(1)
+  })
+})
+
+describe('DELETE /api/players: the credential is checked before a repeat is advised after a removal error', () => {
+  const rotate = () => {
+    tables.players.find((p) => p.id === HOST_PID)!.resume_token = 'ROTATED1'
+  }
+  it('the removal fails, the settlement is unreachable and another device took the seat over: no repeat is advised', async () => {
+    setup('trivia')
+    removalRejected = 'present'
+    settleFailBudget = 99
+    onSettleFail = rotate
+    const res = await leave()
+    expect(res.status).toBe(409)
+    const body = (await res.json()) as { error: string; handoff?: string }
+    expect(body.handoff).toBe('unresolved')
+    expect(body.error).not.toMatch(/try again|retry/i)
+  })
+  it('the removal fails, the settlement answers, and another device took the seat over: the same answer', async () => {
+    setup('trivia')
+    removalRejected = 'present'
+    afterSettleAnswer = rotate
+    const res = await leave()
+    expect(res.status).toBe(409)
+    expect(((await res.json()) as { error: string }).error).toMatch(/no longer signed in/i)
+  })
+  it('the generic removal read-back sees the rotated credential too', async () => {
+    setup('trivia')
+    removalRejected = 'present'
+    beforeSeatDelete = rotate
+    const res = await leave()
+    expect(res.status).toBe(409)
+  })
+  it('control: the seat is open and the credential still matches, so the removal error stands', async () => {
+    setup('trivia')
+    removalRejected = 'present'
+    settleFailBudget = 99
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(((await res.json()) as { error: string }).error).not.toMatch(/no longer signed in/i)
+  })
+})
+
+describe('DELETE /api/players: an unreadable Codewords game is not a finished round', () => {
+  const unreadable = () => {
+    failGamesReads = { cols: 'status', count: 99 }
+  }
+  it('removal error, seat open, game unreadable (settlement unreachable): neither "the round ended" nor "repeat it" is claimed', async () => {
+    setup('codewords')
+    removalRejected = 'present'
+    settleFailBudget = 99
+    onSettleFail = unreadable
+    const res = await leave()
+    expect(res.status).toBe(500)
+    const { error } = (await res.json()) as { error: string }
+    expect(error).not.toMatch(/round has ended/i)
+    expect(error).not.toMatch(/try again/i)
+    expect(error).toMatch(/could not be read/i)
+  })
+  it('the same when the settlement answered', async () => {
+    setup('codewords')
+    removalRejected = 'present'
+    afterSettleAnswer = unreadable
+    const res = await leave()
+    expect(res.status).toBe(500)
+    const { error } = (await res.json()) as { error: string }
+    expect(error).not.toMatch(/round has ended/i)
+    expect(error).toMatch(/could not be read/i)
   })
 })
 

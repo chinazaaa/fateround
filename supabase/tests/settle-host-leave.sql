@@ -165,10 +165,14 @@ select pg_temp.assert_eq('9c other user linkage kept', (pg_temp.g('STD')).host_u
 --     to; a game that merely STARTED (same sessions_played) still is.
 select pg_temp.mk('STT', 'active');
 delete from public.players where id in (pg_temp.early('STT'), pg_temp.late('STT'));
-update public.games set sessions_played = 5 where id = 'STT';
+-- The caller captured a NULL session_started_at (pg_temp.settle passes none); the game since STARTED, so its start time is set
+-- and differs from the captured one. Only the generation (sessions_played) decides whether the leave is of this session.
+update public.games set sessions_played = 5, session_started_at = now() where id = 'STT';
 select pg_temp.assert_eq('9d replay: settled, not finished', pg_temp.settle('STT', true, 1)->>'status', 'settled');
 select pg_temp.assert_eq('9d replay: still active', (pg_temp.g('STT')).status, 'active');
-select pg_temp.assert_eq('9d the same session (sessions_played equal) is finished', pg_temp.settle('STT', true, 5)->>'status', 'finished');
+select pg_temp.assert_eq('9d the same generation, a start time that moved since the capture: finished', pg_temp.settle('STT', true, 5)->>'status', 'finished');
+select pg_temp.assert_eq('9d a repeat only observes the finish', pg_temp.settle('STT', true, 5)->>'finished_now', 'false');
+select pg_temp.assert_eq('9d ...and the room is finished host_ended', (pg_temp.g('STT')).result_reason, 'host_ended');
 
 -- 10. A game that is gone, and NULL arguments.
 select pg_temp.assert_eq('10 missing', public.settle_host_leave('NOPE1', pg_temp.hostid('ST1'), null, null, 1, false)->>'status', 'game_missing');

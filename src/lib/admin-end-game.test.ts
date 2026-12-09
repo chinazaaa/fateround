@@ -242,12 +242,13 @@ describe('adminEndGame — an unguarded end that cannot reveal says the game is 
 })
 
 describe('cleanupFinishedSession — the one session-bound cleanup', () => {
-  it('finishes the rounds of the finished session only, and reveals Two Truths for the same bound', async () => {
+  it('finishes the active rounds and reveals Two Truths, with no started_at bound (application vs database clock)', async () => {
     const { supabase, recorded } = mockSupabase()
     expect(await cleanupFinishedSession(supabase, 'G', 'two_truths', FINISHED_AT)).toBeNull()
     expect(recorded.roundUpdates).toBe(1)
-    expect(recorded.roundBounds).toEqual([['started_at', FINISHED_AT]])
-    expect(revealFinishedTtlRounds).toHaveBeenCalledWith(supabase, 'G', FINISHED_AT)
+    // A round stamped by an application clock that runs ahead of the database finish must still be closed and revealed.
+    expect(recorded.roundBounds).toEqual([])
+    expect(revealFinishedTtlRounds).toHaveBeenCalledWith(supabase, 'G')
   })
 
   it('wipes the whole Codewords chat (no time bound: the chat carries no session column)', async () => {
@@ -303,10 +304,11 @@ describe('completeHostLeftCleanup — recovery bound to the finished session', (
     finished_at: FINISHED_AT,
   }
 
-  it('runs the shared cleanup bound to the session finished_at', async () => {
+  it('runs the shared cleanup for the finish the locked row names (no round time bound)', async () => {
     const { supabase, recorded } = mockSupabase({ gameRow: FINISHED })
     expect(await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)).toEqual({ finished: true, error: null })
-    expect(recorded.roundBounds).toEqual([['started_at', FINISHED_AT]])
+    expect(recorded.roundUpdates).toBe(1)
+    expect(recorded.roundBounds).toEqual([])
     expect(revealFinishedTtlRounds).toHaveBeenCalledTimes(1)
   })
 

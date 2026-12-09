@@ -603,7 +603,14 @@ wait_for "the seat lock is held (case H2)" "select exists (select 1 from pg_stat
 OUT_H2="$OUT_DIR/out_h2"
 worker "claim2" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.claim_host_transfer('$GH', '$CLAIMANT', 'tok-none-$RUN', 60)->>'status'" >"$OUT_H2" 2>&1 &
 CLAIM2_PID=$!
-wait_for "the claim with no transfer answers while the claimant's seat is still locked (case H2)" "select not exists (select 1 from pg_stat_activity where application_name = '$APP-claim2')"
+# A POSITIVE completion signal: the claim has printed its answer (the absence of its backend would also hold while it has not connected
+# yet, or after it timed out waiting for the seat). It must have answered while the seat holder is STILL waiting on the gate.
+for _ in $(seq 1 200); do
+  grep -q 'no_transfer' "$OUT_H2" 2>/dev/null && break
+  sleep 0.1
+done
+grep -q 'no_transfer' "$OUT_H2" 2>/dev/null || fail "case H2: the claim without a transfer did not answer while the claimant's seat was locked: '$(cat "$OUT_H2")'"
+[ "$(psqlq -c "select exists (select 1 from pg_stat_activity where application_name = '$APP-seatlock' and wait_event_type = 'Lock' and wait_event = 'advisory')")" = "t" ] || fail "case H2: the seat holder was no longer waiting on the gate when the claim answered (the claim returned too late to prove it did not queue on the seat)"
 reap "$CLAIM2_PID" "claim without a transfer (case H2): $(cat "$OUT_H2")"
 [ "$(tr -d '[:space:]' <"$OUT_H2")" = "no_transfer" ] || fail "case H2: expected exactly 'no_transfer', got '$(cat "$OUT_H2")'"
 open_gate
