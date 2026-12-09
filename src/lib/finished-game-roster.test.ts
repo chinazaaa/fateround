@@ -121,6 +121,8 @@ const deleteCalls = (() => {
   return {
     /** Start offset (in the route file) of the finished-roster guard statement of `removePlayer`; -1 when there is none. */
     guardAt: guard ? guard.getStart(file) : -1,
+    /** End offset of the guard statement: an engine removal must come after the WHOLE guard, not merely after its first token. */
+    guardEnd: guard ? guard.getEnd() : -1,
     /** The guard statement's own source text. */
     guardText: guard ? guard.getText(file) : '',
     /** Whether the guard ends with an unconditional `return retainedLeaveResponse(...)` (AST, not text). */
@@ -221,13 +223,15 @@ describe('removal from a finished game', () => {
     // The load-bearing property. Every game type calls its own removal helper and returns, so a guard below even one of them
     // silently misses that game. The calls are checked, not the `if` around them: `gameType === 'mahjong'` is as good a branch as
     // `isMahjongGame(gameType)`.
-    const guardAt = deleteCalls.guardAt
-    expect(guardAt).toBeGreaterThan(-1)
+    const guardEnd = deleteCalls.guardEnd
+    expect(guardEnd).toBeGreaterThan(-1)
 
     const calls = deleteCalls.engineStarts
     expect(calls.length, 'expected the per-game engine removal calls').toBeGreaterThanOrEqual(10)
+    // After the END of the guard: an engine removal inside the finished branch (a game-specific early return before the final
+    // retained response) would delete a finished seat. `completePendingFinishedLeave` is the one deliberate call inside it.
     for (const at of calls) {
-      expect(at, `guard must precede the engine removal call at offset ${at}`).toBeGreaterThan(guardAt)
+      expect(at, `guard must precede the engine removal call at offset ${at}`).toBeGreaterThan(guardEnd)
     }
   })
 
@@ -250,7 +254,7 @@ describe('removal from a finished game', () => {
   })
 
   it('runs before the generic delete too', () => {
-    const guardAt = deleteCalls.guardAt
+    const guardAt = deleteCalls.guardEnd
     expect(guardAt).toBeGreaterThan(-1)
     // The generic removal is the conditional `remove_player_if_game_open` (it re-checks the status under a lock): a real call, after
     // the finish check, and never a direct delete of the seat (whatever the quote style of the table name).
@@ -263,7 +267,7 @@ describe('removal from a finished game', () => {
   it('runs before the bare Word Rush seat delete, and no other unguarded removal helper exists', () => {
     // `removeSeatUnguarded` is not an engine removal (its name does not match) and its body is not inspected by the direct-delete
     // check, so moving the call above the finished guard would delete a finished Word Rush seat unnoticed.
-    const guardAt = deleteCalls.guardAt
+    const guardAt = deleteCalls.guardEnd
     expect(guardAt).toBeGreaterThan(-1)
     const bare = deleteCalls.named(KNOWN_BARE_REMOVAL)
     expect(bare.length, 'expected the Word Rush removeSeatUnguarded call in removePlayer').toBeGreaterThan(0)

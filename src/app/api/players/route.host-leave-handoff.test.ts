@@ -2400,6 +2400,12 @@ describe('DELETE /api/players: a failed cleanup after the removal finished the g
       const res = await leave()
       expect(res.status).toBe(200)
       expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+      // The wipe really ran (it consumed the injected failure) and the operator log carries its error.
+      expect(wipeFailBudget).toBeLessThan(99)
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining('cleanup after host-left finish failed'),
+        expect.anything()
+      )
     } finally {
       log.mockRestore()
     }
@@ -2407,6 +2413,77 @@ describe('DELETE /api/players: a failed cleanup after the removal finished the g
     expect(removeArgs.some((a) => (a as { p_host_leave?: boolean }).p_host_leave)).toBe(true)
     // Codewords owns no durable bookkeeping marker: only Word Rush asks for one.
     expect(removeArgs.every((a) => (a as { p_track_bookkeeping?: boolean }).p_track_bookkeeping === false)).toBe(true)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+})
+
+describe('DELETE /api/players: a Two Truths host-left finish whose reveal failed stays recoverable', () => {
+  const finishedRounds = () => tables.rounds.map((r) => r.status)
+  it('the first leave answers a repeatable error (the seat is kept); the repeat re-runs the reveal and is then retained', async () => {
+    hostOnly('two_truths')
+    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
+    failFinishRounds = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { error: string }).error).toMatch(/try again/i)
+      expect(tables.games[0].result_reason).toBe('host_ended')
+      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      // Still failing: the repeat is a repeatable error too, not "retained".
+      const again = await leave()
+      expect(again.status).toBe(500)
+      failFinishRounds = false
+      const done = await leave()
+      expect(done.status).toBe(200)
+      expect(((await done.json()) as { retained?: boolean }).retained).toBe(true)
+      expect(finishedRounds()).toEqual(['finished'])
+    } finally {
+      log.mockRestore()
+    }
+  })
+})
+
+describe('DELETE /api/players: a retained host leave never unlinks a board that Play Again reopened', () => {
+  it('the linkage clear only applies while the game is still finished', async () => {
+    setup('secret_message', { status: 'finished', result_reason: 'admin_ended', finished_at: 'F' })
+    // Play Again reopens the board between the settlement's answer and the clear.
+    afterSettleAnswer = () => Object.assign(tables.games[0], { status: 'active' })
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.games[0].host_user_id).toBe('user-host')
+  })
+  it('control: the same leave of a board that stays finished does release the link', async () => {
+    setup('secret_message', { status: 'finished', result_reason: 'admin_ended', finished_at: 'F' })
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.games[0].host_user_id).toBeNull()
+  })
+})
+
+describe('DELETE /api/players: a Codewords leave whose removal finished the round never invites a retry', () => {
+  const lostReplyOverFinishedRound = async () => {
+    setup('codewords')
+    // The last successor leaves after the host-alone check; the guarded removal then finishes the round (the host seat is kept) and
+    // its reply is lost, so the removal reports a plain error over a finished game.
+    beforeSeatDelete = () => {
+      tables.players = tables.players.filter((p) => p.id === HOST_PID)
+      Object.assign(tables.games[0], { status: 'finished', finished_at: FINISHED_AT, result_reason: 'host_ended' })
+    }
+    deleteCommitsButErrors = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      return await leave()
+    } finally {
+      log.mockRestore()
+    }
+  }
+  it('the seat is kept in a finished round: the answer says reload (a repeat is refused up front)', async () => {
+    const res = await lostReplyOverFinishedRound()
+    expect(res.status).toBe(500)
+    const { error } = (await res.json()) as { error: string }
+    expect(error).toMatch(/reload/i)
+    expect(error).not.toMatch(/try again/i)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
   })
 })

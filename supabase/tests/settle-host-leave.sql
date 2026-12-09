@@ -699,7 +699,7 @@ select pg_temp.remk('STM', 'active');
 -- run would otherwise make the "fresh" nomination old enough to claim)
 update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STM'), pending_host_nominated_at = clock_timestamp() where id = 'STM';
 select pg_temp.assert_eq('32 not the nominee and the nomination is fresh: no transfer', public.claim_host_transfer('STM', pg_temp.late('STM'), 'tok-new', 60)->>'status', 'no_transfer');
-select pg_temp.assert_eq('32 a bot never claims', public.claim_host_transfer('STM', ('00000000-0000-0000-0000-0000000003' || lpad(ascii(substr('STM', 3))::text, 2, '0'))::uuid, 'tok-new', 60)->>'status', 'not_eligible');
+select pg_temp.assert_eq('32 a bot with no transfer to claim is told so (no seat is locked for it)', public.claim_host_transfer('STM', ('00000000-0000-0000-0000-0000000003' || lpad(ascii(substr('STM', 3))::text, 2, '0'))::uuid, 'tok-new', 60)->>'status', 'no_transfer');
 update public.players set spectator = true where id = pg_temp.early('STM');
 select pg_temp.assert_eq('32 a nominee who started spectating cannot claim (re-validated on the locked row)', public.claim_host_transfer('STM', pg_temp.early('STM'), 'tok-new', 60)->>'status', 'not_eligible');
 select pg_temp.assert_eq('32 ...and no host token was written', (pg_temp.g('STM')).host_token, 'tok-STM');

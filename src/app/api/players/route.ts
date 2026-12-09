@@ -1929,6 +1929,11 @@ export async function DELETE(req: NextRequest) {
       }
       // A removal that reports only an error (Codewords' bare removal error, a per-game engine's such as Ludo's) may have committed
       // although its response was lost: an unreadable seat is uncertain, not a failure the leaver can repeat.
+      // A Codewords removal that finished the round while the last successor was leaving keeps the host seat and, if its reply was
+      // lost, reports a retryable-sounding error: a repeat is refused up front (400 'This round has ended'), so say so.
+      if (seatNow === 'present' && (await codewordsRepeatRefused(ctx.handoff))) {
+        return NextResponse.json({ error: CODEWORDS_ENDED_REMOVAL_MESSAGE, handoff: 'unresolved' }, { status: 500 })
+      }
       if (seatNow === 'unknown') {
         // (The generic removal already words an unreadable seat itself, with the same meaning: keep its answer.)
         const own = (await res
@@ -1959,7 +1964,12 @@ export async function DELETE(req: NextRequest) {
     // (Also when the seat MAY have been removed: a fresh read settles it either way, and a seat that is still there means the
     // removal was rejected and the leave can simply be repeated.)
     const seatNow = await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId)
-    if (seatNow === 'present') return res
+    if (seatNow === 'present') {
+      if (res.status >= 500 && (await codewordsRepeatRefused(ctx.handoff))) {
+        return NextResponse.json({ error: CODEWORDS_ENDED_REMOVAL_MESSAGE, handoff: 'unresolved' }, { status: 500 })
+      }
+      return res
+    }
     const original = (await res
       .clone()
       .json()
@@ -2024,6 +2034,18 @@ export async function DELETE(req: NextRequest) {
     },
     { status: 500 }
   )
+}
+
+/**
+ * Whether a repeat of this Codewords leave is certain to be refused up front (the round is over: `assertPlayerSessionGame`), or
+ * cannot be shown to be accepted (the game cannot be read): then no answer may invite a retry. False for every other game type, and
+ * for a Codewords game read as still open (the original retryable error stands).
+ */
+async function codewordsRepeatRefused(h: HostHandoff): Promise<boolean> {
+  if (!isCodewordsGame(parseGameType(h.gameType))) return false
+  const { data, error } = await getSupabaseAdmin().from('games').select('status').eq('id', h.gameId).maybeSingle()
+  if (error || !data) return true
+  return !codewordsAllowsPlayerChanges(data.status)
 }
 
 /** Whether a player's seat still exists (`unknown` when it cannot be read). */
@@ -2107,6 +2129,8 @@ async function settleHostLeave(
         .from('games')
         .update({ host_user_id: null })
         .eq('id', h.gameId)
+        // Still finished: a Play Again that reopened the board meanwhile keeps its host link (a reopened session is live).
+        .eq('status', 'finished')
         .eq('host_user_id', h.hostUserId)
         .eq('host_player_id', h.playerId)
       clear =
@@ -2177,9 +2201,11 @@ async function runHostLeftBookkeeping(
  *
  * The finish's bookkeeping and session-bound cleanup run HERE, once, in the request that finished the game (as `adminEndGame` does on
  * dev). Nothing re-runs them on a later leave of the retained host seat: a delayed re-run could not tell its finish from a replay that
- * opened under the same game id (accepted limit: a failed cleanup is logged for an operator and not retried, as on dev).
+ * opened under the same game id (accepted limit: a failed cleanup is logged for an operator and not retried, as on dev). The exception is Two Truths, whose cleanup is its reveal: the finish is answered with a repeatable error and the repeat leave of the kept host seat re-runs the idempotent, finish-bound cleanup (dev left the game unfinished on a failed reveal). A Two Truths finish committed by the seat removal or the settlement after the seat is gone has no host seat left to repeat from (accepted limit).
  */
-async function endGameIfHostAlone(h: HostHandoff): Promise<'finished' | 'closed' | 'continue' | 'stale' | 'error'> {
+async function endGameIfHostAlone(
+  h: HostHandoff
+): Promise<'finished' | 'closed' | 'continue' | 'stale' | 'reveal_failed' | 'error'> {
   const admin = getSupabaseAdmin()
   for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt++) {
     const { data, error } = await admin.rpc('end_game_if_host_alone', {
@@ -2205,7 +2231,13 @@ async function endGameIfHostAlone(h: HostHandoff): Promise<'finished' | 'closed'
     if (status === 'finished') {
       // This call's own finish owes its bookkeeping (a finish seen again after a lost response ran it already) and the cleanup.
       if (finished_now && finished_at) await runHostLeftBookkeeping(admin, h, finished_at)
-      if (finished_at) await cleanupHostEndedFinish(h, finished_at)
+      if (finished_at) {
+        const cleanupFailed = await cleanupHostEndedFinish(h, finished_at)
+        // Two Truths' cleanup is its reveal (the hidden lie and the guesses), which nothing else re-runs once the game is finished.
+        // The host keeps their seat, so the answer is a repeatable failure: the repeat finds the finish and re-runs the idempotent
+        // cleanup (the finished-game branch in removePlayer).
+        if (cleanupFailed && isTwoTruthsGame(parseGameType(h.gameType))) return 'reveal_failed'
+      }
       return 'finished'
     }
     // Finished for another reason (read under the lock): the host's seat belongs to a result and must not be removed.
@@ -2224,10 +2256,11 @@ async function completeHostEndedByRemoval(h: HostHandoff, finishedAt: string): P
   await cleanupHostEndedFinish(h, finishedAt)
 }
 
-/** The session-bound leftovers of the host-left finish this request committed (idempotent). The seat is kept and nothing retries a failure. */
-async function cleanupHostEndedFinish(h: HostHandoff, finishedAt: string): Promise<void> {
+/** The session-bound leftovers of the host-left finish this request committed (idempotent). Returns whether it failed; only Two Truths' reveal is retried (by a repeat leave of the kept host seat). */
+async function cleanupHostEndedFinish(h: HostHandoff, finishedAt: string): Promise<boolean> {
   const cleanup = await completeHostLeftCleanup(getSupabaseAdmin(), h.gameId, finishedAt)
   if (cleanup.error) console.error(`players: cleanup after host-left finish failed for ${h.gameId}`, cleanup.error)
+  return !!cleanup.error
 }
 
 /** Word Rush's seat delete, as on dev: no database guard (see the Word Rush note in removePlayer). */
@@ -2247,6 +2280,10 @@ async function removeSeatUnguarded(
 
 const CODEWORDS_FINISHED_LEAVE_MESSAGE =
   'The round has ended and your seat was kept, but releasing your host link did not complete. Repeating the leave will not work; reload to see the result.'
+const TWO_TRUTHS_REVEAL_FAILED_MESSAGE =
+  'The game ended and your seat was kept, but revealing the final round did not complete — try again'
+const CODEWORDS_ENDED_REMOVAL_MESSAGE =
+  'The round has ended and your seat was kept. Repeating the leave will not work; reload to see the result.'
 const STALE_LEAVE_MESSAGE = 'The game was reset while you were leaving — try again'
 // A removal made with the HOST TOKEN carries no host-leave handoff (that is built only for a leave from the host's own seat), so the
 // database refuses it when the locked game row says the target IS the host's seat (a plain delete would leave the room without a host
@@ -2389,7 +2426,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     const { data: gameRow, error: gameRowError } = await getSupabaseAdmin()
       .from('games')
       .select(
-        'status, game_type, host_player_id, host_user_id, pending_host_player_id, session_started_at, sessions_played'
+        'status, game_type, host_player_id, host_user_id, pending_host_player_id, session_started_at, sessions_played, finished_at, result_reason'
       )
       .eq('id', id)
       .maybeSingle()
@@ -2425,10 +2462,24 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
           )
         }
         if (ended === 'stale') return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
+        if (ended === 'reveal_failed') {
+          return NextResponse.json({ error: TWO_TRUTHS_REVEAL_FAILED_MESSAGE }, { status: 500 })
+        }
         if (ended === 'finished' || ended === 'closed') (game as { status?: string }).status = 'finished'
       }
       // Whoever follows is chosen only after the seat is verifiably gone, in one database call (see DELETE).
       ctx.handoff = leavingHost
+      // A repeat leave of a Two Truths host whose host-left finish committed but whose reveal failed: the seat is kept and the
+      // cleanup is idempotent and bound to the finish this row names (a Play Again reopens the status, so it is then a no-op),
+      // so re-run it rather than answer "retained" over a result with no lie. Unlike the other cleanups, this one has a repeat.
+      if (
+        gameRow.status === 'finished' &&
+        gameRow.result_reason === 'host_ended' &&
+        isTwoTruthsGame(parseGameType(gameRow.game_type)) &&
+        (await cleanupHostEndedFinish(leavingHost, gameRow.finished_at ?? ''))
+      ) {
+        return NextResponse.json({ error: TWO_TRUTHS_REVEAL_FAILED_MESSAGE }, { status: 500 })
+      }
     }
   }
 

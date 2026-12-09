@@ -69,9 +69,9 @@ const countRpcCalls = (source: string, fn: string, fileName = 'x.ts'): number =>
 // Not source: dependencies and build output (a mobile or package install can carry thousands of files).
 const SKIPPED_DIRS = new Set(['node_modules', 'dist', 'build', '.next', '.expo', 'ios', 'android', 'coverage'])
 
-/** The TypeScript sources the root tsconfig compiles (`.ts`, `.tsx`, `.mts`, `.cts`), minus test files. */
+/** The sources the root tsconfig compiles (`allowJs`: TypeScript `.ts`, `.tsx`, `.mts`, `.cts` and JavaScript `.js`, `.jsx`, `.mjs`, `.cjs`), minus test files. */
 const isAuditedSource = (name: string): boolean =>
-  /\.(?:ts|tsx|mts|cts)$/.test(name) && !/\.test\.(?:ts|tsx|mts|cts)$/.test(name)
+  /\.(?:[mc]?[jt]s|[jt]sx)$/.test(name) && !/\.test\.(?:[mc]?[jt]s|[jt]sx)$/.test(name)
 
 function sourceFiles(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir)) {
@@ -134,7 +134,7 @@ describe('the RPC call matcher', () => {
 })
 
 describe('the file discovery', () => {
-  it('finds .ts, .tsx, .mts and .cts sources (not tests, not skipped directories) and parses them with the RPC matcher', () => {
+  it('finds .ts, .tsx, .mts, .cts, .js, .jsx, .mjs and .cjs sources (not tests, not skipped directories) and parses them with the RPC matcher', () => {
     const root = mkdtempSync(join(tmpdir(), 'rpc-audit-'))
     try {
       mkdirSync(join(root, 'lib'))
@@ -143,6 +143,11 @@ describe('the file discovery', () => {
       writeFileSync(join(root, 'lib', 'b.tsx'), `c.rpc('f')`)
       writeFileSync(join(root, 'lib', 'helper.mts'), `c.rpc('f')`)
       writeFileSync(join(root, 'lib', 'helper.cts'), `c.rpc('f')`)
+      writeFileSync(join(root, 'lib', 'plain.js'), `c.rpc('f')`)
+      writeFileSync(join(root, 'lib', 'view.jsx'), `const v = <div>{c.rpc('f')}</div>`)
+      writeFileSync(join(root, 'lib', 'esm.mjs'), `c.rpc('f')`)
+      writeFileSync(join(root, 'lib', 'cjs.cjs'), `c.rpc('f')`)
+      writeFileSync(join(root, 'lib', 'plain.test.js'), `c.rpc('f')`)
       writeFileSync(join(root, 'lib', 'helper.test.mts'), `c.rpc('f')`)
       writeFileSync(join(root, 'lib', 'a.test.ts'), `c.rpc('f')`)
       writeFileSync(join(root, 'lib', 'notes.md'), `c.rpc('f')`)
@@ -150,9 +155,18 @@ describe('the file discovery', () => {
       const found = sourceFiles(root)
         .map((f) => relative(root, f).split(sep).join('/'))
         .sort()
-      expect(found).toEqual(['lib/a.ts', 'lib/b.tsx', 'lib/helper.cts', 'lib/helper.mts'])
+      expect(found).toEqual([
+        'lib/a.ts',
+        'lib/b.tsx',
+        'lib/cjs.cjs',
+        'lib/esm.mjs',
+        'lib/helper.cts',
+        'lib/helper.mts',
+        'lib/plain.js',
+        'lib/view.jsx',
+      ])
       const total = found.reduce((n, f) => n + countRpcCalls(readFileSync(join(root, f), 'utf8'), 'f', f), 0)
-      expect(total).toBe(4)
+      expect(total).toBe(8)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

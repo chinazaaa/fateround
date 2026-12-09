@@ -115,7 +115,10 @@ OUT_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-  psqlq -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GX', '$GM', '$GN', '$GH')" >/dev/null 2>&1 || true
+  # Bounded: the cleanup must return even if another session holds a conflicting lock on a fixture row (psqlq has no statement deadline,
+  # unlike a worker). On timeout the fixtures of THIS run stay behind and are named, but the script still exits with its own status.
+  psqlq -c "set lock_timeout = '10s'" -c "set statement_timeout = '30s'" -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GX', '$GM', '$GN', '$GH')" >/dev/null 2>&1 \
+    || echo "WARN: fixture cleanup did not complete for run $RUN (fixture game ids end in $RUN); remove them by hand" >&2
 }
 trap cleanup EXIT
 
@@ -580,5 +583,31 @@ reap "$SPECTATE_PID" "claimant spectate update"
 psqlq -c "update public.games set host_token = 'tok-$RUN-h', host_player_id = null, pending_host_player_id = '$CLAIMANT', pending_host_nominated_at = now() where id = '$GH'" >/dev/null
 [ "$(psqlq -c "select public.claim_host_transfer('$GH', '$CLAIMANT', 'tok-late-$RUN', 60)->>'status'")" = "not_eligible" ] || fail "case H: a spectating claimant was not refused"
 [ "$(psqlq -c "select host_token from public.games where id = '$GH'")" = "tok-$RUN-h" ] || fail "case H: a refused claim wrote the host token"
+
+# ---- Case H2: a claim with nothing to claim vs a delete holding the claimant's seat -------------------------------------
+# A player who is neither the nominee nor past the open-claim delay is refused (`no_transfer`) from the locked games row ALONE,
+# before any seat is locked: it must not queue on a seat that a concurrent delete holds (that delete's activity trigger waits for the
+# games lock the claim holds, so queuing would be a lock cycle that aborts one of them). The seat is held here by a session that has
+# locked it and waits on the gate; the claim must answer while that lock is still held.
+psqlq -c "update public.games set host_token = 'tok-$RUN-h', host_player_id = null, pending_host_player_id = null, pending_host_nominated_at = null where id = '$GH'" >/dev/null
+# (an eligible seat again: the earlier cases left it spectating, and the seat would then be filtered out before it is ever locked)
+psqlq -c "update public.players set spectator = false where id = '$CLAIMANT'" >/dev/null
+start_gate
+worker "seatlock" -v ON_ERROR_STOP=1 -X -q -c "
+  begin;
+  select 1 from public.players where id = '$CLAIMANT' for update;
+  select pg_advisory_xact_lock($GATE);
+  commit;" >/dev/null 2>&1 &
+SEATLOCK_PID=$!
+wait_for "the seat lock is held (case H2)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-seatlock' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+OUT_H2="$OUT_DIR/out_h2"
+worker "claim2" -v ON_ERROR_STOP=1 -X -q -t -A -c "select public.claim_host_transfer('$GH', '$CLAIMANT', 'tok-none-$RUN', 60)->>'status'" >"$OUT_H2" 2>&1 &
+CLAIM2_PID=$!
+wait_for "the claim with no transfer answers while the claimant's seat is still locked (case H2)" "select not exists (select 1 from pg_stat_activity where application_name = '$APP-claim2')"
+reap "$CLAIM2_PID" "claim without a transfer (case H2): $(cat "$OUT_H2")"
+[ "$(tr -d '[:space:]' <"$OUT_H2")" = "no_transfer" ] || fail "case H2: expected exactly 'no_transfer', got '$(cat "$OUT_H2")'"
+open_gate
+reap "$SEATLOCK_PID" "seat lock holder (case H2)"
+[ "$(psqlq -c "select host_token from public.games where id = '$GH'")" = "tok-$RUN-h" ] || fail "case H2: a refused claim wrote the host token"
 
 echo "ok"

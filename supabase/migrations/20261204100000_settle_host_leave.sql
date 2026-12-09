@@ -651,8 +651,8 @@ grant execute on function public.remove_player_if_game_open(text, uuid, text, bo
 -- the first one's swap. Both the named claim (the claimant IS the pending nominee) and the open claim (any eligible player, once the
 -- nomination has been stale for p_open_after_seconds) go through here, so neither can hand the host token to an ineligible seat.
 --   claimed      the swap committed (host_token, host_player_id, host_user_id from the claimant's seat; the nomination cleared)
---   not_eligible the claimant is no longer an eligible seat of this game
---   no_transfer  there is no nomination this player may claim
+--   no_transfer  there is no nomination this player may claim (decided first, from the locked game row, without touching any seat)
+--   not_eligible a transfer exists for this claimant, but its seat is no longer an eligible seat of this game
 --   game_missing the game row is gone
 create or replace function public.claim_host_transfer(
   p_game_id text,
@@ -679,14 +679,10 @@ begin
   if not found then
     return jsonb_build_object('status', 'game_missing');
   end if;
-  select user_id into v_user
-    from public.players pl
-    where pl.id = p_player_id and pl.game_id = v_id and pl.is_bot = false and pl.spectator = false
-      and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and pl.id = any (s.leavers))
-    for no key update;
-  if not found then
-    return jsonb_build_object('status', 'not_eligible');
-  end if;
+  -- Whether a transfer exists for THIS claimant is decided from the locked game row alone, BEFORE the claimant's seat is locked: a
+  -- claimant with nothing to claim (neither the nominee nor past the open-claim delay) must not queue on a seat that a concurrent
+  -- delete holds, because that delete's own trigger waits for the games lock this transaction holds (a lock cycle that aborts one of
+  -- them with a 500). The seat is then locked and its eligibility re-validated only for a transfer that can proceed.
   v_named := v_game.pending_host_player_id is not distinct from p_player_id;
   if not v_named and not (
        v_game.pending_host_player_id is not null
@@ -694,6 +690,14 @@ begin
        and v_game.pending_host_nominated_at is not null
        and v_game.pending_host_nominated_at < clock_timestamp() - make_interval(secs => p_open_after_seconds)) then
     return jsonb_build_object('status', 'no_transfer');
+  end if;
+  select user_id into v_user
+    from public.players pl
+    where pl.id = p_player_id and pl.game_id = v_id and pl.is_bot = false and pl.spectator = false
+      and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and pl.id = any (s.leavers))
+    for no key update;
+  if not found then
+    return jsonb_build_object('status', 'not_eligible');
   end if;
   update public.games
     set host_token = p_new_host_token,
