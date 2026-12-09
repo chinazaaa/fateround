@@ -901,6 +901,16 @@ describe('DELETE /api/players: what the leave captures and hands to the database
     expect(settleCalls).toEqual([])
   })
 
+  it('an end check that cannot be reached invites a repeat only where a repeat can reach it (Codewords: a committed finish answers 400)', async () => {
+    hostOnly('uno')
+    failEndCheck = true
+    const generic = (await (await leave()).json()) as { error: string }
+    expect(generic.error).toMatch(/try again/i)
+    hostOnly('codewords')
+    const cw = (await (await leave()).json()) as { error: string }
+    expect(cw.error).not.toMatch(/try again|retry/i)
+  })
+
   it('a roster whose oldest eligible player is last in storage (bots / spectators first) is not read as empty', async () => {
     setup('uno')
     tables.players = [
@@ -1645,16 +1655,21 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     expect(unknown.error).not.toMatch(/could not be completed/)
   })
 
-  it('a Codewords seat CONFIRMED retained (the game finished first) with an unreachable settle step is retryable', async () => {
+  it('a Codewords seat CONFIRMED retained (the game finished first) with an unreachable settle step invites no repeat (a finished round answers 400)', async () => {
     setup('codewords')
     beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
     settleFailBudget = 99
     const res = await leave()
     expect(res.status).toBe(500)
     const body = (await res.json()) as { error: string; handoff?: string }
-    expect(body.handoff).toBeUndefined()
-    expect(body.error).toMatch(/try again/i)
+    expect(body.handoff).toBe('unresolved')
+    expect(body.error).not.toMatch(/try again|retry/i)
+    expect(body.error).toMatch(/will not work/i)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    // The repeat the old answer invited is refused before it can reach the failed operation.
+    settleFailBudget = 0
+    const repeat = await leave()
+    expect(repeat.status).toBe(400)
   })
 
   it('a committed Codewords leave (acknowledged handoff) whose team reconcile fails reports that they LEFT, with the repair pending, and no retry advice', async () => {
@@ -1781,6 +1796,9 @@ describe('DELETE /api/players: a host leave that finds its own generation alread
       setup(type)
       tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
       beforeSeatDelete = () => Object.assign(alreadyEnded(), { sessions_played: 9 })
+      // The replayed seat's registrations in BOTH push tables: a stale leave must leave them alone.
+      tables.push_subscriptions = [{ id: 'ps-r', game_id: 'ABCD', player_id: HOST_PID }]
+      tables.mobile_push_tokens = [{ id: 'mt-r', game_id: 'ABCD', player_id: HOST_PID }]
       const res = await leave()
       // A stale leave: the caller retries against the generation that is current (no `retained` answer, which would drop its push
       // registrations by game and player id from the NEW game).
@@ -1789,6 +1807,8 @@ describe('DELETE /api/players: a host leave that finds its own generation alread
       expect(tables.rounds?.[0].status).toBe('active')
       expect(bookkeeping.calls).toEqual([])
       expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+      expect(tables.push_subscriptions.map((r) => r.id)).toEqual(['ps-r'])
+      expect(tables.mobile_push_tokens.map((r) => r.id)).toEqual(['mt-r'])
     }
   )
 })
@@ -1896,6 +1916,15 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
     expect(wordRushSync.seatPresentAtSync).toEqual([true])
     expect(wordRushSync.reverts).toBe(0)
     expect(removeArgs).toEqual([])
+  })
+
+  it('a Word Rush seat of an ALREADY finished game is never deleted: the finished guard answers retained before any sync or delete', async () => {
+    setup('word_rush', { status: 'finished', result_reason: 'admin_ended', finished_at: 'F' })
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(wordRushSync.syncCalls).toBe(0)
   })
 
   it('a Word Rush session sync that fails before the delete fails the leave and deletes nothing', async () => {

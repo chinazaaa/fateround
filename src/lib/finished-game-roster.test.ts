@@ -53,6 +53,24 @@ function engineRemovalStarts(calls: ts.CallExpression[], file: ts.SourceFile): n
     .map((c) => c.getStart(file))
 }
 
+/** The removal helpers `removePlayer` may call by name: every other `remove...`/`delete...` call is an unreviewed seat removal. */
+const KNOWN_BARE_REMOVAL = 'removeSeatUnguarded'
+const GUARDED_GENERIC_REMOVAL = 'removePlayerIfGameOpen'
+
+/** Start offsets of calls among `calls` that look like a seat removal but are neither an engine removal nor the guarded generic one. */
+function unclassifiedRemovalNames(calls: ts.CallExpression[]): string[] {
+  return calls
+    .filter((c): c is ts.CallExpression & { expression: ts.Identifier } => ts.isIdentifier(c.expression))
+    .map((c) => c.expression.text)
+    .filter(
+      (n) =>
+        /^(remove|delete)[A-Z]/.test(n) &&
+        !/^remove[A-Z]\w*Player$/.test(n) &&
+        n !== GUARDED_GENERIC_REMOVAL &&
+        n !== KNOWN_BARE_REMOVAL
+    )
+}
+
 /**
  * The call expressions of the two functions that make up the leave (the `DELETE` handler and `removePlayer`), found with the TypeScript
  * parser, so a comment or a string that merely contains a call's text is not a call, the quote style of a literal does not matter, and a
@@ -114,6 +132,8 @@ const deleteCalls = (() => {
       removePlayerCalls
         .filter((c) => ts.isIdentifier(c.expression) && c.expression.text === name)
         .map((c) => c.getStart(file)),
+    /** The names of `remove...`/`delete...` calls in `removePlayer` that no check here classifies (a new bare removal helper). */
+    unclassifiedRemovals: unclassifiedRemovalNames(removePlayerCalls),
     /** Whether some chain `<...>.from('players')<...>.delete()` is called in `DELETE` or `removePlayer` (a direct, unguarded seat delete). */
     directPlayersDelete: () =>
       allCalls.some((c) => {
@@ -238,6 +258,35 @@ describe('removal from a finished game', () => {
     expect(guarded.length, 'expected a removePlayerIfGameOpen call in removePlayer').toBeGreaterThan(0)
     for (const at of guarded) expect(at).toBeGreaterThan(guardAt)
     expect(deleteCalls.directPlayersDelete()).toBe(false)
+  })
+
+  it('runs before the bare Word Rush seat delete, and no other unguarded removal helper exists', () => {
+    // `removeSeatUnguarded` is not an engine removal (its name does not match) and its body is not inspected by the direct-delete
+    // check, so moving the call above the finished guard would delete a finished Word Rush seat unnoticed.
+    const guardAt = deleteCalls.guardAt
+    expect(guardAt).toBeGreaterThan(-1)
+    const bare = deleteCalls.named(KNOWN_BARE_REMOVAL)
+    expect(bare.length, 'expected the Word Rush removeSeatUnguarded call in removePlayer').toBeGreaterThan(0)
+    for (const at of bare) expect(at, 'removeSeatUnguarded must come after the finished guard').toBeGreaterThan(guardAt)
+    // A new removal helper (a `removeXxx` / `deleteXxx` call that is neither an engine removal nor classified above) fails here until
+    // its position relative to the guard is checked too.
+    expect(deleteCalls.unclassifiedRemovals).toEqual([])
+  })
+
+  it('classifies bare removal calls by name, wherever the enclosing predicate puts them', () => {
+    const names = (src: string) => {
+      const f = ts.createSourceFile('x.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+      const found: ts.CallExpression[] = []
+      const visit = (n: ts.Node) => {
+        if (ts.isCallExpression(n)) found.push(n)
+        ts.forEachChild(n, visit)
+      }
+      visit(f)
+      return unclassifiedRemovalNames(found)
+    }
+    expect(names('removeSeatUnguarded(a); removePlayerIfGameOpen(a); removeMahjongPlayer(a)')).toEqual([])
+    expect(names('removeSeatSomehow(a)')).toEqual(['removeSeatSomehow'])
+    expect(names('deleteSeat(a)')).toEqual(['deleteSeat'])
   })
 
   it("unsubscribes the leaver from this game's pushes", () => {

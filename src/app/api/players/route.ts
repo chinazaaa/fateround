@@ -1898,8 +1898,10 @@ type LeaveContext = { handoff: HostHandoff | null; resumeToken?: string | null }
  *
  * Recovery limit, stated plainly: once the seat is deleted the leaver's resume token no longer resolves, so a second
  * DELETE cannot re-run this. The host handoff itself does not depend on this call: the seat delete's own transaction (the BEFORE
- * DELETE trigger on players, under the games row lock) nominates an eligible successor or ends the room, so a live room is never
- * left without a host seat and without a nominee. What this call adds is releasing the leaver's host_user_id linkage and the
+ * DELETE trigger on players, under the games row lock) NOMINATES an eligible successor if there is one. The trigger does not finish
+ * a room: finishing a room with nobody left is the separate host-alone decision made before the delete. If the last eligible
+ * successor leaves after that check, a bare host-seat delete can commit with no nominee, and when settlement cannot run the game
+ * stays live and hostless (the idle reaper is the backstop). What this call adds is releasing the leaver's host_user_id linkage and the
  * cleanup and bookkeeping of a host-ended finish. If it cannot be reached after the seat was gone, the response says the
  * outcome is unknown (it does not claim a retry works); the idle reaper and the stale-lobby cron remain the backstop for the
  * linkage and the leftovers.
@@ -1995,7 +1997,12 @@ export async function DELETE(req: NextRequest) {
   }
   if (presence === 'present') {
     // The seat is KNOWN to still exist (a retained leave): the resume token still works, so this one really can be
-    // repeated, and nothing is claimed about the handoff beyond that.
+    // repeated, and nothing is claimed about the handoff beyond that. Except Codewords: a finished round is refused up front
+    // (assertPlayerSessionGame, 400 'This round has ended') before the seat is even authenticated, so a repeat can never reach
+    // the failed linkage clear. No retry is invited there; the seat stays (the idle reaper is the backstop for the linkage).
+    if (isCodewordsGame(parseGameType(ctx.handoff.gameType))) {
+      return NextResponse.json({ error: CODEWORDS_FINISHED_LEAVE_MESSAGE, handoff: 'unresolved' }, { status: 500 })
+    }
     return NextResponse.json({ error: 'Could not finish leaving the game — try again' }, { status: 500 })
   }
   if (presence === 'unknown') {
@@ -2238,6 +2245,8 @@ async function removeSeatUnguarded(
   return { error: error ? internalErrorMessage('players', error) : null, gameFinished: false }
 }
 
+const CODEWORDS_FINISHED_LEAVE_MESSAGE =
+  'The round has ended and your seat was kept, but releasing your host link did not complete. Repeating the leave will not work; reload to see the result.'
 const STALE_LEAVE_MESSAGE = 'The game was reset while you were leaving — try again'
 // A removal made with the HOST TOKEN carries no host-leave handoff (that is built only for a leave from the host's own seat), so the
 // database refuses it when the locked game row says the target IS the host's seat (a plain delete would leave the room without a host
@@ -2405,7 +2414,15 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
         const ended = await endGameIfHostAlone(leavingHost)
         // Nothing is removed yet: a failed end must not fall through and delete the host from a live game.
         if (ended === 'error') {
-          return NextResponse.json({ error: 'Could not end the game — try again' }, { status: 500 })
+          // (A Codewords finish that did commit would refuse the repeat with a 400, so no retry is invited there.)
+          return NextResponse.json(
+            {
+              error: isCodewordsGame(parseGameType(gameRow.game_type))
+                ? 'Could not confirm the game ended — reload to see whether it did'
+                : 'Could not end the game — try again',
+            },
+            { status: 500 }
+          )
         }
         if (ended === 'stale') return NextResponse.json({ error: STALE_LEAVE_MESSAGE }, { status: 409 })
         if (ended === 'finished' || ended === 'closed') (game as { status?: string }).status = 'finished'
