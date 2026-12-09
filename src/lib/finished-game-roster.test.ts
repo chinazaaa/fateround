@@ -102,6 +102,8 @@ const deleteCalls = (() => {
     return calls
   }
   const removePlayerCalls = callsIn([bodies.removePlayer], true)
+  /** Every call the `DELETE` wrapper makes (nested functions included): it runs BEFORE `removePlayer`, so a seat removal here skips the finished guard. */
+  const wrapperCalls = callsIn([bodies.DELETE])
   const allCalls = callsIn([bodies.DELETE, bodies.removePlayer])
   /** `<expr>.status === 'finished'` (any parentheses / casts around the receiver). */
   const isFinishedStatusCheck = (e: ts.Expression): boolean =>
@@ -134,6 +136,13 @@ const deleteCalls = (() => {
       removePlayerCalls
         .filter((c) => ts.isIdentifier(c.expression) && c.expression.text === name)
         .map((c) => c.getStart(file)),
+    /** Start offsets of engine removal calls (`removeXxxPlayer(...)`) and of `removeSeatUnguarded(...)` in the `DELETE` wrapper: none may exist there. */
+    wrapperRemovals: [
+      ...engineRemovalStarts(wrapperCalls, file),
+      ...wrapperCalls
+        .filter((c) => ts.isIdentifier(c.expression) && c.expression.text === KNOWN_BARE_REMOVAL)
+        .map((c) => c.getStart(file)),
+    ],
     /** The names of `remove...`/`delete...` calls in `removePlayer` that no check here classifies (a new bare removal helper). */
     unclassifiedRemovals: unclassifiedRemovalNames(removePlayerCalls),
     /** Whether some chain `<...>.from('players')<...>.delete()` is called in `DELETE` or `removePlayer` (a direct, unguarded seat delete). */
@@ -233,6 +242,14 @@ describe('removal from a finished game', () => {
     for (const at of calls) {
       expect(at, `guard must precede the engine removal call at offset ${at}`).toBeGreaterThan(guardEnd)
     }
+  })
+
+  it('the DELETE wrapper removes no seat itself: an engine removal there (an early return) would run before the finished guard', () => {
+    // `DELETE` resolves the leaver and then calls `removePlayer`, where the guard lives. An engine removal (or the bare Word Rush
+    // delete) moved into the wrapper, e.g. as an early return for one game type, never meets the guard, and the engine-position
+    // assertions above only read `removePlayer`. The one deliberate exception, the pending forfeit cleanup, is not a seat removal
+    // (`completePendingFinishedLeave` is called from the finished guard in `removePlayer`).
+    expect(deleteCalls.wrapperRemovals, 'seat removal calls in the DELETE wrapper (offsets)').toEqual([])
   })
 
   it('finds engine removal calls whatever the enclosing predicate looks like', () => {

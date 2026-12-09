@@ -21,7 +21,7 @@
 --   finished       the game is finished: `finished_now` says whether THIS call finished it (no eligible successor),
 --                  `finished_at` is the value on the row. The caller runs the session-bound cleanup and, for
 --                  `finished_now`, the post-finish bookkeeping.
---   nominated      the oldest eligible player (non-bot, non-spectator, same game; joined_at, id) was nominated
+--   nominated      the oldest eligible player (non-bot, non-spectator, not eliminated, same game; joined_at, id) was nominated
 --   settled        a valid nominee or another existing host is already in place (or the status is not live)
 -- `session_changed` is true when the game's session identity (session_started_at / sessions_played) differs from the
 -- one the leave inspected: the decision is still made against the current row, never against the stale inspection.
@@ -162,7 +162,7 @@ begin
   if (v_game.pending_host_player_id is not null
         and exists (
           select 1 from public.players
-          where id = v_game.pending_host_player_id and game_id = v_id and is_bot = false and spectator = false
+          where id = v_game.pending_host_player_id and game_id = v_id and is_bot = false and spectator = false and is_eliminated = false
           -- (a Word Rush player who has already LEFT, seat awaiting its delete, is no successor)
           and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and players.id = any (s.leavers))
           -- Locked, like the election below: a concurrent spectator / bot update of the nominee waits until this
@@ -193,7 +193,7 @@ begin
   -- above: a join either committed before this read, and is a candidate, or waits until this transaction ends.
   select id into v_successor
     from public.players
-    where game_id = v_id and is_bot = false and spectator = false and id <> p_outgoing_player_id
+    where game_id = v_id and is_bot = false and spectator = false and is_eliminated = false and id <> p_outgoing_player_id
       and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and players.id = any (s.leavers))
     order by joined_at, id
     limit 1
@@ -296,7 +296,7 @@ begin
      -- are deleted, instead of the settlement finishing it afterwards without them.)
      or exists (
        select 1 from public.players
-       where game_id = v_id and is_bot = false and spectator = false and id <> p_outgoing_player_id
+       where game_id = v_id and is_bot = false and spectator = false and is_eliminated = false and id <> p_outgoing_player_id
          and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and players.id = any (s.leavers))
      ) then
     return jsonb_build_object('status', 'continue', 'game_status', v_game.status);
@@ -325,7 +325,7 @@ grant execute on function public.end_game_if_host_alone(text, uuid, timestamptz,
 alter table public.word_rush_sessions add column if not exists leavers uuid[] not null default '{}';
 
 
--- The oldest ELIGIBLE successor of a leaving host (same game, not a bot, not a spectator, not already recorded as having left),
+-- The oldest ELIGIBLE successor of a leaving host (same game, not a bot, not a spectator, not eliminated, not already recorded as having left),
 -- LOCKED (FOR NO KEY UPDATE) until the calling transaction ends, or NULL when there is none. A host-alone decision is only
 -- sound if it cannot be undone before it is acted on: a successor who sits out (`/api/players/spectate` updates the player row
 -- without the games lock) waits for this transaction, or has already committed and is not returned. Callers decide "alone"
@@ -341,7 +341,7 @@ declare
 begin
   select id into v_id
     from public.players
-    where game_id = upper(p_game_id) and is_bot = false and spectator = false and id <> p_excluded
+    where game_id = upper(p_game_id) and is_bot = false and spectator = false and is_eliminated = false and id <> p_excluded
       and not exists (select 1 from public.word_rush_sessions s where s.game_id = upper(p_game_id) and players.id = any (s.leavers))
     order by joined_at, id
     limit 1
@@ -423,7 +423,7 @@ begin
     v_nominee_ok := false;
     if v_game.pending_host_player_id is not null then
       perform 1 from public.players n
-        where n.id = v_game.pending_host_player_id and n.game_id = v_game.id and n.is_bot = false and n.spectator = false
+        where n.id = v_game.pending_host_player_id and n.game_id = v_game.id and n.is_bot = false and n.spectator = false and n.is_eliminated = false
           and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_game.id and n.id = any (s.leavers))
         for no key update;
       v_nominee_ok := found;
@@ -694,7 +694,7 @@ begin
   end if;
   select user_id into v_user
     from public.players pl
-    where pl.id = p_player_id and pl.game_id = v_id and pl.is_bot = false and pl.spectator = false
+    where pl.id = p_player_id and pl.game_id = v_id and pl.is_bot = false and pl.spectator = false and pl.is_eliminated = false
       and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and pl.id = any (s.leavers))
     for no key update;
   if not found then

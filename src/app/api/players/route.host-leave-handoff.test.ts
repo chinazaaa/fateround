@@ -580,6 +580,8 @@ async function rpc(name: string, args: Record<string, unknown>) {
         result_reason: 'host_ended',
         pending_host_player_id: null,
       })
+      // The finish COMMITTED above; with the reply-loss switch on, only the answer is lost on the way back.
+      if (deleteCommitsButErrors) return { data: null, error: { message: 'response lost' } }
       return { data: { status: 'host_ended', finished_at: FINISHED_AT }, error: null }
     }
     // An UNLINKED seat whose name no longer matches the name the caller passed (a rename landed in between): the SQL answers
@@ -2780,15 +2782,16 @@ describe('DELETE /api/players: a retained host leave never unlinks a board that 
 })
 
 describe('DELETE /api/players: a Codewords leave whose removal finished the round never invites a retry', () => {
-  const lostReplyOverFinishedRound = async () => {
+  const lostReplyOverFinishedRound = async (replyLost: boolean) => {
     setup('codewords')
-    // The last successor leaves after the host-alone check; the guarded removal then finishes the round (the host seat is kept) and
-    // its reply is lost, so the removal reports a plain error over a finished game.
+    tables.codewords_messages = [{ id: 'msg-1', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
+    // The last successor leaves after the host-alone check, so the GUARDED removal itself (the fake's host-leave branch, which
+    // commits status 'finished' / 'host_ended' under its lock) finishes the round and keeps the host seat. The reply-loss switch
+    // applies only AFTER that commit; the fixture does not set the finish itself.
     beforeSeatDelete = () => {
       tables.players = tables.players.filter((p) => p.id === HOST_PID)
-      Object.assign(tables.games[0], { status: 'finished', finished_at: FINISHED_AT, result_reason: 'host_ended' })
     }
-    deleteCommitsButErrors = true
+    deleteCommitsButErrors = replyLost
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       return await leave()
@@ -2797,12 +2800,26 @@ describe('DELETE /api/players: a Codewords leave whose removal finished the roun
     }
   }
   it('the seat is kept in a finished round: the answer says reload (a repeat is refused up front)', async () => {
-    const res = await lostReplyOverFinishedRound()
+    const res = await lostReplyOverFinishedRound(true)
+    // The finish was committed by the removal itself, not seeded.
+    expect(tables.games[0].status).toBe('finished')
+    expect(tables.games[0].result_reason).toBe('host_ended')
     expect(res.status).toBe(500)
     const { error } = (await res.json()) as { error: string }
     expect(error).toMatch(/reload/i)
     expect(error).not.toMatch(/try again/i)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    // Accepted limit (H2 / F1): the finish's cleanup is bound to a reply that never arrived, and a repeat leave of a finished Codewords
+    // room is refused (400), so the chat of the room is not wiped here.
+    expect(tables.codewords_messages).toHaveLength(1)
+  })
+  it('control: the acknowledged finish (the reply arrives) is cleaned up by the request that committed it', async () => {
+    const res = await lostReplyOverFinishedRound(false)
+    expect(tables.games[0].status).toBe('finished')
+    expect(tables.games[0].result_reason).toBe('host_ended')
+    expect(res.status).toBe(200)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(tables.codewords_messages).toHaveLength(0)
   })
 })
 

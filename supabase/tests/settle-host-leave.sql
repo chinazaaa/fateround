@@ -84,6 +84,8 @@ select pg_temp.assert_eq('3 an observed finish seen from ANOTHER generation is a
 select pg_temp.assert_eq('3 game finished', (pg_temp.g('ST3')).status, 'finished');
 select pg_temp.assert_eq('3 reason', (pg_temp.g('ST3')).result_reason, 'host_ended');
 select pg_temp.assert_eq('3 finished_at set', (pg_temp.g('ST3')).finished_at is not null, true);
+-- (the route skips the finish bookkeeping unless the FIRST response carries the finish identity: it must be the stored timestamp)
+select pg_temp.assert_eq('3 the first response carries the stored finished_at', (select (r->>'finished_at')::timestamptz from st3_first), (pg_temp.g('ST3')).finished_at);
 select pg_temp.assert_eq('3 tracked finish: marker owed by this exact finish', (pg_temp.g('ST3')).finish_bookkeeping->>'attempts', '0');
 select pg_temp.assert_eq('3 marker bound to finished_at', ((pg_temp.g('ST3')).finish_bookkeeping->>'finished_at')::timestamptz, (pg_temp.g('ST3')).finished_at);
 select pg_temp.assert_eq('3 host_user_id cleared', (pg_temp.g('ST3')).host_user_id, null::uuid);
@@ -388,7 +390,7 @@ end $$;
 --     UPDATE, the nominee eligibility check locks the nominee the same way, and a removal locks the game row FOR NO KEY
 --     UPDATE (FOR SHARE let two concurrent removals deadlock).
 select pg_temp.assert_eq('15 election lock', pg_get_functiondef('public.settle_host_leave(text, uuid, uuid, timestamptz, integer, boolean)'::regprocedure) ~* 'for no key update;', true);
-select pg_temp.assert_eq('15 nominee check lock', pg_get_functiondef('public.settle_host_leave(text, uuid, uuid, timestamptz, integer, boolean)'::regprocedure) ~* 'spectator = false\s+(--[^\n]*\n\s*)*and not exists \(select 1 from public.word_rush_sessions s where s.game_id = v_id and players.id = any \(s.leavers\)\)\s+(--[^\n]*\n\s*)*for no key update\s+\)\)', true);
+select pg_temp.assert_eq('15 nominee check lock', pg_get_functiondef('public.settle_host_leave(text, uuid, uuid, timestamptz, integer, boolean)'::regprocedure) ~* 'spectator = false and is_eliminated = false\s+(--[^\n]*\n\s*)*and not exists \(select 1 from public.word_rush_sessions s where s.game_id = v_id and players.id = any \(s.leavers\)\)\s+(--[^\n]*\n\s*)*for no key update\s+\)\)', true);
 select pg_temp.assert_eq('15 removal lock', pg_get_functiondef('public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean)'::regprocedure) ~* 'upper\(p_game_id\) for no key update', true);
 select pg_temp.assert_eq('15 removal does not take FOR SHARE', pg_get_functiondef('public.remove_player_if_game_open(text, uuid, text, boolean, integer, boolean)'::regprocedure) ~* 'for share', false);
 
@@ -734,5 +736,46 @@ select pg_temp.assert_eq('32 service_role only',
   (select has_function_privilege('service_role', 'public.claim_host_transfer(text, uuid, text, integer)', 'execute')
       and not has_function_privilege('authenticated', 'public.claim_host_transfer(text, uuid, text, integer)', 'execute')
       and not has_function_privilege('anon', 'public.claim_host_transfer(text, uuid, text, integer)', 'execute')), true);
+
+-- 33. An ELIMINATED seat (Landmine elimination mode: is_eliminated = true, spectator stays false) is read-only and never a successor:
+-- the election, the pending-nominee check, the host-alone decision, the delete trigger's nomination and the claim all agree.
+select pg_temp.remk('STG', 'active');
+update public.players set is_eliminated = true where id = pg_temp.early('STG');
+select pg_temp.assert_eq('33 the election skips the older eliminated seat', public.lock_host_successor('STG', pg_temp.hostid('STG')), pg_temp.late('STG'));
+update public.games set host_user_id = '11111111-1111-1111-1111-111111111111' where id = 'STG';
+select pg_temp.assert_eq('33 settle nominates the active seat', pg_temp.settle('STG')->>'status', 'nominated');
+select pg_temp.assert_eq('33 ...not the eliminated one', (pg_temp.g('STG')).pending_host_player_id, pg_temp.late('STG'));
+-- a nominee who is eliminated afterwards no longer counts as a settled nomination: it is replaced
+update public.games set pending_host_player_id = pg_temp.early('STG'), pending_host_nominated_at = now() where id = 'STG';
+select pg_temp.assert_eq('33 an eliminated nominee is replaced by the election', pg_temp.settle('STG')->>'status', 'nominated');
+select pg_temp.assert_eq('33 ...by the active seat', (pg_temp.g('STG')).pending_host_player_id, pg_temp.late('STG'));
+-- the host alone with only an eliminated seat left: the game ends (it would otherwise hand the room to a read-only seat)
+select pg_temp.remk('STG', 'active');
+update public.players set is_eliminated = true where id = pg_temp.early('STG');
+delete from public.players where id = pg_temp.late('STG');
+insert into public.players (id, game_id, name, joined_at) values (pg_temp.hostid('STG'), 'STG', 'Host', now());
+update public.games set host_player_id = pg_temp.hostid('STG') where id = 'STG';
+select pg_temp.assert_eq('33 end_game_if_host_alone: only an eliminated seat remains, the host is alone', public.end_game_if_host_alone('STG', pg_temp.hostid('STG'), null, 1, false)->>'status', 'finished');
+-- the delete trigger
+select pg_temp.remk('STG', 'active');
+update public.players set is_eliminated = true where id = pg_temp.early('STG');
+update public.games set host_player_id = pg_temp.late('STG') where id = 'STG';
+update public.players set is_eliminated = false where id = pg_temp.late('STG');
+insert into public.players (id, game_id, name, joined_at) values ('00000000-0000-0000-0000-0000000005ef', 'STG', 'Fourth', now());
+delete from public.players where id = pg_temp.late('STG');
+select pg_temp.assert_eq('33 a host-seat delete nominates the active seat, not the older eliminated one', (pg_temp.g('STG')).pending_host_player_id, '00000000-0000-0000-0000-0000000005ef'::uuid);
+-- an eliminated pending nominee does not keep the nomination when the host seat goes (the trigger re-validates it)
+select pg_temp.remk('STG', 'active');
+update public.players set is_eliminated = true where id = pg_temp.early('STG');
+insert into public.players (id, game_id, name, joined_at) values ('00000000-0000-0000-0000-0000000005f0', 'STG', 'Fifth', now());
+update public.games set host_player_id = pg_temp.late('STG'), pending_host_player_id = pg_temp.early('STG'), pending_host_nominated_at = now() where id = 'STG';
+delete from public.players where id = pg_temp.late('STG');
+select pg_temp.assert_eq('33 an eliminated nominee is replaced when the host seat is deleted', (pg_temp.g('STG')).pending_host_player_id, '00000000-0000-0000-0000-0000000005f0'::uuid);
+-- the claim
+select pg_temp.remk('STG', 'active');
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STG'), pending_host_nominated_at = clock_timestamp() where id = 'STG';
+update public.players set is_eliminated = true where id = pg_temp.early('STG');
+select pg_temp.assert_eq('33 an eliminated nominee cannot claim', public.claim_host_transfer('STG', pg_temp.early('STG'), 'tok-new', 60)->>'status', 'not_eligible');
+select pg_temp.assert_eq('33 ...and no host token was written', (pg_temp.g('STG')).host_token, 'tok-STG');
 
 rollback;

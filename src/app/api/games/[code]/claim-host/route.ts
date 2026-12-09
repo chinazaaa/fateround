@@ -38,7 +38,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   }
 
   // The swap is ONE database call (claim_host_transfer): under the games row lock, with the claimant's own seat locked, it
-  // re-validates the claimant (seated, not a bot, not a spectator, not a recorded Word Rush leaver) and then swaps the token and
+  // re-validates the claimant (seated, not a bot, not a spectator, not eliminated, not a recorded Word Rush leaver) and then swaps the token and
   // the host linkage, for the named nominee, or for any eligible player once the nomination has been stale for
   // OPEN_CLAIM_AFTER_SECONDS (so a nominee ignoring the banner cannot stall the game for the idle-reaper window). The checks above
   // are only a fast rejection from a snapshot: a nominee who starts spectating after it (an update that takes no games lock and

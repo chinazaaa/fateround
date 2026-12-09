@@ -84,7 +84,12 @@
 set -euo pipefail
 
 DB="${DB:-postgresql://postgres:postgres@127.0.0.1:54322/postgres}"
-psqlq() { psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
+# Foreground calls are BOUNDED (FOREGROUND_TIMEOUT_S statement deadline, CONNECT_TIMEOUT_S connection deadline, both also applied to a
+# DB override): a lock that nobody releases (a concurrent migration on public.games, a leaked fixture lock) fails the call instead of
+# leaving the script waiting before it reaches `cleanup`. The statement deadline is a session default, so the cleanup's own SET wins.
+FOREGROUND_TIMEOUT_S="${FOREGROUND_TIMEOUT_S:-30}"
+CONNECT_TIMEOUT_S="${CONNECT_TIMEOUT_S:-10}"
+psqlq() { PGCONNECT_TIMEOUT="$CONNECT_TIMEOUT_S" PGOPTIONS="${PGOPTIONS:-} -c statement_timeout=${FOREGROUND_TIMEOUT_S}s" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
 # A worker session: its name is set IN the session (not through PGAPPNAME, which an application_name in $DB would override), so the
 # waits and the exit cleanup that find it by name keep working with any connection string. The extra -c runs first, before any lock.
 # Every worker except the gate holder has a statement deadline (WORKER_TIMEOUT_S, longer than the longest expected wait for the gate, which
@@ -115,8 +120,7 @@ OUT_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-  # Bounded: the cleanup must return even if another session holds a conflicting lock on a fixture row (psqlq has no statement deadline,
-  # unlike a worker). On timeout the fixtures of THIS run stay behind and are named, but the script still exits with its own status.
+  # Bounded: the cleanup must return even if another session holds a conflicting lock on a fixture row (its own deadlines below replace the foreground default). On timeout the fixtures of THIS run stay behind and are named, but the script still exits with its own status.
   psqlq -c "set lock_timeout = '10s'" -c "set statement_timeout = '30s'" -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GX', '$GM', '$GN', '$GH')" >/dev/null 2>&1 \
     || echo "WARN: fixture cleanup did not complete for run $RUN (fixture game ids end in $RUN); remove them by hand" >&2
 }
