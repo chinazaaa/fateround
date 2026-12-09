@@ -20,6 +20,7 @@ let game: Record<string, unknown> = gameRow({ status: 'active', game_type: 'word
 let reread: Record<string, unknown> | null = null
 let gameSelects = 0
 const resultReasonUpdates: unknown[] = []
+const snapshotInserts: unknown[] = []
 const supabase = makeSupabaseStub({
   games: ({ op, payload }) => {
     if (op === 'update') {
@@ -30,6 +31,11 @@ const supabase = makeSupabaseStub({
     return { data: gameSelects > 1 && reread ? reread : game, error: null }
   },
   rounds: () => ({ data: null, error: null }),
+  votes: () => ({ data: [{ id: 'v1' }], error: null }),
+  game_snapshots: ({ op, payload }) => {
+    if (op === 'insert') snapshotInserts.push(payload)
+    return { data: null, error: null }
+  },
 })
 vi.mock('@/lib/supabase-admin', () => ({ getSupabaseAdmin: () => supabase }))
 vi.mock('@/lib/supabase-anon', () => ({ getSupabaseAnon: () => supabase }))
@@ -51,6 +57,7 @@ beforeEach(() => {
   gameSelects = 0
   deferred.length = 0
   resultReasonUpdates.length = 0
+  snapshotInserts.length = 0
   markGameFinished.mockReset()
   markGameFinished.mockResolvedValue({ error: null, won: true })
 })
@@ -127,6 +134,26 @@ describe('POST /api/games/[code]/finish-game — a lost UNO compare-and-set is n
     expect((await post()).status).toBe(409)
     await settle()
     expect(deferred).toHaveLength(0)
+  })
+
+  it('writes no history snapshot for a lost claim (no duplicate / misattributed entry), nor for a conflict', async () => {
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    reread = { status: 'finished', ...round }
+    await post()
+    gameSelects = 0
+    reread = { status: 'waiting', ...round }
+    await post()
+    expect(snapshotInserts).toEqual([])
+  })
+
+  it('writes the history snapshot once for the request that wins the claim, and for a non-UNO finish', async () => {
+    markGameFinished.mockResolvedValue({ error: null, won: true })
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    await post()
+    expect(snapshotInserts).toHaveLength(1)
+    game = gameRow({ status: 'active', game_type: 'trivia' })
+    await post()
+    expect(snapshotInserts).toHaveLength(2)
   })
 
   it('a won UNO finish still succeeds and notifies', async () => {

@@ -171,6 +171,9 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     // the spectator check is unconditional (a kept turn included), like the SQL; a stats-only call sends no spectator ids
     if (((args.p_spectator_ids ?? []) as string[]).includes(nextSeat))
       return { status: 'invalid', reason: 'turn_seat_spectator' }
+    // ... nor a seat that is ALREADY a stored spectator, judged only when the move changes the turn or the phase, like the SQL
+    if (changesTurnOrPhase && tables.players.some((p) => p.id === nextSeat && p.spectator === true))
+      return { status: 'invalid', reason: 'turn_seat_spectator' }
     Object.assign(sess, patch)
     stampTurnClock(tables, moveId, sess, args)
     sess.updated_at = `${String(args.p_expected_updated_at)}+move`
@@ -2188,6 +2191,58 @@ describe('every non-finishing move is ONE apply_uno_move call (the claim, the ha
     expect(callMove.p_restart_turn_timer).toBe(false)
     expect(callMove.p_best_effort_stats).toBe(true)
     expect(callMove.p_session_patch).not.toHaveProperty('turn_deadline_at')
+  })
+
+  it('a pass skips a STORED spectator (B switched to watching, hand and slot kept): the turn goes to C, not an rejected handoff to B', async () => {
+    const t = unoTables()
+    Object.assign(t.uno_sessions[0], { drawn_card_id: 'A1' })
+    t.players.find((p) => p.id === 'B')!.spectator = true
+    const db = makeDb(t)
+    expect(await processUnoPass(db.supabase, 'G', 'A')).toEqual({})
+    expect(t.uno_sessions[0].current_turn_index).toBe(2)
+    // the fake (like the RPC) still refuses a handoff to a stored spectator for any producer that selects it
+    const rejected = makeDb(t)
+    const res = await rejected.supabase.rpc('apply_uno_move', {
+      p_game_id: 'G',
+      p_expected_updated_at: t.uno_sessions[0].updated_at,
+      p_session_patch: { current_turn_index: 1 },
+      p_hand_writes: [],
+      p_spectator_ids: null,
+    })
+    expect(res.data).toMatchObject({ status: 'invalid', reason: 'turn_seat_spectator' })
+  })
+
+  it('a swap never targets a STORED spectator (refused, and the timeout auto-target picks another seat)', async () => {
+    const t = unoTables()
+    Object.assign(t.uno_sessions[0], { phase: 'swap_target' })
+    t.players.find((p) => p.id === 'B')!.spectator = true
+    expect(await processUnoSwap(makeDb(t).supabase, 'G', 'A', 'B')).toEqual({ error: 'That player is watching' })
+    expect(t.uno_player_hands.find((h) => h.player_id === 'A')!.cards).toHaveLength(1)
+    expect(t.uno_sessions[0].phase).toBe('swap_target')
+  })
+
+  it('the automatic Colour Roulette pick keeps the observed version: a pick that landed after the overdue check is not overwritten', async () => {
+    const roulette = () => {
+      const t = unoTables()
+      Object.assign(t.uno_sessions[0], {
+        phase: 'color_roulette',
+        color_roulette_player_id: 'A',
+        required_color: 'blue',
+      })
+      t.uno_sessions[0].updated_at = 'v-after-pick'
+      return t
+    }
+    const stale = roulette()
+    const staleDb = makeDb(stale)
+    const rec = recordWrites(staleDb)
+    expect(await processUnoColorRoulette(staleDb.supabase, 'G', 'A', 'red', T0)).toEqual({ skipped: true, stale: true })
+    expect(rec.rpcs).toEqual([])
+    expect(stale.uno_sessions[0].required_color).toBe('blue')
+    // the version the overdue check observed still matches: the automatic pick applies
+    const fresh = roulette()
+    fresh.uno_sessions[0].updated_at = T0
+    expect(await processUnoColorRoulette(makeDb(fresh).supabase, 'G', 'A', 'red', T0)).toEqual({})
+    expect(fresh.uno_sessions[0].required_color).toBe('red')
   })
 
   it('an untimed room still marks the handoff: the database decides the deadline (a timer set after the read gets one)', async () => {

@@ -561,7 +561,10 @@ export function unoNextTurnIndex(
     for (let attempt = 0; attempt < len; attempt += 1) {
       idx = (((idx + dir) % len) + len) % len
       const pid = order[idx]!
-      if (!eliminated.has(pid) && unoHandCount(hands, pid) > 0) {
+      // A STORED spectator (switched to watching, or a Team-Up leave pause) keeps its hand and slot but cannot act; apply_uno_move
+      // rejects a turn handed to it, so selection skips it (the loader tags the hand rows).
+      const isSpectator = hands.find((h) => h.player_id === pid)?.spectator === true
+      if (!eliminated.has(pid) && !isSpectator && unoHandCount(hands, pid) > 0) {
         advanced = true
         break
       }
@@ -907,17 +910,24 @@ async function loadGameState(
       )
       .eq('id', gameId)
       .maybeSingle(),
-    supabase.from('players').select('id, name').eq('game_id', gameId),
+    supabase.from('players').select('id, name, spectator').eq('game_id', gameId),
   ])
 
   const playerNames = new Map<string, string>()
-  for (const p of playersRes.data ?? []) playerNames.set(p.id, p.name)
+  const spectatorIds = new Set<string>()
+  for (const p of playersRes.data ?? []) {
+    playerNames.set(p.id, p.name)
+    if (p.spectator === true) spectatorIds.add(p.id)
+  }
 
   const readError = sessionRes.error ?? handsRes.error ?? gameRes.error ?? playersRes.error
   return {
     error: readError ? internalErrorMessage('uno', readError) : undefined,
     session: sessionRes.data as UnoSession | null,
-    hands: (handsRes.data as UnoPlayerHand[]) ?? [],
+    // tag the stored spectators so next-seat selection (unoNextTurnIndex) can skip them
+    hands: ((handsRes.data as UnoPlayerHand[]) ?? []).map((h) =>
+      spectatorIds.has(h.player_id) ? { ...h, spectator: true } : h
+    ),
     timerSeconds: gameRes.data?.timer_seconds ?? 0,
     gameDurationSeconds: gameRes.data?.game_duration_seconds ?? 0,
     sessionStartedAt: gameRes.data?.session_started_at ?? null,
@@ -2934,7 +2944,7 @@ export async function processUnoChoose(
   // Wild Color Roulette resolves through the same endpoint but takes a different flow — the
   // player reveals cards from the pile until they hit their named colour. Dispatch early.
   if (session.phase === 'color_roulette') {
-    return processUnoColorRoulette(supabase, gameId, playerId, color)
+    return processUnoColorRoulette(supabase, gameId, playerId, color, observedVersion)
   }
 
   const expired = await finalizeIfGameExpired(
@@ -3119,8 +3129,10 @@ export async function processUnoColorRoulette(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  color: UnoColor
-): Promise<{ error?: string; skipped?: boolean }> {
+  color: UnoColor,
+  /** the version a delegated timer action observed overdue (processUnoChoose checked it on ITS read; this helper reads again) */
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
   const {
     error: loadError,
     session,
@@ -3133,6 +3145,9 @@ export async function processUnoColorRoulette(
   } = await loadGameState(supabase, gameId)
   if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  // The target can have picked between processUnoChoose's read and this one: the automatic pick must not overwrite that choice
+  // (nor restart its deadline), so the observed version is checked again on THIS read.
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
   const expired = await finalizeIfGameExpired(
     supabase,
     gameId,
@@ -3565,6 +3580,8 @@ export async function processUnoSwap(
   // is about to vanish (the swapper's old hand would be lost, or the leave's cleanup would delete it).
   if (unoLeftPlayerIds(session).includes(targetId)) return { error: 'That player has left the game' }
   if (unoHandCount(hands, targetId) === 0) return { error: 'That player has no cards to swap' }
+  // A STORED spectator keeps its hand and slot but cannot act (the loader tags the hand row): a swap would hand it a hand it never plays.
+  if (hands.find((h) => h.player_id === targetId)?.spectator === true) return { error: 'That player is watching' }
 
   const myCards = handForPlayer(hands, playerId)
   const theirCards = handForPlayer(hands, targetId)
@@ -3733,7 +3750,9 @@ async function expireUnoTurn(
   let expectTurn: UnoObservedTurn | undefined
   for (let attempt = 0; attempt < UNO_EXPIRY_MAX_ATTEMPTS; attempt++) {
     last = await expireUnoTurnOnce(supabase, gameId, expectTurn, attempt > 0)
-    expectTurn = last.retry ? last.turn : undefined
+    // The original turn identity is kept across attempts (an idle answer in between must not drop it): a later attempt that finds
+    // a REPLACEMENT turn overdue is a conflict, never an expiry of the turn nobody observed.
+    if (last.retry && last.turn) expectTurn = last.turn
     if (last.retry) {
       last = { skipped: true }
       continue
@@ -4022,7 +4041,11 @@ async function expireUnoTurnOnce(
     // Auto-swap with the first other active player on timeout.
     const timeoutLeft = unoLeftPlayerIds(session)
     const targetId = (session.turn_order ?? []).find(
-      (id) => id !== currentId && !timeoutLeft.includes(id) && unoHandCount(hands, id) > 0
+      (id) =>
+        id !== currentId &&
+        !timeoutLeft.includes(id) &&
+        unoHandCount(hands, id) > 0 &&
+        hands.find((h) => h.player_id === id)?.spectator !== true
     )
     if (targetId) return settle(processUnoSwap(supabase, gameId, currentId, targetId, session.updated_at))
     // No one to swap with — just resume play.

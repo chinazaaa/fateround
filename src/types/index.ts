@@ -1093,6 +1093,11 @@ export interface UnoPlayerHand {
   cards: UnoCard[] | null
   /** How many cards the player holds. Public information, and survives redaction. */
   card_count?: number
+  /**
+   * SERVER-SIDE ONLY, set by the UNO state loader from `players.spectator` (not a column of this table): a seat that switched to
+   * watching while keeping its hand and its turn-order slot. Next-seat selection skips it (apply_uno_move rejects a handoff to it).
+   */
+  spectator?: boolean
   player_order: number
   created_at: string
 }

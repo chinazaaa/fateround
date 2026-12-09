@@ -196,6 +196,12 @@ reap() { # pid, description
   untrack "$1"
   [ "$rc" -eq 0 ] || fail "worker failed: $2"
 }
+# SQL that is true once the backend named $1 WAITS for THIS run's gate (the exact single-bigint key $GATE: classid 0, objid $GATE, objsubid 1, not
+# granted). A wait on the namespace claim mutex (another invocation checking the same suffix) is also an advisory wait, so the bare wait
+# event must never stand for "the writer reached the gate": the raw writer takes the mutex FIRST (ns_fence_sql) and the gate only after.
+gate_waiter() {
+  printf "select exists (select 1 from pg_stat_activity a join pg_locks l on l.pid = a.pid where a.datname = current_database() and a.application_name = '%s' and l.locktype = 'advisory' and not l.granted and l.classid = 0 and l.objid = $GATE and l.objsubid = 1 and l.database = (select oid from pg_database where datname = current_database()))" "$1"
+}
 wait_for() { # description, sql returning t when satisfied
   local out
   for _ in $(seq 1 200); do
@@ -365,7 +371,7 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_U" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "first finisher holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "first finisher holds its locks" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_U="$TMPD/out_U"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "$CALL_U2" >"$OUT_U" 2>&1 &
 W_U=$!
@@ -402,7 +408,7 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) update public.games set sessions_played = 2, session_started_at = '2026-02-01T00:00:00Z' where id = 'FINLB$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
-wait_for "the rematch holds the games lock" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the rematch holds the games lock" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_B="$TMPD/out_B"
 # ONE finish call: status and reason are read from the SAME racing result (two calls could pass on `lost` without a reason plus a
 # second call that answers `round`)
@@ -441,7 +447,7 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_F" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the finisher holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the finisher holds its locks" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_C="$TMPD/out_C"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "$CALL_W" >"$OUT_C" 2>&1 &
 W_C=$!
@@ -475,7 +481,7 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_D" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the finisher holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the finisher holds its locks" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_D="$TMPD/out_D"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLD$S', '$VER', '{\"status_message\":\"moved\"}'::jsonb, '[{\"player_id\":\"$P7\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb)->>'status'" >"$OUT_D" 2>&1 &
 W_D=$!
@@ -510,7 +516,7 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_E" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the move holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the move holds its locks" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_E="$TMPD/out_E"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_uno_session('FINLE$S', '$VER', '{\"status_message\":\"ranked from the old hands\"}'::jsonb, '[{\"player_id\":\"$P9\",\"cards\":[]}]'::jsonb)->>'status'" >"$OUT_E" 2>&1 &
 W_E=$!
@@ -543,7 +549,7 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_F1" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
 W1=$!
 track $W1
-wait_for "the first move holds its locks" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the first move holds its locks" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_F="$TMPD/out_F"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLF$S', '$VER', '{\"status_message\":\"second\"}'::jsonb, '[{\"player_id\":\"$P11\",\"cards\":[{\"id\":\"second\"}]},{\"player_id\":\"$P12\",\"cards\":[]}]'::jsonb)->>'status'" >"$OUT_F" 2>&1 &
 W_F=$!
@@ -575,7 +581,7 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) update public.games set status = 'finished', finished_at = now() where id = 'FINLG$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
-wait_for "the game ender holds the games lock" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the game ender holds the games lock" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_G="$TMPD/out_G"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLG$S', '$VER', '{\"status_message\":\"late\"}'::jsonb, '[{\"player_id\":\"$P13\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb)->>'status'" >"$OUT_G" 2>&1 &
 W_G=$!
@@ -603,7 +609,7 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) update public.uno_sessions set status_message = 'other writer' where game_id = 'FINLH$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
-wait_for "the other writer holds the session row" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the other writer holds the session row" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_H="$TMPD/out_H"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.apply_uno_move('FINLH$S', '$VER', '{\"status_message\":\"moved\"}'::jsonb, '[{\"player_id\":\"$P15\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb)->>'status'" >"$OUT_H" 2>&1 &
 W_H=$!
@@ -635,7 +641,7 @@ start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) delete from public.uno_player_hands where game_id = 'FINLI$S' and player_id = '$P27'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
 track $W1
-wait_for "the leave holds the hand row" "select exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-first' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+wait_for "the leave holds the hand row" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_I="$TMPD/out_I"
 PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_uno_session('FINLI$S', '$VER', '{\"status_message\":\"drawn\"}'::jsonb, '[{\"player_id\":\"$P27\",\"cards\":[{\"id\":\"pen\"}]}]'::jsonb)->>'status'" >"$OUT_I" 2>&1 &
 W_I=$!

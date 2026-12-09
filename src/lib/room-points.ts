@@ -166,7 +166,11 @@ export async function getCompetitiveStandings(
   opts: {
     throwOnReadError?: boolean
     /** Out-param: set `draw` when the round is a competitive no-winner DRAW (an empty result that is NOT "unknown"). */
-    drawOut?: { draw: boolean }
+    drawOut?: {
+      draw: boolean
+      // set with `draw`: every seat of the round (eliminated seats are flagged spectator)
+      participantIds?: string[]
+    }
   } = {}
 ): Promise<string[]> {
   if (isYahtzeeGame(gameType)) {
@@ -275,7 +279,10 @@ export async function getCompetitiveStandings(
     )
     // A round every seat was knocked out of published no winner: a draw, so no seat takes first place.
     if (!session?.winner_player_id && placement[0] && eliminated.includes(placement[0])) {
-      if (opts.drawOut) opts.drawOut.draw = true
+      if (opts.drawOut) {
+        opts.drawOut.draw = true
+        opts.drawOut.participantIds = (session?.turn_order as string[] | undefined) ?? []
+      }
       return []
     }
     return placement
@@ -486,9 +493,10 @@ export async function awardRoomGamePoints(
   const awards = new Map<string, number>()
   const gameType = parseGameType(game.game_type)
 
-  if (playerToMember.size > 0) {
+  // UNO: a knockout draw leaves every seat flagged spectator, so an empty map is no reason to skip the draw's zero-point entries
+  if (playerToMember.size > 0 || isUnoGame(gameType)) {
     if (isCompetitiveRoomGame(gameType)) {
-      const drawOut = { draw: false }
+      const drawOut: { draw: boolean; participantIds?: string[] } = { draw: false }
       const standings = await getCompetitiveStandings(supabase, id, gameType, (players ?? []) as RoomPlayerRow[], {
         throwOnReadError: Boolean(leaseOwner),
         drawOut,
@@ -506,7 +514,17 @@ export async function awardRoomGamePoints(
       }
 
       // A draw (no winner) awards no points, but the game still counts as played: a zero-point entry increments games_played.
-      for (const memberId of new Set(playerToMember.values())) {
+      // The entries come from the round's participating seats: a No Mercy draw knocks every seat out and flags it spectator, so the
+      // non-spectator map is empty there; watch-only spectators (not in the round's seats) stay excluded.
+      const awardMembers = new Set(playerToMember.values())
+      if (drawOut.draw) {
+        for (const player of players ?? []) {
+          if (!drawOut.participantIds?.includes(player.id)) continue
+          const memberId = memberIdForPlayer(player as RoomPlayerRow, memberRows)
+          if (memberId) awardMembers.add(memberId)
+        }
+      }
+      for (const memberId of awardMembers) {
         if (rankedMembers.has(memberId)) continue
         awards.set(memberId, (awards.get(memberId) ?? 0) + (drawOut.draw ? 0 : ROOM_POINTS.participation))
       }

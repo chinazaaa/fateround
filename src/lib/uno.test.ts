@@ -306,6 +306,13 @@ describe('unoNextTurnIndex', () => {
     h[1].cards = [] // b is out
     expect(unoNextTurnIndex(s, h, 0, 1, 1)).toBe(2)
   })
+  it('skips a STORED spectator that kept its hand and its slot (the spectate route does not clear them)', () => {
+    const s = session({ turn_order: ['a', 'b', 'c'], current_turn_index: 0 })
+    const h = hands(['a', 'b', 'c'])
+    h[1].spectator = true
+    expect(unoNextTurnIndex(s, h, 0, 1, 1)).toBe(2)
+    expect(unoNextTurnIndex(s, h, 2, 1, -1)).toBe(0)
+  })
   it('skips a departed Team-Up seat whose hand row is still visible', () => {
     const s = session({ turn_order: ['a', 'b', 'c', 'd'], left_player_ids: ['b'] })
     expect(unoNextTurnIndex(s, hands(['a', 'b', 'c', 'd']), 0, 1, 1)).toBe(2)

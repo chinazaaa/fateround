@@ -142,7 +142,8 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     // Best-effort — don't block game finish
   }
 
-  if (snapshotVotes.length > 0 || winnerNames.length > 0) {
+  const saveSnapshot = async () => {
+    if (snapshotVotes.length === 0 && winnerNames.length === 0) return
     const { error: snapErr } = await admin.from('game_snapshots').insert({
       game_id: gameId,
       session_number: lastSession + 1,
@@ -155,6 +156,10 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     })
     if (snapErr) console.error('Failed to save game snapshot:', snapErr.message)
   }
+  // An ACTIVE UNO round's snapshot is written only by the request that WINS the round-bound claim below (two host requests, or a
+  // host request and a natural finish, would otherwise each insert the round's snapshot and profile history would list it twice).
+  const isUno = isUnoGame(gameType) && !inLobby
+  if (!isUno) await saveSnapshot()
 
   // Word Rush's Play Again deletes the rows the post-finish bookkeeping reads, so the host's finish takes
   // the same durable lease as every other Word Rush finish (see markGameFinished's `trackBookkeeping`).
@@ -163,7 +168,6 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // `session_started_at` it read (Play Again + Start give round B a new one), so it never replaces that finish identity
   // nor finishes a newer round. The lobby finish stays the plain write as on `dev` (Start vs a lobby finish is the
   // round-generation fence of the F1 slice, see the PR's "Accepted limits").
-  const isUno = isUnoGame(gameType) && !inLobby
   const { error, won } = await markGameFinished(admin, gameId, now, {
     trackBookkeeping: isWordRushGame(gameType),
     ...(isUno ? { onlyIfActive: true, onlySessionStartedAt: game.session_started_at ?? null } : {}),
@@ -189,6 +193,8 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     if (sameRound) return NextResponse.json({ error: 'Game already ended' }, { status: 400 })
     return NextResponse.json({ error: 'Game state changed, please refresh' }, { status: 409 })
   }
+
+  if (isUno) await saveSnapshot()
 
   // Host force-ended without a natural winner → tag as an aborted finish so the
   // trophy/coin pass skips "play N games" / streak / first-mode credit. A game

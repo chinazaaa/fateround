@@ -193,7 +193,10 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
   const world = (
     fail: 'uno_sessions' | 'uno_player_hands' | 'games.settings' | 'players' | 'room_members' | null,
     hands: unknown[] | null,
-    session: Record<string, unknown> = { winner_player_id: 'A', eliminated_player_ids: [] }
+    session: Record<string, unknown> = { winner_player_id: 'A', eliminated_player_ids: [] },
+    /** seats flagged spectator in the committed rows; `C` is a watch-only spectator who is not a seat of the round */
+    spectators: string[] = [],
+    withWatcher = false
   ) => {
     const awards: unknown[] = []
     const answer = (table: string, cols?: string): Answer => {
@@ -212,7 +215,12 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
           }
         case 'players':
           return {
-            data: ['A', 'B'].map((id) => ({ id, name: id, room_member_id: `m${id}`, spectator: false })),
+            data: (withWatcher ? ['A', 'B', 'C'] : ['A', 'B']).map((id) => ({
+              id,
+              name: id,
+              room_member_id: `m${id}`,
+              spectator: spectators.includes(id) || id === 'C',
+            })),
             error: null,
           }
         case 'room_members':
@@ -220,6 +228,7 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
             data: [
               { id: 'mA', display_name: 'A' },
               { id: 'mB', display_name: 'B' },
+              { id: 'mC', display_name: 'C' },
             ],
             error: null,
           }
@@ -314,6 +323,14 @@ describe('a failed UNO standings read is never ranked as "the winner only" for a
     expect(await awardRoomGamePoints(draw.client, 'g', 'lease-owner')).toBe('done')
     const awarded = (draw.awards[0] as { p_awards: { member_id: string; points: number }[] }).p_awards
     expect(awarded.length).toBeGreaterThan(0)
+    expect(awarded.every((a) => a.points === 0)).toBe(true)
+  })
+
+  it('a draw where every seat is flagged spectator (committed knockouts) still credits every seat, never a watch-only spectator', async () => {
+    const draw = world(null, handRows, { winner_player_id: null, eliminated_player_ids: ['A', 'B'] }, ['A', 'B'], true)
+    expect(await awardRoomGamePoints(draw.client, 'g', 'lease-owner')).toBe('done')
+    const awarded = (draw.awards[0] as { p_awards: { member_id: string; points: number }[] }).p_awards
+    expect(awarded.map((a) => a.member_id).sort()).toEqual(['mA', 'mB'])
     expect(awarded.every((a) => a.points === 0)).toBe(true)
   })
 
