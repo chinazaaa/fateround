@@ -721,11 +721,6 @@ export async function removePlayerIfGameOpen(
   error: string | null
   gameFinished: boolean
   hostEnded?: { finishedAt: string }
-  /**
-   * The seat was kept because the game is ALREADY finished by a host-ended finish of this leave's own generation (another request
-   * committed it): the finish's identity, so the caller can retry the session-bound cleanup that request may not have completed.
-   */
-  observedHostEnded?: { finishedAt: string }
   /** Refused before any write: the seat's participant cannot be told from another one of the same name. */
   participantAmbiguous?: true
   /** Refused before any write: the seat was renamed after the caller read its name (a definite, repeatable refusal, not a storage failure). */
@@ -751,7 +746,6 @@ export async function removePlayerIfGameOpen(
   const answer = data as {
     status?: string
     finished_at?: string
-    result_reason?: string | null
     generation_matches?: boolean
     handoff_settled?: boolean
   } | null
@@ -779,13 +773,6 @@ export async function removePlayerIfGameOpen(
     gameFinished: status === 'game_finished' || status === 'host_ended',
     ...(status === 'deleted' && answer?.handoff_settled === true ? { handoffSettled: true as const } : {}),
     ...(status === 'host_ended' && answer?.finished_at ? { hostEnded: { finishedAt: answer.finished_at } } : {}),
-    ...(status === 'game_finished' &&
-    hostLeave &&
-    answer?.result_reason === 'host_ended' &&
-    answer.generation_matches === true &&
-    answer.finished_at
-      ? { observedHostEnded: { finishedAt: answer.finished_at } }
-      : {}),
   }
 }
 
@@ -804,7 +791,6 @@ export async function removeCodewordsPlayer(
   error: string | null
   gameFinished: boolean
   hostEnded?: { finishedAt: string }
-  observedHostEnded?: { finishedAt: string }
   /** The leave was refused as stale (another generation / the host changed): nothing was removed. */
   sessionChanged?: true
   handoffSettled?: true

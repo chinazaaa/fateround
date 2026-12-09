@@ -544,9 +544,8 @@ begin
     return jsonb_build_object('status', 'game_missing');
   end if;
   if v_game.status = 'finished' then
-    -- The finish's identity, read under the lock, travels with the refusal: a host leave that lost the race to a host-ended finish of
-    -- its OWN generation (another request finished the room and may have stopped before its cleanup) retries that cleanup with it
-    -- instead of reporting a retained leave over an unwiped room. Nothing here re-runs bookkeeping.
+    -- The finish's identity, read under the lock, travels with the refusal: the caller tells a finish of its own generation from one of
+    -- another (a stale host leave) by it. Nothing here re-runs bookkeeping or cleanup (the request that committed the finish owns both).
     return jsonb_build_object('status', 'game_finished', 'finished_at', v_game.finished_at, 'result_reason', v_game.result_reason,
       'generation_matches', v_game.sessions_played is not distinct from p_sessions_played);
   end if;

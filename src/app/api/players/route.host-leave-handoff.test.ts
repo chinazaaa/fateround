@@ -62,13 +62,15 @@ vi.mock('@/lib/codewords', async (importOriginal) => ({
     return { error: team === null ? null : removal.reconcileError, outcome: { ended: false } }
   },
 }))
-// Word Rush's own per-player bookkeeping (roster / prompt setter) is not what these tests are about: the sync runs only AFTER the seat
-// is gone, and what is recorded is when it ran (whether the seat was still there) and how many times.
+// Word Rush's own per-player bookkeeping (roster / prompt setter) is not what these tests are about: its leave is dev's (the sync runs
+// BEFORE a plain seat delete and the roster is restored when the seat is known to remain). What is recorded is when the sync ran
+// (whether the seat was still there), how many times, and whether the roster was restored.
 const wordRushSync = vi.hoisted(() => ({
   syncCalls: 0,
   seatPresentAtSync: [] as boolean[],
   fail: null as 'error' | 'throw' | null,
   seatPresent: (() => false) as () => boolean,
+  reverts: 0,
 }))
 vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
   ...(await importOriginal()),
@@ -76,7 +78,12 @@ vi.mock('@/lib/word-rush-server', async (importOriginal) => ({
     wordRushSync.syncCalls++
     wordRushSync.seatPresentAtSync.push(wordRushSync.seatPresent())
     if (wordRushSync.fail === 'throw') throw new Error('sync blew up')
-    return wordRushSync.fail === 'error' ? { error: 'sync failed', internal: true } : {}
+    return wordRushSync.fail === 'error'
+      ? { error: 'sync failed', internal: true }
+      : { rollback: { roster: ['a', 'b'], prompt_setter_player_id: null } }
+  },
+  revertWordRushRosterAfterFailedPlayerDelete: async () => {
+    wordRushSync.reverts++
   },
 }))
 // The bookkeeping a finish owes (the route runs it for the finish THIS call committed, like any other finish).
@@ -748,6 +755,7 @@ beforeEach(() => {
   settleCalls = []
   wipeFailBudget = 0
   wordRushSync.syncCalls = 0
+  wordRushSync.reverts = 0
   wordRushSync.seatPresentAtSync = []
   wordRushSync.fail = null
   wordRushSync.seatPresent = () => tables.players.some((p) => p.id === HOST_PID)
@@ -1109,7 +1117,7 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
     expect(bookkeeping.calls).toEqual([])
   })
 
-  it('a retried leave finishes the stuck round of the finished session and nothing newer', async () => {
+  it('a later leave of the retained host seat re-runs NO cleanup (a delayed re-run could not tell its finish from a replay)', async () => {
     setup('trivia', { status: 'finished', result_reason: 'host_ended', finished_at: '2026-01-01T00:00:00.000Z' })
     tables.rounds = [
       { id: 'old', game_id: 'ABCD', status: 'active', started_at: '2025-12-31T23:59:00.000Z' },
@@ -1117,8 +1125,8 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
     ]
     const res = await leave()
     expect(res.status).toBe(200)
-    // Only rounds that started no later than the finish close: a newer round belongs to a later session.
-    expect(tables.rounds.map((r) => r.status)).toEqual(['finished', 'active'])
+    expect(tables.rounds.map((r) => r.status)).toEqual(['active', 'active'])
+    expect(bookkeeping.calls).toEqual([])
   })
 
   it('does not touch rounds of a live game (Play Again) when the host leaves', async () => {
@@ -1556,62 +1564,26 @@ describe('DELETE /api/players: retained host leave (forfeit games)', () => {
   const finishedAt = '2026-01-01T00:00:00.000Z'
   const hostLeft = { status: 'finished', result_reason: 'host_ended', finished_at: finishedAt }
 
+  // The cleanup of a host-left finish runs once, in the request that committed it. A LATER leave of the retained host seat re-runs
+  // nothing: it could pass a "still this finish" check and then wipe the chat / messages of a replay that opened in between.
   it.each([
     ['anonymous_messages', ['anonymous_messages', 'anonymous_room_bans']],
     ['secret_message', ['anonymous_messages', 'anonymous_room_bans']],
-  ])('%s: a later leave of the retained host finishes the pending wipe of the room', async (type, wiped) => {
+  ])('%s: a later leave of the retained host wipes nothing', async (type, wiped) => {
     setup(type, hostLeft)
     for (const t of wiped) tables[t] = [{ id: `${t}-old`, game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
-    // A second room with rows of its own (a different game id) that must survive.
-    tables.games.push({
-      id: 'OTHR',
-      status: 'finished',
-      game_type: type,
-      result_reason: 'host_ended',
-      finished_at: finishedAt,
-    })
-    for (const t of wiped)
-      tables[t].push({ id: `${t}-other-room`, game_id: 'OTHR', created_at: '2025-12-31T23:59:00.000Z' })
     const res = await leave()
     expect(res.status).toBe(200)
-    for (const t of wiped) expect(tables[t].map((r) => r.game_id)).toEqual(['OTHR'])
+    for (const t of wiped) expect(tables[t]).toHaveLength(1)
   })
 
-  it('codewords: the pending chat wipe removes every message of the room, a late one included (no time cutoff), and no other room', async () => {
+  it('codewords: a leave of a finished room is refused as on dev (the round has ended) and wipes no chat', async () => {
     setup('codewords', hostLeft)
-    tables.codewords_messages = [
-      { id: 'old', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' },
-      // Written by a chat request that passed its status check before the finish: its database-clock stamp is after the finish.
-      { id: 'late-write', game_id: 'ABCD', created_at: '2026-01-02T00:00:00.000Z' },
-      { id: 'other-room', game_id: 'OTHR', created_at: '2025-12-31T23:59:00.000Z' },
-    ]
+    tables.codewords_messages = [{ id: 'old', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
     const res = await leave()
-    expect(res.status).toBe(200)
-    expect(tables.codewords_messages.map((r) => r.id)).toEqual(['other-room'])
-  })
-
-  it('anonymous_messages: a ban stamped by the application clock after the finish is wiped with the room', async () => {
-    setup('anonymous_messages', hostLeft)
-    tables.anonymous_messages = []
-    tables.anonymous_room_bans = [
-      { id: 'ban-skewed-clock', game_id: 'ABCD', created_at: '2026-01-01T00:00:02.000Z' },
-      { id: 'ban-other-room', game_id: 'OTHR', created_at: '2025-12-31T23:59:00.000Z' },
-    ]
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(tables.anonymous_room_bans.map((r) => r.id)).toEqual(['ban-other-room'])
-  })
-
-  it('a failing session wipe fails the leave (repeatable: the seat is retained), and the next leave finishes it', async () => {
-    setup('anonymous_messages', hostLeft)
-    tables.anonymous_messages = [{ id: 'a', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
-    wipeFailBudget = 1
-    const first = await leave()
-    expect(first.status).toBe(500)
-    expect(tables.anonymous_messages).toHaveLength(1)
-    const retry = await leave()
-    expect(retry.status).toBe(200)
-    expect(tables.anonymous_messages).toEqual([])
+    expect(res.status).toBe(400)
+    expect(tables.codewords_messages).toHaveLength(1)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
   })
 
   it('never wipes while the game is live again (Play Again) or was finished for another reason', async () => {
@@ -1775,49 +1747,31 @@ describe('DELETE /api/players: an ORDINARY Codewords leave whose removal reports
 
 describe('DELETE /api/players: a host leave that finds its own generation already ended by the host', () => {
   // Another leave committed the host-ended finish after this one passed its end check; the removal answers `game_finished` with the
-  // finish's identity, and the seat is kept. The session-bound cleanup that request may not have completed is retried here (not the
-  // bookkeeping, which belongs to the request that committed the finish).
+  // finish's identity, and the seat is kept. Neither the bookkeeping nor the cleanup is run here: both belong to the request that
+  // committed the finish (nothing retries them; accepted limit).
   const alreadyEnded = () =>
     Object.assign(tables.games[0], { status: 'finished', result_reason: 'host_ended', finished_at: FINISHED_AT })
 
-  it('generic: the cleanup is retried and the leave is reported retained', async () => {
+  it("generic: the finish is another request's: the leave is reported retained and cleans up nothing", async () => {
     setup('trivia')
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
     beforeSeatDelete = alreadyEnded
     const res = await leave()
     expect(res.status).toBe(200)
     expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
-    expect(tables.rounds?.[0].status).not.toBe('active')
+    expect(tables.rounds?.[0].status).toBe('active')
     expect(bookkeeping.calls).toEqual([])
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
   })
 
-  it('generic: a cleanup that fails again is an error (the seat is kept, so the leave can be repeated)', async () => {
-    setup('trivia')
-    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
-    beforeSeatDelete = alreadyEnded
-    failFinishRounds = true
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
-    try {
-      const res = await leave()
-      expect(res.status).toBe(500)
-      expect(((await res.json()) as { retained?: boolean }).retained).toBeUndefined()
-    } finally {
-      log.mockRestore()
-    }
-    expect(bookkeeping.calls).toEqual([])
-  })
-
-  it('Codewords: a cleanup that fails again is an error too', async () => {
+  it('Codewords: the same, and the chat of the room is not wiped by the observer', async () => {
     setup('codewords')
+    tables.codewords_messages = [{ id: 'm', game_id: 'ABCD', created_at: '2025-12-31T23:59:00.000Z' }]
     beforeSeatDelete = alreadyEnded
-    wipeFailBudget = 99
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
-    try {
-      expect((await leave()).status).toBe(500)
-    } finally {
-      log.mockRestore()
-    }
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+    expect(tables.codewords_messages).toHaveLength(1)
     expect(bookkeeping.calls).toEqual([])
   })
 
@@ -1930,51 +1884,57 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
     expect(tables.push_subscriptions).toHaveLength(1)
   })
 
-  it('a Word Rush leave whose game finished before the delete keeps the seat and writes nothing to the session', async () => {
+  // Word Rush keeps its dev leave (its durable leave is a later slice): the sync, which resumes pending round scoring while the
+  // leaver's answers still exist, runs BEFORE a plain seat delete, never through the guarded database function.
+  it('a Word Rush leave syncs the session once BEFORE the seat delete, and deletes without the guarded function', async () => {
     setup('word_rush')
-    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-    expect(wordRushSync.syncCalls).toBe(0)
-  })
-
-  it('a Word Rush host leave captured in another generation answers a 409 and never writes the new session', async () => {
-    setup('word_rush')
-    beforeSeatDelete = () => Object.assign(tables.games[0], { sessions_played: 9 })
-    const res = await leave()
-    expect(res.status).toBe(409)
-    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-    expect(wordRushSync.syncCalls).toBe(0)
-  })
-
-  it('a Word Rush removal that failed with the seat still there writes nothing to the session', async () => {
-    setup('word_rush')
-    removalRejected = 'present'
-    const res = await leave()
-    expect(res.status).toBe(500)
-    expect(wordRushSync.syncCalls).toBe(0)
-  })
-
-  it('a Word Rush leave that deleted the seat then takes the leaver out of the session, once', async () => {
-    setup('word_rush')
+    wordRushSync.seatPresent = () => tables.players.some((p) => p.id === HOST_PID)
     const res = await leave()
     expect(res.status).toBe(200)
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
     expect(wordRushSync.syncCalls).toBe(1)
-    expect(wordRushSync.seatPresentAtSync).toEqual([false])
+    expect(wordRushSync.seatPresentAtSync).toEqual([true])
+    expect(wordRushSync.reverts).toBe(0)
+    expect(removeArgs).toEqual([])
   })
 
-  it.each(['error', 'throw'] as const)(
-    'a Word Rush session sync that fails (%s) after the seat is gone does not fail the leave',
-    async (fail) => {
-      setup('word_rush')
-      wordRushSync.fail = fail
-      const res = await leave()
-      expect(res.status).toBe(200)
-      expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
+  it('a Word Rush session sync that fails before the delete fails the leave and deletes nothing', async () => {
+    setup('word_rush')
+    wordRushSync.fail = 'error'
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(wordRushSync.reverts).toBe(0)
+  })
+
+  it('a Word Rush delete that failed with the seat still there restores the roster', async () => {
+    setup('word_rush')
+    failPlayerDelete = true
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(wordRushSync.reverts).toBe(1)
+  })
+
+  it('a Word Rush delete that COMMITTED but lost its response is a confirmed departure: the roster is NOT restored', async () => {
+    setup('word_rush')
+    playerDeleteLosesResponse = true
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
+    expect(wordRushSync.reverts).toBe(0)
+  })
+
+  it('a Word Rush delete whose seat cannot be read back neither restores the roster nor claims an outcome', async () => {
+    setup('word_rush')
+    playerDeleteLosesResponse = true
+    afterPlayerDelete = () => {
+      failPlayersRead = true
     }
-  )
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(wordRushSync.reverts).toBe(0)
+  })
 
   it('a still-open game deletes the seat as before', async () => {
     setup('codewords')
@@ -2343,18 +2303,6 @@ describe('DELETE /api/players: joiners mode keeps or removes the participant row
   })
 })
 
-describe('DELETE /api/players: a Codewords room reopened between the two status reads takes the removal path', () => {
-  it('the newer (waiting) status selects the removal: the seat is deleted, not answered as a retained leave', async () => {
-    setup('codewords', { status: 'finished', result_reason: 'admin_ended' })
-    // Play Again reopens the room right after the first read authorised the leave.
-    afterFirstGamesRead = () => Object.assign(tables.games[0], { status: 'waiting', result_reason: null })
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(((await res.json()) as { retained?: boolean }).retained).toBeUndefined()
-    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
-  })
-})
-
 describe('DELETE /api/players: a retained seat is re-checked before "try again" is advised', () => {
   it('the seat was deleted while the settlement was unreachable: the unresolved response, never a retry the token cannot honour', async () => {
     setup('trivia', { status: 'finished', result_reason: 'admin_ended', finished_at: 'F' })
@@ -2379,11 +2327,10 @@ describe('DELETE /api/players: a retained seat is re-checked before "try again" 
   })
 })
 
-describe('DELETE /api/players: a failed cleanup after the removal finished the game is not a successful leave', () => {
-  it('generic: the seat is kept and the answer is an error, so a repeat leave can rerun the cleanup', async () => {
+describe('DELETE /api/players: a failed cleanup after the removal finished the game is logged, not retried', () => {
+  it('generic: the finish stands, the seat is kept and the leave is answered retained (nothing re-runs the cleanup later)', async () => {
     setup('trivia')
     Object.assign(tables.games[0], { host_player_id: HOST_PID })
-    // (started before the finish: the finish-bounded round close can match it once the cleanup works again)
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
     beforeSeatDelete = () => {
       tables.players = tables.players.filter((p) => p.id === HOST_PID)
@@ -2392,17 +2339,20 @@ describe('DELETE /api/players: a failed cleanup after the removal finished the g
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const res = await leave()
-      expect(res.status).toBe(500)
-      expect(((await res.json()) as { retained?: boolean }).retained).toBeUndefined()
+      expect(res.status).toBe(200)
+      expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining('cleanup after host-left finish failed'),
+        expect.anything()
+      )
       expect(tables.games[0].result_reason).toBe('host_ended')
       expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
       expect(tables.rounds[0].status).toBe('active')
-      // The repeat leave (the seat was kept) reruns the cleanup and closes the round.
+      // A repeat leave does not re-run it.
       failFinishRounds = false
       const retry = await leave()
       expect(retry.status).toBe(200)
-      expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-      expect(tables.rounds[0].status).toBe('finished')
+      expect(tables.rounds[0].status).toBe('active')
     } finally {
       log.mockRestore()
     }
@@ -2419,7 +2369,8 @@ describe('DELETE /api/players: a failed cleanup after the removal finished the g
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const res = await leave()
-      expect(res.status).toBe(500)
+      expect(res.status).toBe(200)
+      expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
     } finally {
       log.mockRestore()
     }
@@ -2567,22 +2518,6 @@ describe('DELETE /api/players: the last successor leaves between the end check a
     // ...and so did the finish's bookkeeping, independently of the round cleanup.
     expect(bookkeeping.calls).toEqual([['ABCD', expect.any(String), false]])
   })
-
-  it('the last successor RECORDS a leave (seat kept) between the end check and the removal: the guarded removal counts nobody eligible, finishes the game and keeps the host seat', async () => {
-    setup('word_rush')
-    // Eligible when the end check ran; recorded as having left (the seat itself stays) by the time the removal runs.
-    beforeSeatDelete = () => {
-      tables.word_rush_sessions = [{ id: 'WR-S1', game_id: 'ABCD', leavers: [OTHER_PID] }]
-    }
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(removeArgs[0].p_host_leave).toBe(true)
-    // Word Rush's finish is the one that owes durable bookkeeping.
-    expect(removeArgs[0].p_track_bookkeeping).toBe(true)
-    expect(tables.games[0].status).toBe('finished')
-    expect(tables.games[0].result_reason).toBe('host_ended')
-    expect(tables.players.map((p) => p.id)).toEqual(expect.arrayContaining([HOST_PID, OTHER_PID]))
-  })
 })
 
 describe('PATCH /api/players on a finished Codewords game', () => {
@@ -2646,14 +2581,6 @@ describe('DELETE /api/players: a host-token removal of the current host seat', (
     expect(tables.players).toHaveLength(0)
     expect(tables.games[0].pending_host_player_id).toBeNull()
     expect(tables.games[0].status).toBe('active')
-  })
-
-  it('word_rush: the refusal changes no roster (the sync never runs)', async () => {
-    setup('word_rush', { host_token: HOST_TOKEN })
-    const res = await removeWithHostToken(HOST_PID)
-    expect(res.status).toBe(400)
-    expect(wordRushSync.syncCalls).toBe(0)
-    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
   })
 
   it.each(['codewords', 'trivia'])('%s: the host token still removes any OTHER player', async (type) => {

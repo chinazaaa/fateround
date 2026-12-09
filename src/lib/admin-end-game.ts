@@ -123,8 +123,8 @@ export async function isFinishedAt(supabase: SupabaseClient, gameId: string, fin
  * Finish the leftovers of a host-left finish (see `end_game_if_host_alone` / `settle_host_leave`). Does nothing unless the game is
  * currently a finished session that was ended by a host leaving, and runs the shared cleanup (rounds and Codewords chat
  * bound in time to that session's own `finished_at`), so a Play Again game under the same id (status no longer
- * `finished`) is never touched. Safe to call on every later leave of the retained host seat, and after any finish
- * attempt whose response was lost.
+ * `finished`) is never touched. Called only by the request that committed (or settled) the finish; nothing re-runs it on a later leave
+ * of the retained host seat (accepted limit: a failed cleanup is logged and not retried, as on dev).
  */
 export async function completeHostLeftCleanup(
   supabase: SupabaseClient,

@@ -42,7 +42,11 @@ import {
 import { assignDescribeItLateJoinTeam, reconcileDescribeItAfterRemoval } from '@/lib/describe-it'
 import { registerQuickDrawLateJoinPlayer } from '@/lib/quick-draw'
 import { reconcileQuickDrawGuessAfterRemoval } from '@/lib/quick-draw-guess'
-import { assignWordRushLateJoinTeam, syncWordRushAfterPlayerRemoved } from '@/lib/word-rush-server'
+import {
+  assignWordRushLateJoinTeam,
+  revertWordRushRosterAfterFailedPlayerDelete,
+  syncWordRushAfterPlayerRemoved,
+} from '@/lib/word-rush-server'
 import {
   parseGameType,
   isNameOnlyPlayerJoin,
@@ -82,6 +86,7 @@ import {
   assertHostGame,
   assertHostWith,
   assertPlayer,
+  deleteJoinerPair,
   findJoinerParticipant,
   pollGenderForPlayer,
   syncImportParticipantBallot,
@@ -118,7 +123,7 @@ async function assertWaitingGame(gameCode: string) {
   return { error: null, status: 200 as const, game, id }
 }
 
-async function assertPlayerSessionGame(gameCode: string, { allowFinishedLeave = false } = {}) {
+async function assertPlayerSessionGame(gameCode: string) {
   const id = gameCode.toUpperCase()
   const { data: game } = await supabase
     .from('games')
@@ -130,9 +135,7 @@ async function assertPlayerSessionGame(gameCode: string, { allowFinishedLeave = 
 
   const gameType = parseGameType(game.game_type)
   if (isCodewordsGame(gameType)) {
-    // A leave of a finished room is let through (the finished-game branch retains the seat, like every other game):
-    // a host-left finish re-runs its pending cleanup on the retained host's next leave.
-    if (!codewordsAllowsPlayerChanges(game.status) && !(allowFinishedLeave && game.status === 'finished')) {
+    if (!codewordsAllowsPlayerChanges(game.status)) {
       return { error: 'This round has ended', status: 400 as const, game: null, id }
     }
   } else if (game.status !== 'waiting' && game.status !== 'active' && game.status !== 'finished') {
@@ -2164,10 +2167,12 @@ async function runHostLeftBookkeeping(
  * on it through its foreign key, so a joiner either is seen or waits), bound to the session the leave inspected, with
  * `host_ended` (and, for Word Rush, its bookkeeping marker) written by the same UPDATE. Returns 'finished' (including a repeat after a
  * lost response), 'continue' (remove the seat and settle the handoff against the current row) or 'error'.
+ *
+ * The finish's bookkeeping and session-bound cleanup run HERE, once, in the request that finished the game (as `adminEndGame` does on
+ * dev). Nothing re-runs them on a later leave of the retained host seat: a delayed re-run could not tell its finish from a replay that
+ * opened under the same game id (accepted limit: a failed cleanup is logged for an operator and not retried, as on dev).
  */
-async function endGameIfHostAlone(
-  h: HostHandoff
-): Promise<{ result: 'finished' | 'closed' | 'continue' | 'stale' | 'error'; finishedAt: string | null }> {
+async function endGameIfHostAlone(h: HostHandoff): Promise<'finished' | 'closed' | 'continue' | 'stale' | 'error'> {
   const admin = getSupabaseAdmin()
   for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt++) {
     const { data, error } = await admin.rpc('end_game_if_host_alone', {
@@ -2189,44 +2194,48 @@ async function endGameIfHostAlone(
     // of that session is cleaned up, settled or unsubscribed by a leave that inspected an older one.
     const foreign = generation_matches === false
     const d = data as { game_status?: string; finished_at?: string }
-    if (foreign && (status === 'finished' || d.game_status === 'finished')) return { result: 'stale', finishedAt: null }
+    if (foreign && (status === 'finished' || d.game_status === 'finished')) return 'stale'
     if (status === 'finished') {
-      // A 'finished' answer falls into the finished-game branch, which cleans up; this call's own finish owes its bookkeeping.
+      // This call's own finish owes its bookkeeping (a finish seen again after a lost response ran it already) and the cleanup.
       if (finished_now && finished_at) await runHostLeftBookkeeping(admin, h, finished_at)
-      return { result: 'finished', finishedAt: finished_at ?? null }
+      if (finished_at) await cleanupHostEndedFinish(h, finished_at)
+      return 'finished'
     }
     // Finished for another reason (read under the lock): the host's seat belongs to a result and must not be removed.
-    return d.game_status === 'finished'
-      ? { result: 'closed', finishedAt: d.finished_at ?? null }
-      : { result: 'continue', finishedAt: null }
+    return d.game_status === 'finished' ? 'closed' : 'continue'
   }
-  return { result: 'error', finishedAt: null }
+  return 'error'
 }
 
 /**
  * The seat removal found the leaving host alone and FINISHED the game instead of deleting the seat (one locked check in
  * remove_player_if_game_open): this owes the finish what any host-left finish owes (its bookkeeping and the session-bound
- * cleanup), bound to the finish the database just wrote.
+ * cleanup), bound to the finish the database just wrote. Never throws; a failed cleanup is logged and not retried.
  */
-async function completeHostEndedByRemoval(h: HostHandoff, finishedAt: string): Promise<string | null> {
-  const admin = getSupabaseAdmin()
-  await runHostLeftBookkeeping(admin, h, finishedAt)
-  return cleanupObservedHostEnded(h, finishedAt)
+async function completeHostEndedByRemoval(h: HostHandoff, finishedAt: string): Promise<void> {
+  await runHostLeftBookkeeping(getSupabaseAdmin(), h, finishedAt)
+  await cleanupHostEndedFinish(h, finishedAt)
 }
 
-/**
- * The seat removal found the game ALREADY finished by a host-ended finish of this leave's own generation (another request committed
- * it, and may have stopped before the session-bound cleanup). The seat is kept; the cleanup is idempotent and bound to that finish's
- * `finished_at`, so it is retried here before the leave is reported. The bookkeeping is NOT re-run: it belongs to the request that
- * committed the finish. Returns the cleanup error, if any.
- */
-async function cleanupObservedHostEnded(h: HostHandoff, finishedAt: string): Promise<string | null> {
-  const admin = getSupabaseAdmin()
-  const cleanup = await completeHostLeftCleanup(admin, h.gameId, finishedAt)
+/** The session-bound leftovers of the host-left finish this request committed (idempotent). The seat is kept and nothing retries a failure. */
+async function cleanupHostEndedFinish(h: HostHandoff, finishedAt: string): Promise<void> {
+  const cleanup = await completeHostLeftCleanup(getSupabaseAdmin(), h.gameId, finishedAt)
   if (cleanup.error) console.error(`players: cleanup after host-left finish failed for ${h.gameId}`, cleanup.error)
-  // The seat was KEPT, so a failed cleanup can be retried by the host leaving again (the finished-game branch reruns
-  // it): the caller answers an error instead of a success that would stop anyone from repeating it.
-  return cleanup.error
+}
+
+/** Word Rush's seat delete, as on dev: no database guard (see the Word Rush note in removePlayer). */
+async function removeSeatUnguarded(
+  gameId: string,
+  player: { id: string; name: string },
+  joiners: boolean
+): Promise<Awaited<ReturnType<typeof removePlayerIfGameOpen>>> {
+  const admin = getSupabaseAdmin()
+  if (joiners) {
+    const { error } = await deleteJoinerPair(admin, gameId, player)
+    return { error: error ? internalErrorMessage('players', { message: error }) : null, gameFinished: false }
+  }
+  const { error } = await admin.from('players').delete().eq('id', player.id)
+  return { error: error ? internalErrorMessage('players', error) : null, gameFinished: false }
 }
 
 const STALE_LEAVE_MESSAGE = 'The game was reset while you were leaving — try again'
@@ -2235,7 +2244,6 @@ const STALE_LEAVE_MESSAGE = 'The game was reset while you were leaving — try a
 // or nominee). That is a definite, repeatable refusal, not a stale session: the host leaves from their own seat, which hands the room over.
 const HOST_SEAT_VIA_TOKEN_MESSAGE =
   "The host's own seat can't be removed this way — leave the game from your own seat so another player can take over, or transfer hosting first"
-const CLEANUP_RETRY_ERROR = 'Could not finish leaving the game — try again'
 
 /** A leave of a finished game keeps the seat (the result stays intact); the leaver just stops being pushed to. */
 async function retainedLeaveResponse(gameId: string, playerId: string) {
@@ -2316,7 +2324,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       id = auth.id
     }
   } else {
-    const session = await assertPlayerSessionGame(gameCode, { allowFinishedLeave: true })
+    const session = await assertPlayerSessionGame(gameCode)
     if (session.error) return NextResponse.json({ error: session.error }, { status: session.status })
     // Non-host callers may only remove themselves — prove ownership via resume_token.
     const owner = await assertPlayer(getSupabaseAdmin(), gameCode, resumeToken)
@@ -2368,15 +2376,11 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
    *     The finished-game branch below then retains the leaving player's row for leaderboard
    *     integrity. Whoever follows is chosen after the seat is gone, by `settle_host_leave`.
    */
-  let leavingHost: HostHandoff | null = null
-  // The finish this request itself observed (read from the game row, or answered by the locked host-alone check): the
-  // only finish its retained-seat cleanup may act on. A request that observed none cleans up nothing.
-  let observedFinishedAt: string | null = null
   if (!hostToken) {
     const { data: gameRow, error: gameRowError } = await getSupabaseAdmin()
       .from('games')
       .select(
-        'status, game_type, host_player_id, host_user_id, pending_host_player_id, session_started_at, sessions_played, finished_at'
+        'status, game_type, host_player_id, host_user_id, pending_host_player_id, session_started_at, sessions_played'
       )
       .eq('id', id)
       .maybeSingle()
@@ -2387,11 +2391,9 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       return NextResponse.json({ error: 'Could not read the game — try again' }, { status: 503 })
     }
     // This read is newer than the one that authorised the leave: a finish that landed in between must be seen.
-    // (Whatever it says: a Codewords room reopened by Play Again in between must take the removal path, not the retained one.)
     if (gameRow?.status) (game as { status?: string }).status = gameRow.status
-    if (gameRow?.status === 'finished') observedFinishedAt = gameRow.finished_at ?? null
     if (gameRow && gameRow.host_player_id === playerId) {
-      leavingHost = {
+      const leavingHost: HostHandoff = {
         gameId: id,
         gameType: gameRow.game_type,
         playerId,
@@ -2400,8 +2402,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       }
       // Also with a pending nominee: the database counts a nominee only while it is eligible (a spectator is no successor).
       if (gameRow.status === 'waiting' || gameRow.status === 'active') {
-        const { result: ended, finishedAt: endedAt } = await endGameIfHostAlone(leavingHost)
-        if (endedAt) observedFinishedAt = endedAt
+        const ended = await endGameIfHostAlone(leavingHost)
         // Nothing is removed yet: a failed end must not fall through and delete the host from a live game.
         if (ended === 'error') {
           return NextResponse.json({ error: 'Could not end the game — try again' }, { status: 500 })
@@ -2443,14 +2444,6 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
      * the session but still holds a seat. A repeat leave must finish the cleanup rather than be
      * answered "retained". Finishers and spectators leave no such trace and fall through below.
      */
-    // A host-left finish writes its reason and `finished_at` in the finish itself, but finishes the game BEFORE the
-    // session's leftovers (rounds, Two Truths reveal, chat / message wipes) are cleaned up. If that cleanup (or
-    // the response that carried the finish) was lost, the game can no longer be ended again, so every leave of
-    // the retained host seat re-runs it, bound to the finished session.
-    if (leavingHost) {
-      const cleanup = await completeHostLeftCleanup(getSupabaseAdmin(), id, observedFinishedAt)
-      if (cleanup.error) return NextResponse.json({ error: cleanup.error }, { status: 500 })
-    }
     const pending = await completePendingFinishedLeave(
       getSupabaseAdmin(),
       (game as { game_type?: string }).game_type,
@@ -2490,13 +2483,12 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       .maybeSingle()
     const removedTeam = (roleRow?.team as 'red' | 'blue' | undefined) ?? null
 
-    const { error, gameFinished, hostEnded, observedHostEnded, sessionChanged, handoffSettled } =
-      await removeCodewordsPlayer(
-        getSupabaseAdmin(),
-        id,
-        playerId,
-        ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: false } : undefined
-      )
+    const { error, gameFinished, hostEnded, sessionChanged, handoffSettled } = await removeCodewordsPlayer(
+      getSupabaseAdmin(),
+      id,
+      playerId,
+      ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: false } : undefined
+    )
     // The game moved to another generation (or the host changed) after this leave captured it: nothing was removed.
     if (sessionChanged) {
       ctx.handoff = null
@@ -2505,17 +2497,9 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     }
     // The handoff committed in the transaction that deleted the seat: settling it again would only add a way to fail.
     if (handoffSettled) ctx.handoff = null
-    const hostEndedError =
-      hostEnded && ctx.handoff
-        ? await completeHostEndedByRemoval(ctx.handoff, hostEnded.finishedAt)
-        : observedHostEnded && ctx.handoff
-          ? await cleanupObservedHostEnded(ctx.handoff, observedHostEnded.finishedAt)
-          : null
+    if (hostEnded && ctx.handoff) await completeHostEndedByRemoval(ctx.handoff, hostEnded.finishedAt)
     // The game finished after this request read it: the seat belongs to a result and was NOT deleted (a definite answer).
-    if (!error && gameFinished) {
-      if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
-      return retainedAfterRemovalResponse()
-    }
+    if (!error && gameFinished) return retainedAfterRemovalResponse()
     if (error) {
       // An ORDINARY leave (no host handoff: the DELETE wrapper below reads the seat back itself for a host leave): a guarded delete that
       // COMMITTED but whose reply was lost reports an error, and the leaver's resume token no longer resolves, so a retry cannot work.
@@ -2659,19 +2643,28 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     return NextResponse.json({ success: true })
   }
 
-  // Word Rush: the roster change (and a new letter-setter) is made AFTER the seat is gone, so a leave refused or kept by the database
-  // (a finished or replayed game, a host seat via the host token) writes nothing to the session and needs no compensation.
-  // (Word Rush leave handling proper is a later slice.)
+  // Word Rush keeps its own leave exactly as on dev (its durable leave is a later slice, H3a): the roster / letter-setter sync runs BEFORE
+  // the seat delete, so a pending round scoring is resumed while the leaver's answers still exist, then a plain (unguarded) delete, and
+  // the roster is restored when the seat is KNOWN to remain. Accepted limits, all as on dev: the seat delete has no finished-game or
+  // generation guard, so a stale leave can still rewrite a replayed session's roster and a finish that lands in between can lose the seat.
+  let wordRushRollback: { roster: string[]; prompt_setter_player_id: string | null } | undefined
+  if (isWordRushGame(gameType)) {
+    const sync = await syncWordRushAfterPlayerRemoved(getSupabaseAdmin(), id, playerId)
+    if (sync.error) return NextResponse.json({ error: sync.error }, { status: sync.internal ? 500 : 400 })
+    wordRushRollback = sync.rollback
+  }
   // Joiners mode removes the participant row together with the seat, in the same database transaction. The host leaving:
   // if nobody else is eligible the database finishes the game and keeps the seat, in the same locked check that would
   // delete it.
-  const removal = await removePlayerIfGameOpen(
-    getSupabaseAdmin(),
-    id,
-    playerId,
-    game!.participant_mode === 'joiners' ? player.name : undefined,
-    ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: isWordRushGame(gameType) } : undefined
-  )
+  const removal = isWordRushGame(gameType)
+    ? await removeSeatUnguarded(id, player, game!.participant_mode === 'joiners')
+    : await removePlayerIfGameOpen(
+        getSupabaseAdmin(),
+        id,
+        playerId,
+        game!.participant_mode === 'joiners' ? player.name : undefined,
+        ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: false } : undefined
+      )
   // The game moved to another generation (a Play Again) after this leave captured it: nothing was changed.
   if (removal.sessionChanged) {
     ctx.handoff = null
@@ -2685,12 +2678,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
   }
   // The handoff committed in the transaction that deleted the seat (and answered with its result): not settled a second time.
   if (removal.handoffSettled) ctx.handoff = null
-  const hostEndedError =
-    removal.hostEnded && ctx.handoff
-      ? await completeHostEndedByRemoval(ctx.handoff, removal.hostEnded.finishedAt)
-      : removal.observedHostEnded && ctx.handoff
-        ? await cleanupObservedHostEnded(ctx.handoff, removal.observedHostEnded.finishedAt)
-        : null
+  if (removal.hostEnded && ctx.handoff) await completeHostEndedByRemoval(ctx.handoff, removal.hostEnded.finishedAt)
   let seat: 'deleted' | 'retained' | 'unknown' = 'deleted'
   if (removal.error) {
     // After a delete that reported an error, only a read-back tells "rejected" from "committed, response lost".
@@ -2702,6 +2690,9 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     seat = 'retained'
   }
   if (seat !== 'deleted') {
+    if (wordRushRollback && seat === 'retained') {
+      await revertWordRushRosterAfterFailedPlayerDelete(getSupabaseAdmin(), id, wordRushRollback)
+    }
     // Refused before any write because the participant is ambiguous: a conflict the host resolves, not a server error.
     if (removal.participantAmbiguous) {
       return NextResponse.json({ error: removal.error }, { status: 409 })
@@ -2712,19 +2703,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       return NextResponse.json({ error: 'Could not confirm that you left the game' }, { status: 500 })
     }
     if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
-    if (hostEndedError) return NextResponse.json({ error: CLEANUP_RETRY_ERROR }, { status: 500 })
     return retainedAfterRemovalResponse()
-  }
-
-  if (isWordRushGame(gameType)) {
-    // The seat is gone: take the leaver out of the roster (and the letter-setter / round) now. Best-effort like the other games'
-    // reconciles below: the player row is already deleted, so a failure here must not report the leave as failed.
-    try {
-      const sync = await syncWordRushAfterPlayerRemoved(getSupabaseAdmin(), id, playerId)
-      if (sync.error) console.error('[word-rush:syncAfterRemoval]', id, sync.error)
-    } catch (err) {
-      console.error('[word-rush:syncAfterRemoval]', id, err)
-    }
   }
 
   if (isSudokuGame(gameType)) {
