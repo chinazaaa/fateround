@@ -112,7 +112,7 @@ function removed(r: { error: string | null; onCall: (() => void) | null }, playe
     const game = tables.games[0]
     if (wasHost && game && !game.pending_host_player_id && (game.status === 'waiting' || game.status === 'active')) {
       const successor = tables.players
-        .filter((p) => p.game_id === game.id && !p.is_bot && !p.spectator)
+        .filter((p) => p.game_id === game.id && isEligibleSeat(p))
         .sort((x, y) => (x.joined_at as number) - (y.joined_at as number))[0]
       if (successor) game.pending_host_player_id = successor.id
     }
@@ -184,11 +184,7 @@ function deletePlayers(ids: unknown[]) {
       : tables.players
           .filter(
             (p) =>
-              p.game_id === g.id &&
-              !ids.includes(p.id) &&
-              !p.is_bot &&
-              !p.spectator &&
-              !recordedLeaver(g.id as string, p.id)
+              p.game_id === g.id && !ids.includes(p.id) && isEligibleSeat(p) && !recordedLeaver(g.id as string, p.id)
           )
           .sort(
             (x, y) => (x.joined_at as number) - (y.joined_at as number) || String(x.id).localeCompare(String(y.id))
@@ -368,6 +364,9 @@ let inTxnSettles: SettleArgs[] = []
  */
 let answerWithHandoff: boolean | null = null
 /** A player recorded as a leaver of the game's Word Rush session: seated, but never a successor or a reason to continue. */
+// The ONE eligibility predicate the fakes model (the SQL's: not a bot, not a spectator, not eliminated); recorded leavers are checked beside it.
+const isEligibleSeat = (p: Row) => !p.is_bot && !p.spectator && !p.is_eliminated
+
 const recordedLeaver = (gameId: string, playerId: unknown) =>
   ((tables.word_rush_sessions ?? []).find((x) => x.game_id === gameId)?.leavers as unknown[] | undefined)?.includes(
     playerId
@@ -407,15 +406,14 @@ function settleModel(a: SettleArgs, inTxn = false) {
   }
   if (g.status !== 'waiting' && g.status !== 'active') return { status: 'settled', session_changed: changed }
   const players = tables.players
-  // Eligible like the SQL: in this game, not a bot, not a spectator.
+  // Eligible like the SQL: in this game, not a bot, not a spectator, not eliminated.
   const nominee =
     g.pending_host_player_id &&
     players.some(
       (p) =>
         p.id === g.pending_host_player_id &&
         p.game_id === g.id &&
-        p.is_bot === false &&
-        p.spectator === false &&
+        isEligibleSeat(p) &&
         !recordedLeaver(g.id as string, p.id)
     )
   const other = g.host_player_id && g.host_player_id !== out && players.some((p) => p.id === g.host_player_id)
@@ -425,9 +423,7 @@ function settleModel(a: SettleArgs, inTxn = false) {
   }
   const replayed = g.sessions_played !== a.p_sessions_played
   const successor = players
-    .filter(
-      (p) => p.game_id === g.id && !p.is_bot && !p.spectator && p.id !== out && !recordedLeaver(g.id as string, p.id)
-    )
+    .filter((p) => p.game_id === g.id && isEligibleSeat(p) && p.id !== out && !recordedLeaver(g.id as string, p.id))
     .sort((x, y) => (x.joined_at as number) - (y.joined_at as number) || String(x.id).localeCompare(String(y.id)))[0]
   if (successor) {
     Object.assign(g, {
@@ -482,8 +478,7 @@ function endModel(a: {
   const eligible = tables.players.some(
     (p) =>
       p.game_id === g.id &&
-      !p.is_bot &&
-      !p.spectator &&
+      isEligibleSeat(p) &&
       p.id !== a.p_outgoing_player_id &&
       !recordedLeaver(g.id as string, p.id)
   )
@@ -567,11 +562,7 @@ async function rpc(name: string, args: Record<string, unknown>) {
       g.sessions_played === (a.p_sessions_played ?? null) &&
       !tables.players.some(
         (p) =>
-          p.game_id === g.id &&
-          p.id !== a.p_player_id &&
-          !p.is_bot &&
-          !p.spectator &&
-          !recordedLeaver(g.id as string, p.id)
+          p.game_id === g.id && p.id !== a.p_player_id && isEligibleSeat(p) && !recordedLeaver(g.id as string, p.id)
       )
     ) {
       Object.assign(g, {
@@ -712,6 +703,7 @@ const player = (id: string, name: string, joined: number, extra: Row = {}): Row 
   resume_token: id === HOST_PID ? TOKEN : 'ZZZZ9999',
   is_bot: false,
   spectator: false,
+  is_eliminated: false,
   joined_at: joined,
   ...extra,
 })
@@ -1720,6 +1712,33 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     expect(repeat.status).toBe(400)
   })
 
+  it('a retained Codewords seat whose round a Play Again REOPENED before the failed settle is told to try again (the status decides, not the game type)', async () => {
+    setup('codewords')
+    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
+    onSettleFail = () => Object.assign(tables.games[0], { status: 'active', result_reason: null })
+    settleFailBudget = 99
+    const res = await leave()
+    expect(res.status).toBe(500)
+    const body = (await res.json()) as { error: string }
+    expect(body.error).toMatch(/try again/i)
+    expect(body.error).not.toMatch(/will not work/i)
+  })
+
+  it('a retained Codewords seat whose round status cannot be read gets neutral wording: neither "will not work" nor "try again"', async () => {
+    setup('codewords')
+    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
+    onSettleFail = () => {
+      failGamesReads = { cols: 'status', count: 99 }
+    }
+    settleFailBudget = 99
+    const res = await leave()
+    expect(res.status).toBe(500)
+    const body = (await res.json()) as { error: string; handoff?: string }
+    expect(body.handoff).toBe('unresolved')
+    expect(body.error).toMatch(/could not be read/)
+    expect(body.error).not.toMatch(/will not work|try again/i)
+  })
+
   it('a committed Codewords leave (acknowledged handoff) whose team reconcile fails reports that they LEFT, with the repair pending, and no retry advice', async () => {
     setup('codewords')
     removal.reconcileError = 'cleanup failed'
@@ -1792,6 +1811,39 @@ describe('DELETE /api/players: an ORDINARY Codewords leave whose removal reports
       log.mockRestore()
     }
     expect(tables.players.map((p) => p.id)).toContain(THIRD_PID)
+  })
+
+  it('a rejected removal with the seat still there but the round FINISHED (lost reply) gives no retry advice and no host-handoff claim', async () => {
+    withThird()
+    removalRejected = 'present'
+    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await ordinaryLeave()
+      expect(res.status).toBe(500)
+      const body = (await res.json()) as { error: string; handoff?: string }
+      expect(body.error).toMatch(/round has ended/)
+      expect(body.error).not.toMatch(/try again|retry/i)
+      expect(body.handoff).toBeUndefined()
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('a rejected removal with the seat still there and the round status unreadable gives neutral wording without a handoff claim', async () => {
+    withThird()
+    removalRejected = 'present'
+    failGamesReads = { cols: 'status', count: 99 }
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await ordinaryLeave()
+      expect(res.status).toBe(500)
+      const body = (await res.json()) as { error: string; handoff?: string }
+      expect(body.error).toMatch(/could not be read/)
+      expect(body.handoff).toBeUndefined()
+    } finally {
+      log.mockRestore()
+    }
   })
 
   it('an unreadable seat is reported as uncertain, never as a clean error or a departure', async () => {
@@ -2326,6 +2378,25 @@ describe('DELETE /api/players: a pending nominee who stopped being eligible does
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
     expect(tables.games[0].result_reason).toBe('host_ended')
     expect(removalCalls).toBe(0)
+  })
+
+  it('the host leaving with only an ELIMINATED (seated, non-spectating) opponent ends the game and keeps the host seat; a non-eliminated one is the control', async () => {
+    setup('uno')
+    tables.players = [player(HOST_PID, 'Host', 1), player(THIRD_PID, 'Third', 3, { is_eliminated: true })]
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(endCalls).toEqual([{ status: 'finished', finished_now: true, finished_at: FINISHED_AT }])
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(removalCalls).toBe(0)
+  })
+
+  it('control: the same roster with a NON-eliminated opponent continues and removes the seat', async () => {
+    setup('uno')
+    tables.players = [player(HOST_PID, 'Host', 1), player(THIRD_PID, 'Third', 3)]
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(endCalls).toEqual([{ status: 'continue', game_status: 'active' }])
+    expect(removalCalls).toBe(1)
   })
 
   it('an ELIGIBLE nominee keeps the handoff path: the end check answers continue and the seat is removed', async () => {

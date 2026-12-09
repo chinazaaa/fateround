@@ -1934,12 +1934,8 @@ export async function DELETE(req: NextRequest) {
       // A Codewords removal that finished the round while the last successor was leaving keeps the host seat and, if its reply was
       // lost, reports a retryable-sounding error: a repeat is refused up front (400 'This round has ended'), so say so.
       if (seatNow === 'present') {
-        const codewords = await codewordsRoundState(ctx.handoff)
-        if (codewords === 'ended') {
-          return NextResponse.json({ error: CODEWORDS_ENDED_REMOVAL_MESSAGE, handoff: 'unresolved' }, { status: 500 })
-        }
-        // The game could not be read: neither "the round ended" nor "repeat it" is established.
-        if (codewords === 'unknown') return codewordsUnreadableResponse()
+        const noRetry = await codewordsNoRetryResponse(ctx.handoff.gameId, ctx.handoff.gameType)
+        if (noRetry) return noRetry
       }
       if (seatNow === 'unknown') {
         // (The generic removal already words an unreadable seat itself, with the same meaning: keep its answer.)
@@ -1974,11 +1970,8 @@ export async function DELETE(req: NextRequest) {
     if (seatNow === 'rekeyed') return rekeyedLeaveResponse()
     if (seatNow === 'present') {
       if (res.status >= 500) {
-        const codewords = await codewordsRoundState(ctx.handoff)
-        if (codewords === 'ended') {
-          return NextResponse.json({ error: CODEWORDS_ENDED_REMOVAL_MESSAGE, handoff: 'unresolved' }, { status: 500 })
-        }
-        if (codewords === 'unknown') return codewordsUnreadableResponse()
+        const noRetry = await codewordsNoRetryResponse(ctx.handoff.gameId, ctx.handoff.gameType)
+        if (noRetry) return noRetry
       }
       return res
     }
@@ -2011,9 +2004,13 @@ export async function DELETE(req: NextRequest) {
     // repeated, and nothing is claimed about the handoff beyond that. Except Codewords: a finished round is refused up front
     // (assertPlayerSessionGame, 400 'This round has ended') before the seat is even authenticated, so a repeat can never reach
     // the failed linkage clear. No retry is invited there; the seat stays (the idle reaper is the backstop for the linkage).
-    if (isCodewordsGame(parseGameType(ctx.handoff.gameType))) {
-      return NextResponse.json({ error: CODEWORDS_FINISHED_LEAVE_MESSAGE, handoff: 'unresolved' }, { status: 500 })
-    }
+    // (Only while the round is verifiably closed: a Play Again may have reopened it, and then the repeat does work.)
+    const noRetry = await codewordsNoRetryResponse(
+      ctx.handoff.gameId,
+      ctx.handoff.gameType,
+      CODEWORDS_FINISHED_LEAVE_MESSAGE
+    )
+    if (noRetry) return noRetry
     return NextResponse.json({ error: 'Could not finish leaving the game — try again' }, { status: 500 })
   }
   if (presence === 'unknown') {
@@ -2049,28 +2046,35 @@ function rekeyedLeaveResponse() {
   )
 }
 
-/** Neither "the round ended" nor "repeat the leave" can be claimed: the Codewords game could not be read. */
-function codewordsUnreadableResponse() {
-  return NextResponse.json(
-    {
-      error:
-        'Leaving the game did not complete and the game could not be read, so it is not known whether repeating the leave will work. Reload to see where it stands.',
-      handoff: 'unresolved',
-    },
-    { status: 500 }
-  )
-}
-
 /**
- * Whether a Codewords round is over (`ended`: a repeat leave is refused up front by `assertPlayerSessionGame`, so no answer may
- * invite one), still open (`open`, the original retryable error stands), or could not be read (`unknown`: neither is established).
- * Always `open` for every other game type.
+ * The ONE status-first rule for Codewords retry advice: a repeat leave is refused up front (`assertPlayerSessionGame`, 400
+ * 'This round has ended') once the round is over, and works again if a Play Again reopened it, so no answer may invite or rule out
+ * a repeat on the game type alone. Returns the answer that applies when the round is `ended` (`endedMessage`) or its status could
+ * not be read (neutral wording), and `null` when the round is open or the game is not Codewords (the retryable answer stands).
+ * `handoff` adds the `handoff: 'unresolved'` marker (a host leave); an ordinary leave has no handoff to report.
  */
-async function codewordsRoundState(h: HostHandoff): Promise<'ended' | 'open' | 'unknown'> {
-  if (!isCodewordsGame(parseGameType(h.gameType))) return 'open'
-  const { data, error } = await getSupabaseAdmin().from('games').select('status').eq('id', h.gameId).maybeSingle()
-  if (error || !data) return 'unknown'
-  return codewordsAllowsPlayerChanges(data.status) ? 'open' : 'ended'
+async function codewordsNoRetryResponse(
+  gameId: string,
+  gameType: string | null | undefined,
+  endedMessage: string = CODEWORDS_ENDED_REMOVAL_MESSAGE,
+  handoff = true
+): Promise<NextResponse | null> {
+  if (!isCodewordsGame(parseGameType(gameType))) return null
+  const { data, error } = await getSupabaseAdmin().from('games').select('status').eq('id', gameId).maybeSingle()
+  const marker = handoff ? { handoff: 'unresolved' } : {}
+  // The game could not be read: neither "the round ended" nor "repeat it" is established.
+  if (error || !data) {
+    return NextResponse.json(
+      {
+        error:
+          'Leaving the game did not complete and the game could not be read, so it is not known whether repeating the leave will work. Reload to see where it stands.',
+        ...marker,
+      },
+      { status: 500 }
+    )
+  }
+  if (codewordsAllowsPlayerChanges(data.status)) return null
+  return NextResponse.json({ error: endedMessage, ...marker }, { status: 500 })
 }
 
 /** Whether a player's seat still exists (`unknown` when it cannot be read). */
@@ -2649,6 +2653,15 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
             { status: 500 }
           )
         }
+        // The seat is still there. A guarded removal refused because the round finished keeps it, and the repeat is then refused up
+        // front: the answer depends on the round's current status (an open round keeps the removal error).
+        const noRetry = await codewordsNoRetryResponse(
+          id,
+          (game as { game_type?: string }).game_type,
+          CODEWORDS_ENDED_REMOVAL_MESSAGE,
+          false
+        )
+        if (noRetry) return noRetry
       }
       return NextResponse.json({ error }, { status: 500 })
     }

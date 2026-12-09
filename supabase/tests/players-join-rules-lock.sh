@@ -35,9 +35,11 @@ fail() { gate_release; echo "players-join-rules-lock: FAILED - $*" >&2; exit 1; 
 
 # Poll until a query returns a row; gives up after ~10 s.
 wait_for() {
-  local sql="$1" i
+  local sql="$1" i out
   for i in $(seq 1 100); do
-    [ -n "$(psqlq -c "$sql")" ] && return 0
+    # A probe that ERRORS (connection lost) is not "no row yet": stop at once instead of retrying it for the whole wait.
+    out="$(psqlq -c "$sql")" || { gate_release; echo "players-join-rules-lock: FAILED - the wait probe failed (database error)" >&2; exit 1; }
+    [ -n "$out" ] && return 0
     sleep 0.1
   done
   return 1
@@ -100,10 +102,12 @@ SQL
   PGAPPNAME=pj_B psql "$DB" -X -q -t -A -v VERBOSITY=verbose -c "$(join_sql "$game" "$b_name")" >"$b_out" 2>&1 &
   local b_pid=$!
 
-  local saw_waiting=0 i
+  local saw_waiting=0 i b_probe
   for i in $(seq 1 100); do
-    if [ -n "$(psqlq -c "select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid
-                           where a.application_name = 'pj_B' and not l.granted limit 1")" ]; then
+    b_probe="$(psqlq -c "select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid
+                           where a.application_name = 'pj_B' and not l.granted limit 1")" \
+      || { gate_release; fail "$label: the wait probe failed (database error)"; }
+    if [ -n "$b_probe" ]; then
       saw_waiting=1
       break
     fi

@@ -72,6 +72,82 @@ function unclassifiedRemovalNames(calls: ts.CallExpression[]): string[] {
 }
 
 /**
+ * Every call reachable from `roots`: the calls written in them (nested functions included) and, transitively, the calls in the body of
+ * any same-file function they call by name (a function declaration or a `const x = (...) => ...`). `stop` names are reported but not
+ * entered (the one deliberate exception is not followed into). A helper that hides a removal one call down is therefore still seen.
+ */
+function reachableCalls(file: ts.SourceFile, roots: ts.Node[], stop: string[] = []): ts.CallExpression[] {
+  const bodies = new Map<string, ts.Node>()
+  for (const st of file.statements) {
+    if (ts.isFunctionDeclaration(st) && st.name && st.body) bodies.set(st.name.text, st.body)
+    else if (ts.isVariableStatement(st))
+      for (const d of st.declarationList.declarations)
+        if (ts.isIdentifier(d.name) && d.initializer && ts.isFunctionLike(d.initializer))
+          bodies.set(d.name.text, d.initializer)
+  }
+  const out: ts.CallExpression[] = []
+  const entered = new Set<string>()
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      out.push(node)
+      if (ts.isIdentifier(node.expression)) {
+        const name = node.expression.text
+        const body = bodies.get(name)
+        if (body && !entered.has(name) && !stop.includes(name)) {
+          entered.add(name)
+          visit(body)
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  roots.forEach(visit)
+  return out
+}
+
+/** Whether `c` is the `.delete()` of a chain that starts at `.from('players')` (a direct, unguarded seat delete). */
+function isDirectPlayersDelete(c: ts.CallExpression): boolean {
+  if (!ts.isPropertyAccessExpression(c.expression) || c.expression.name.text !== 'delete') return false
+  let e: ts.Expression = c.expression.expression
+  for (;;) {
+    if (ts.isCallExpression(e)) {
+      if (
+        ts.isPropertyAccessExpression(e.expression) &&
+        e.expression.name.text === 'from' &&
+        e.arguments[0] &&
+        ts.isStringLiteralLike(e.arguments[0]) &&
+        e.arguments[0].text === 'players'
+      )
+        return true
+      e = e.expression
+    } else if (
+      ts.isPropertyAccessExpression(e) ||
+      ts.isParenthesizedExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isAsExpression(e)
+    )
+      // `(admin.from('players')).delete()` is the same direct delete as the plain chain.
+      e = e.expression
+    else return false
+  }
+}
+
+/** Seat removals (engine, bare, unclassified removal names, direct players delete) among `calls`, by name. */
+function seatRemovalsIn(calls: ts.CallExpression[], file: ts.SourceFile): string[] {
+  return [
+    ...calls.filter((c) => engineRemovalStarts([c], file).length > 0).map((c) => c.expression.getText(file)),
+    ...calls
+      .filter((c) => ts.isIdentifier(c.expression) && c.expression.text === KNOWN_BARE_REMOVAL)
+      .map((c) => KNOWN_BARE_REMOVAL),
+    ...calls
+      .filter((c) => ts.isIdentifier(c.expression) && c.expression.text === GUARDED_GENERIC_REMOVAL)
+      .map((c) => GUARDED_GENERIC_REMOVAL),
+    ...unclassifiedRemovalNames(calls),
+    ...calls.filter(isDirectPlayersDelete).map(() => "from('players').delete()"),
+  ]
+}
+
+/**
  * The call expressions of the two functions that make up the leave (the `DELETE` handler and `removePlayer`), found with the TypeScript
  * parser, so a comment or a string that merely contains a call's text is not a call, the quote style of a literal does not matter, and a
  * helper declared elsewhere in the file (never called by the leave) does not count.
@@ -146,32 +222,14 @@ const deleteCalls = (() => {
     /** The names of `remove...`/`delete...` calls in `removePlayer` that no check here classifies (a new bare removal helper). */
     unclassifiedRemovals: unclassifiedRemovalNames(removePlayerCalls),
     /** Whether some chain `<...>.from('players')<...>.delete()` is called in `DELETE` or `removePlayer` (a direct, unguarded seat delete). */
-    directPlayersDelete: () =>
-      allCalls.some((c) => {
-        if (!ts.isPropertyAccessExpression(c.expression) || c.expression.name.text !== 'delete') return false
-        let e: ts.Expression = c.expression.expression
-        for (;;) {
-          if (ts.isCallExpression(e)) {
-            if (
-              ts.isPropertyAccessExpression(e.expression) &&
-              e.expression.name.text === 'from' &&
-              e.arguments[0] &&
-              ts.isStringLiteralLike(e.arguments[0]) &&
-              e.arguments[0].text === 'players'
-            )
-              return true
-            e = e.expression
-          } else if (
-            ts.isPropertyAccessExpression(e) ||
-            ts.isParenthesizedExpression(e) ||
-            ts.isNonNullExpression(e) ||
-            ts.isAsExpression(e)
-          )
-            // `(admin.from('players')).delete()` is the same direct delete as the plain chain.
-            e = e.expression
-          else return false
-        }
-      }),
+    directPlayersDelete: () => allCalls.some(isDirectPlayersDelete),
+    /**
+     * Seat removals REACHABLE from the finished branch: written in it or in any same-file helper it calls, transitively (a local
+     * `cleanupMahjongSeat` that calls the engine removal is found). `completePendingFinishedLeave` is the explicit exception.
+     */
+    finishedBranchRemovals: guard
+      ? seatRemovalsIn(reachableCalls(file, [guard], ['completePendingFinishedLeave']), file)
+      : ['(no guard)'],
   }
 })()
 
@@ -242,6 +300,43 @@ describe('removal from a finished game', () => {
     for (const at of calls) {
       expect(at, `guard must precede the engine removal call at offset ${at}`).toBeGreaterThan(guardEnd)
     }
+  })
+
+  it('the finished branch removes no seat, directly or through a same-file helper it calls (completePendingFinishedLeave excepted)', () => {
+    // The positive checks read the calls written in `removePlayer` itself; a helper called from the finished branch that calls an
+    // engine removal (or a bare / direct delete) would delete a finished seat and still report it retained.
+    expect(deleteCalls.finishedBranchRemovals).toEqual([])
+  })
+
+  it('reachableCalls follows same-file helpers transitively and stops at the named exception', () => {
+    const removals = (src: string, stop: string[] = []) => {
+      const f = ts.createSourceFile('x.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+      const guard = f.statements.find((st) => ts.isIfStatement(st)) as ts.IfStatement
+      return seatRemovalsIn(reachableCalls(f, [guard], stop), f)
+    }
+    const guard = "if (g.status === 'finished') { cleanupMahjongSeat(a); return retainedLeaveResponse(a) }"
+    expect(removals(guard)).toEqual([])
+    expect(removals(`async function cleanupMahjongSeat(a) { await removeMahjongPlayer(a) }\n${guard}`)).toEqual([
+      'removeMahjongPlayer',
+    ])
+    // Two levels down, through a const arrow function.
+    expect(
+      removals(
+        `async function inner(a) { await removeSeatUnguarded(a) }\nconst cleanupMahjongSeat = async (a) => { await inner(a) }\n${guard}`
+      )
+    ).toEqual([KNOWN_BARE_REMOVAL])
+    expect(
+      removals(`const cleanupMahjongSeat = async (a) => { await admin.from('players').delete().eq('id', a) }\n${guard}`)
+    ).toEqual(["from('players').delete()"])
+    // The named exception is not entered.
+    expect(
+      removals(
+        `async function completePendingFinishedLeave(a) { await removeMahjongPlayer(a) }\nif (g.status === 'finished') { await completePendingFinishedLeave(a) }`,
+        ['completePendingFinishedLeave']
+      )
+    ).toEqual([])
+    // A recursive helper terminates.
+    expect(removals(`function cleanupMahjongSeat(a) { cleanupMahjongSeat(a) }\n${guard}`)).toEqual([])
   })
 
   it('the DELETE wrapper removes no seat itself: an engine removal there (an early return) would run before the finished guard', () => {

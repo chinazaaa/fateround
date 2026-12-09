@@ -128,8 +128,11 @@ trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 wait_for() { # description, sql returning t when satisfied
+  local out
   for _ in $(seq 1 200); do
-    [ "$(psqlq -c "$2")" = "t" ] && return 0
+    # A probe that ERRORS (connection lost, statement deadline) is not "the condition is still false": stop at once, do not retry it 200 times.
+    out="$(psqlq -c "$2")" || fail "the probe failed (database error, not a false condition) while waiting for: $1"
+    [ "$out" = "t" ] && return 0
     sleep 0.1
   done
   fail "timed out waiting for: $1"

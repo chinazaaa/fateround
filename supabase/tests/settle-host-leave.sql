@@ -527,8 +527,14 @@ select pg_temp.assert_eq('12 the helper takes FOR NO KEY UPDATE', pg_get_functio
 -- 2. The end check names the finish AND whether it belongs to the generation the caller inspected.
 select pg_temp.remk('STU', 'active');
 update public.games set host_player_id = pg_temp.late('STU'), status = 'finished', result_reason = 'host_ended', finished_at = '2030-03-03T00:00:00Z', sessions_played = 8 where id = 'STU';
-select pg_temp.assert_eq('2 same generation', public.end_game_if_host_alone('STU', pg_temp.late('STU'), null, 8, true)->>'generation_matches', 'true');
-select pg_temp.assert_eq('2 another generation', public.end_game_if_host_alone('STU', pg_temp.late('STU'), null, 7, true)->>'generation_matches', 'false');
+create temp table stu_same as select public.end_game_if_host_alone('STU', pg_temp.late('STU'), null, 8, true) as r;
+select pg_temp.assert_eq('2 same generation', (select r->>'generation_matches' from stu_same), 'true');
+-- (the answer names the finish it read: status, flag AND instant; compared as a timestamptz, never as text)
+select pg_temp.assert_eq('2 same generation: finished, not by this call', (select (r->>'status') || ':' || (r->>'finished_now') from stu_same), 'finished:false');
+select pg_temp.assert_eq('2 same generation: the stored finished_at instant', (select (r->>'finished_at')::timestamptz from stu_same), '2030-03-03T00:00:00Z'::timestamptz);
+create temp table stu_other as select public.end_game_if_host_alone('STU', pg_temp.late('STU'), null, 7, true) as r;
+select pg_temp.assert_eq('2 another generation', (select r->>'generation_matches' from stu_other), 'false');
+select pg_temp.assert_eq('2 another generation: the same stored finished_at instant', (select (r->>'finished_at')::timestamptz from stu_other), '2030-03-03T00:00:00Z'::timestamptz);
 
 -- 10. A pending NOMINEE who leaves hands the nomination to the next eligible player (it is not just nulled).
 select pg_temp.remk('STY', 'active');
