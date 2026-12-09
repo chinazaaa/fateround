@@ -216,6 +216,20 @@ describe('a non-finishing move is ONE apply_scrabble_move call', () => {
     expect(db.rpcCalls).toEqual([])
   })
 
+  it('a stalemate pass whose version was overtaken by the writer that finished the round is lost: nothing is published for it', async () => {
+    const db = setup({ session: { turn_order: ['A', 'B'], current_turn_index: 0, consecutive_passes: 3 } })
+    db.session.bag = []
+    db.hooks.beforeRpc = () => {
+      // B's pass committed first and finished the session (its games flip is still pending); every seat of A's payload still exists
+      db.session.phase = 'finished'
+      db.session.updated_at = 'b-finished-it'
+    }
+    expect(await processScrabblePass(db.supabase, 'G', 'A')).toEqual({ skipped: true })
+    expect(db.game.status).toBe('active')
+    expect(db.game.finish_bookkeeping ?? null).toBeNull()
+    expect(bookkeeping.calls).toBe(0)
+  })
+
   it('a finish waits for a departing seat (still in the state table, no longer in the rotation) and then ranks only the seated players', async () => {
     const db = setup({
       session: { turn_order: ['A', 'B'], current_turn_index: 0, consecutive_passes: 3 },
@@ -756,6 +770,23 @@ describe('Play Again never skips the publication of a leave-ended round', () => 
     expect(await canScrabblePlayAgain(db.supabase, 'G', 'active')).toBe(false)
     expect(db.game.status).toBe('active')
     expect(db.game.finish_bookkeeping ?? null).toBeNull()
+  })
+
+  it('the repair RPC is service_role-only: a user-client call is refused, the service-role client repairs', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    const asRole = (role: 'anon' | 'service_role') => ({
+      from: db.supabase.from,
+      rpc: async (n: string, a: Row) =>
+        role === 'service_role'
+          ? db.supabase.rpc(n, a)
+          : { data: null, error: { message: `permission denied for function ${n}`, code: '42501' } },
+    })
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(await canScrabblePlayAgain(asRole('anon') as never, 'G', 'active')).toBe(false)
+    spy.mockRestore()
+    expect(db.game.status).toBe('active')
+    expect(await canScrabblePlayAgain(asRole('service_role') as never, 'G', 'active')).toBe(true)
+    expect(db.game.status).toBe('finished')
   })
 
   it('a live (playing) round is never touched and is not replayable', async () => {

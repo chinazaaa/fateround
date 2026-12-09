@@ -361,6 +361,14 @@ begin
   if v_session.phase is distinct from 'finished' and v_session.updated_at <> p_expected_updated_at then
     return jsonb_build_object('status', 'lost', 'games_flipped', false);
   end if;
+  -- A finished session and a request built against an OLDER version that carries gameplay (a non-empty patch or any state write: a
+  -- pass / play whose claim was overtaken by the writer that finished the session) is `lost` BEFORE the repair: nothing is published
+  -- or bookkept on behalf of a stale gameplay payload, even when its seats all still exist. Only the bare request (an empty patch and
+  -- no state writes) is the repair and publishes a finished session whatever version it read.
+  if v_session.phase = 'finished' and v_session.updated_at <> p_expected_updated_at
+     and (p_session_patch <> '{}'::jsonb or jsonb_array_length(p_state_writes) > 0) then
+    return jsonb_build_object('status', 'lost', 'games_flipped', false);
+  end if;
   -- Every state write must name a player with a state row in THIS game (the rows are the locked ones). Checked HERE, before the
   -- already-finished repair below writes anything: a write naming a player of another game (or nobody) is `invalid` for a finished
   -- session exactly as for a playing one, and never flips the games row or leaves a bookkeeping marker. Empty writes and a valid
@@ -370,13 +378,8 @@ begin
          select 1 from public.scrabble_player_state st
          where st.game_id = v_id and st.player_id = (v_elem->>'player_id')::uuid
        ) then
-      -- A finished session and a payload built against an older version: the missing target is the leaver (a leave ends the round and
-      -- deletes the seat, whether or not it has published the games row yet), so this is `lost` (a retryable 409; nothing is
-      -- published here, and the empty repair request still publishes the finished session), not `invalid` (a 500 for a lost claim).
-      -- A current-version call keeps the `invalid`.
-      if v_session.phase = 'finished' and v_session.updated_at <> p_expected_updated_at then
-        return jsonb_build_object('status', 'lost', 'games_flipped', false);
-      end if;
+      -- (A finished session and a payload built against an older version never gets here: it was answered `lost` above, so the
+      -- leaver's missing seat is a lost claim, not `invalid`. A current-version call keeps the `invalid`.)
       return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
     end if;
   end loop;

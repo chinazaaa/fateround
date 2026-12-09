@@ -6,7 +6,8 @@
 #
 # Case A (double finish): session F1 runs finish_scrabble_session() and keeps its transaction open (the locks held). Session F2 runs
 # the SAME finish (the same expected version, DIFFERENT scores) and is observed WAITING on F1; once F1 commits F2 answers
-# `already_finished` (not a second `finished`), so the scores are written once and the game is flipped once.
+# `lost` (a stale gameplay payload on a session F1 finished; never a second `finished`), so the scores are written once and the game is
+# flipped once.
 # Case B (a move racing a finish): the move waits on the finish, then answers `lost`; the published score stays.
 # Case C (two moves claiming one version): the second waits on the first, then answers `lost`; the first move's write stands.
 # Case D (a finish racing a move that claimed the version first): the finish waits on the move, then answers `lost`: the round is
@@ -181,7 +182,7 @@ wait_for "the second session answered" "select not exists (select 1 from pg_stat
 reap "$W2" "case A second"
 reap "$W1" "case A first backend"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST session must answer 'finished', got '$(head -n1 "$TMPD/first_$CASE")'"
-[ "$(cat "$OUT")" = "already_finished" ] || fail "case $CASE: expected the second session to answer 'already_finished', got '$(cat "$OUT")'"
+[ "$(cat "$OUT")" = "lost" ] || fail "case $CASE: expected the second session to answer 'lost', got '$(cat "$OUT")'"
 [ "$(psqlq -c "select score from public.scrabble_player_state where game_id = 'SLKA$S' and player_id = '$P1'")" = "7" ] || fail "case A: the second call rewrote the score (or the first never wrote it)"
 [ "$(psqlq -c "select status from public.games where id = 'SLKA$S'")" = "finished" ] || fail "case A: game not finished"
 [ "$(psqlq -c "select (finish_bookkeeping is not null) from public.games where id = 'SLKA$S'")" = "t" ] || fail "case A: the finish owes its bookkeeping marker"

@@ -178,13 +178,14 @@ export function makeScrabbleDb(init: {
         if (repairProblem) return ok({ status: 'invalid', reason: repairProblem, games_flipped: false })
         const wellFormed = wellFormedWrites(args.p_state_writes)
         if (!wellFormed) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
-        if (!validWrites(wellFormed))
-          // a missing target on a stale payload is the leaver (a retryable 409); on a current-version call it is a bad request
-          return ok({
-            status: session.updated_at !== args.p_expected_updated_at ? 'lost' : 'invalid',
-            ...(session.updated_at !== args.p_expected_updated_at ? {} : { reason: 'state_write' }),
-            games_flipped: false,
-          })
+        // a stale GAMEPLAY payload (a non-empty patch or any state write) on a finished session is a lost claim: nothing is published for
+        // it (the leaver's missing seat included); only the bare request is the repair
+        if (
+          session.updated_at !== args.p_expected_updated_at &&
+          (Object.keys((args.p_session_patch ?? {}) as Row).length > 0 || wellFormed.length > 0)
+        )
+          return ok({ status: 'lost', games_flipped: false })
+        if (!validWrites(wellFormed)) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
         // the real RPC waits for the departing seat: publishing now would start the bookkeeping with its old score
         if (leavePending()) return ok({ status: 'lost', reason: 'leave_pending', games_flipped: false })
         // the repair applies the live finish's rotation rule

@@ -223,7 +223,11 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     ? await canDescribeItPlayAgain(supabase, gameId, game.status)
     : false
   const wordRushCanReplay = isWordRushGame(gameType) ? canWordRushPlayAgain(game) : false
-  const scrabbleCanReplay = isScrabbleGame(gameType) ? await canScrabblePlayAgain(supabase, gameId, game.status) : false
+  // Service-role client (host already authorized above): the repair path calls `finish_scrabble_session`, which is revoked
+  // from anon/authenticated.
+  const scrabbleCanReplay = isScrabbleGame(gameType)
+    ? await canScrabblePlayAgain(getSupabaseAdmin(), gameId, game.status)
+    : false
   const mahjongCanReplay = isMahjongGame(gameType) ? await canMahjongPlayAgain(supabase, gameId, game.status) : false
   const canReturnToLobby =
     game.status === 'waiting' ||
