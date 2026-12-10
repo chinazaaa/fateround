@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import {
+  extendScrabbleGameDuration,
   finishExpiredScrabbleGame,
   finishScrabbleGameEarly,
   processScrabbleExchange,
@@ -372,6 +373,27 @@ describe('every way a round ends is ONE finish_scrabble_session call', () => {
     spy.mockRestore()
     expect(result).toEqual({ error: INTERNAL_ERROR_MESSAGE })
     expect(db.session.phase).toBe('playing')
+  })
+})
+
+describe('a host time extension', () => {
+  it('publishes its status message with a plain version-guarded write, independent of apply_scrabble_move, and never fails after the duration committed', async () => {
+    const db = setup({ game: { status: 'active', game_duration_seconds: 1800 } })
+    // the move function is not installed yet / failing: the extension must not depend on it
+    db.hooks.rpcError = 'function public.apply_scrabble_move does not exist'
+    db.hooks.rpcErrorCode = '42883'
+    const result = await extendScrabbleGameDuration(db.supabase, 'G', 600)
+    expect(result).toEqual({ newDurationSeconds: 2400 })
+    expect(db.rpcCalls).toEqual([])
+    expect(db.game.game_duration_seconds).toBe(2400)
+    expect(db.session.status_message).toMatch(/^Host added .* game continues\.$/)
+  })
+
+  it('does not overwrite a session that finished meanwhile', async () => {
+    const db = setup({ game: { status: 'active', game_duration_seconds: 1800 }, session: { phase: 'finished' } })
+    const before = db.session.status_message
+    expect(await extendScrabbleGameDuration(db.supabase, 'G', 600)).toEqual({ newDurationSeconds: 2400 })
+    expect(db.session.status_message).toBe(before)
   })
 })
 
@@ -868,6 +890,35 @@ describe('the in-memory database answers like the real functions', () => {
       expect((await move(db, { status_message: 'x' })).data).toMatchObject({ status: 'applied' })
     })
 
+    it.each([['consecutive_passes'], ['current_turn_index']])(
+      'a %s PostgreSQL cannot store as an integer is invalid/patch_value and writes nothing (move and finish); numbers and numeric text stay valid',
+      async (column) => {
+        for (const bad of ['zero', 1.5, true, 2147483648]) {
+          const a = setup()
+          expect((await finishCall(a, [], { [column]: bad })).data).toMatchObject({
+            status: 'invalid',
+            reason: 'patch_value',
+          })
+          expect(a.game.status).toBe('active')
+          const b = setup()
+          const before = JSON.stringify([b.session, b.states])
+          expect((await move(b, { [column]: bad })).data).toMatchObject({ status: 'invalid', reason: 'patch_value' })
+          expect(JSON.stringify([b.session, b.states])).toBe(before)
+        }
+        expect((await move(setup(), { [column]: 0 })).data).toMatchObject({ status: 'applied' })
+        expect((await move(setup(), { [column]: '1' })).data).toMatchObject({ status: 'applied' })
+      }
+    )
+
+    it('a turn change stamps the next seat clock even without p_start_turn_clock; a same-seat move keeps the deadline', async () => {
+      const db = setup({ game: { timer_seconds: 30 } })
+      db.session.turn_deadline_at = '2020-01-01T00:00:00.000Z'
+      expect((await move(db, { status_message: 'same seat' })).data).toMatchObject({ status: 'applied' })
+      expect(db.session.turn_deadline_at).toBe('2020-01-01T00:00:00.000Z')
+      expect((await move(db, { current_turn_index: 1 })).data).toMatchObject({ status: 'applied' })
+      expect(Date.parse(db.session.turn_deadline_at as string)).toBeGreaterThan(Date.now())
+    })
+
     it('a winner outside the locked rotation is invalid; a seated winner and a tie (null) are accepted', async () => {
       const db = setup()
       // C left the rotation but still has a players row (the leave has not deleted it yet)
@@ -946,6 +997,14 @@ describe('the in-memory database answers like the real functions', () => {
         ).r
       ).toMatchObject({ status: 'finished' })
       expect((await call({ sessions_played: 2 })).r).toMatchObject({ status: 'lost', reason: 'round' })
+      // the round start is compared as an instant (the function casts to timestamptz), not as text
+      expect((await call({ session_started_at: '2026-01-01T00:00:00+00:00' })).r).toMatchObject({ status: 'finished' })
+      expect((await call({ session_started_at: '2026-01-01T01:00:00+01:00' })).r).toMatchObject({ status: 'finished' })
+      expect((await call({ session_started_at: '2026-01-01T00:00:01Z' })).r).toMatchObject({
+        status: 'lost',
+        reason: 'round',
+      })
+      expect((await call({ session_started_at: null })).r).toMatchObject({ status: 'lost', reason: 'round' })
     })
 
     it('a clock mode change is a protected column, not a shape problem', async () => {

@@ -407,6 +407,8 @@ begin
   perform pg_temp.assert_eq('9 session patched', ((pg_temp.sess('GM1')).status_message, (pg_temp.sess('GM1')).current_turn_index)::text, '(moved,1)');
   perform pg_temp.assert_eq('9 version advanced', (pg_temp.sess('GM1')).updated_at > v_v, true);
   perform pg_temp.assert_eq('9 still playing', (pg_temp.sess('GM1')).phase, 'playing');
+  -- the turn changed (0 -> 1) without p_start_turn_clock: the next seat never inherits the previous deadline (the fixture's was now(); the default 30 s timer puts the new one about 30 s ahead)
+  perform pg_temp.assert_eq('9 a turn change without the flag stamps the clock', (pg_temp.sess('GM1')).turn_deadline_at > now() + interval '20 seconds', true);
   perform pg_temp.assert_eq('9 state', ((pg_temp.st('GM1', 11, 1)).score, (pg_temp.st('GM1', 11, 1)).rack, (pg_temp.st('GM1', 11, 1)).clock_ms_remaining, (pg_temp.st('GM1', 11, 1)).timed_out)::text, '(77,"[""B""]",5,t)');
   perform pg_temp.assert_eq('9 the game stays active', (pg_temp.g('GM1')).status, 'active');
   perform pg_temp.assert_eq('9 no marker', (pg_temp.g('GM1')).finish_bookkeeping is null, true);

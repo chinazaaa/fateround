@@ -296,15 +296,19 @@ export async function extendScrabbleGameDuration(
   if (gameError) return { error: internalErrorMessage('scrabble', gameError) }
 
   // CAS the cosmetic status bump so it can't clobber a session that finished
-  // concurrently (and resurrect a stale "game continues" message).
+  // concurrently (and resurrect a stale "game continues" message). A status-only write: it is a plain version-guarded update,
+  // independent of apply_scrabble_move (which may not be installed yet), and its outcome never fails the extension (the duration
+  // has already committed; a retryable error here would add the time twice).
   const { session } = await loadSession(supabase, gameId)
   if (session && session.phase !== 'finished') {
-    await persistSession(
-      supabase,
-      gameId,
-      { status_message: `Host added ${formatScrabbleGameDuration(seconds)} — game continues.` },
-      session.updated_at
-    )
+    await supabase
+      .from('scrabble_sessions')
+      .update({
+        status_message: `Host added ${formatScrabbleGameDuration(seconds)} — game continues.`,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('game_id', gameId)
+      .eq('updated_at', session.updated_at)
   }
 
   return { newDurationSeconds: next }

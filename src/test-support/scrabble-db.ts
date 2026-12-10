@@ -75,6 +75,31 @@ function roundProblem(round: unknown): boolean {
   return false
 }
 
+// mirrors jsonb_populate_record's scalar conversions for the columns a patch may carry: an integer column takes an int4 number or text
+// that parses as one, the boolean column a boolean or its text spellings; anything else raises and the function answers `invalid/patch_value`
+const INT_COLUMNS = ['current_turn_index', 'consecutive_passes']
+const BOOL_TEXT = /^\s*(t|true|y|yes|on|1|f|false|n|no|off|0)\s*$/i
+function scalarProblem(patch: Row): boolean {
+  for (const k of INT_COLUMNS) {
+    if (!(k in patch) || patch[k] === null) continue
+    const v = patch[k]
+    const ok =
+      typeof v === 'number' ? isInt4(v) : typeof v === 'string' && /^\s*[+-]?\d+\s*$/.test(v) && isInt4(Number(v))
+    if (!ok) return true
+  }
+  if ('is_tie' in patch && patch.is_tie !== null) {
+    const v = patch.is_tie
+    if (!(typeof v === 'boolean' || (typeof v === 'string' && BOOL_TEXT.test(v)))) return true
+  }
+  return false
+}
+
+// timestamps compare as instants (the function casts to timestamptz); an unparseable stored value never matches
+const sameInstant = (a: unknown, b: unknown) => {
+  if (a === null || b === null || a === undefined || b === undefined) return (a ?? null) === (b ?? null)
+  return Date.parse(String(a)) === Date.parse(String(b))
+}
+
 function shapeProblem(patch: Row): boolean {
   // `last_move`: omitted and an explicit null are valid; an object carries every field the clients read (scrabble_last_move_ok)
   if ('last_move' in patch && patch.last_move !== null && !lastMoveOk(patch.last_move)) return true
@@ -223,6 +248,7 @@ export function makeScrabbleDb(init: {
     }
     if (nullsRequiredColumn(patch as Row)) return 'null_required_column'
     if (shapeProblem(patch as Row)) return 'json_shape'
+    if (scalarProblem(patch as Row)) return 'patch_value'
     if (checkWinner && winnerOutsideRotation(session, patch as Row)) return 'winner'
     return null
   }
@@ -255,6 +281,7 @@ export function makeScrabbleDb(init: {
       if (problem) return ok({ status: 'invalid', reason: problem })
       const writes = validWrites(args.p_state_writes)
       if (!writes || writesOutsideRotation(writes)) return ok({ status: 'invalid', reason: 'state_write' })
+      const prevIndex = session.current_turn_index
       const next = { ...session, ...patch }
       const order = next.turn_order as string[]
       if (JSON.stringify(order) !== JSON.stringify(session.turn_order))
@@ -264,7 +291,7 @@ export function makeScrabbleDb(init: {
       if (!tilesConserved(patch, writes)) return ok({ status: 'invalid', reason: 'tiles' })
       applyStateWrites(writes)
       Object.assign(session, patch)
-      if (args.p_start_turn_clock === true) {
+      if (args.p_start_turn_clock === true || next.current_turn_index !== prevIndex) {
         const timer = Number(game.timer_seconds ?? 0)
         session.turn_deadline_at =
           session.clock_mode !== 'chess' && timer > 0 ? new Date(Date.now() + timer * 1000).toISOString() : null
@@ -281,7 +308,7 @@ export function makeScrabbleDb(init: {
         if (roundProblem(round)) return ok({ status: 'invalid', reason: 'round', games_flipped: false })
         if (
           ('sessions_played' in round && round.sessions_played !== game.sessions_played) ||
-          ('session_started_at' in round && round.session_started_at !== game.session_started_at) ||
+          ('session_started_at' in round && !sameInstant(round.session_started_at, game.session_started_at)) ||
           ('game_duration_seconds' in round && round.game_duration_seconds !== game.game_duration_seconds)
         )
           return ok({ status: 'lost', reason: 'round', games_flipped: false })

@@ -63,7 +63,9 @@ cleanup() {
   # stop and reap every background client this run started (they may never have reached the server)
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$w" 2>/dev/null || true; done
-  [ -n "$TMPD" ] && rm -rf "$TMPD"
+  # a failed removal of the worker output is reported and kept in the exit status; the database cleanup below still runs
+  local rc=0
+  if [ -n "$TMPD" ] && ! rm -rf "$TMPD"; then echo "cleanup: could not remove the worker output ($TMPD)" >&2; rc=1; fi
   # The WHOLE cleanup has ONE elapsed-time budget (CLEANUP_BUDGET seconds, plus at most the 5s kill grace of the last call): every
   # database call below gets min(60, what is left) as its external deadline, so a database that stopped answering costs one
   # timeout, never one per retry. A FAILED call (timeout, connection loss) ends the retries with its own error preserved; only a
@@ -83,7 +85,6 @@ cleanup() {
     if [ "$left" = "0" ]; then gone=1; break; fi
     sleep 0.1
   done
-  local rc=0
   [ "$gone" -eq 1 ] || { echo "cleanup: the run's sessions did not exit (slk-$RUN-*)" >&2; rc=1; }
   # a failed fixture delete is RETURNED too (the committed fixtures would stay on the database)
   err="$(cq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" 2>&1 >/dev/null)" || { echo "cleanup: could not delete the run's fixtures (SLK*$S): ${err:-no answer (timed out or killed)}" >&2; rc=1; }

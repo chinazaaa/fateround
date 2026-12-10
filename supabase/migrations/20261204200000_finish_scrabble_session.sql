@@ -462,6 +462,9 @@ begin
   -- seat outside the rotation is not part of the finished round (the caller ranks only the seated players), so its row is deleted
   -- here, in the same transaction. A leave that stopped between its two steps therefore never blocks a finish retry, and the
   -- departing seat's old score is never read by the bookkeeping. (The leave's own later delete finds nothing to delete.)
+  -- This recovers an interrupted departure only while the session is still PLAYING: a leave that already wrote phase = 'finished' and
+  -- stopped before updating games is answered `lost` above and never reaches this cleanup (an already-finished session with an active
+  -- games row stays outside this recovery path, as on dev).
   -- Accepted limit: the knockout scorer (tournament-scoring.ts, dev's) reads the room when the finish is bookkept; a departing seat
   -- whose players row still exists then scores 0, one whose row is already gone is omitted. That treatment follows dev's own leave
   -- (its finishing leave scores the leaver 0 before deleting the row; a later finish omits them); S2 makes the leave one function.
@@ -633,7 +636,9 @@ begin
       where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
   end loop;
 
-  if coalesce(p_start_turn_clock, false) then
+  -- A turn change ALWAYS stamps the new seat's clock (a caller that moves the index without the flag must not hand the next seat the
+  -- previous seat's deadline); the flag also starts it for a handoff that returns to the same seat.
+  if coalesce(p_start_turn_clock, false) or v_next.current_turn_index is distinct from v_session.current_turn_index then
     p_session_patch := p_session_patch || jsonb_build_object(
       'turn_deadline_at',
       case when v_next.clock_mode is distinct from 'chess' and coalesce(v_timer, 0) > 0
