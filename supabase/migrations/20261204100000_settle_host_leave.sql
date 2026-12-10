@@ -258,6 +258,13 @@ begin
   end if;
   v_id := upper(p_game_id);
 
+  -- Lock order: the active rounds BEFORE the games row. Matching Pairs' flip (and the Two Truths guess trigger, Pick a Number's submit)
+  -- lock their round row (a shared or update lock) and then insert a row whose foreign key needs KEY SHARE on the games row; closing the rounds
+  -- below while holding the games row FOR UPDATE would cross with them (each waits for the other, PostgreSQL aborts one, the flip answers
+  -- a 500). NO KEY UPDATE conflicts with those round locks but not with the KEY SHARE a child insert takes on the round row. A submit
+  -- that follows the finish finds its round closed and gets the normal closed-round answer.
+  perform 1 from public.rounds where game_id = v_id and status = 'active' order by id for no key update;
+
   select * into v_game from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'game_missing');
@@ -522,6 +529,14 @@ declare
 begin
   if p_game_id is null or p_player_id is null or p_host_leave is null then
     raise exception 'remove_player_if_game_open: game id, player id and host-leave flag are required';
+  end if;
+  if p_host_leave then
+    -- Lock order: the active rounds BEFORE the games row. Matching Pairs' flip (and the Two Truths guess trigger, Pick a Number's submit)
+    -- lock their round row (a shared or update lock) and then insert a row whose foreign key needs KEY SHARE on the games row; closing the rounds
+    -- below while holding the games row FOR UPDATE would cross with them (each waits for the other, PostgreSQL aborts one, the flip answers
+    -- a 500). NO KEY UPDATE conflicts with those round locks but not with the KEY SHARE a child insert takes on the round row. A submit
+    -- that follows the finish finds its round closed and gets the normal closed-round answer.
+    perform 1 from public.rounds where game_id = upper(p_game_id) and status = 'active' order by id for no key update;
   end if;
   -- A host leave that may FINISH the game needs the strongest row lock: a join only takes KEY SHARE on the games row (its
   -- foreign key), which FOR NO KEY UPDATE does not conflict with, so a join could commit between the successor check

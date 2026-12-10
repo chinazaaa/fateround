@@ -127,6 +127,9 @@ let failPlayerDelete = false
 let playerDeleteLosesResponse = false
 /** Reading the players table fails (the read-back after an ambiguous delete cannot tell what happened). */
 let failPlayersRead = false
+let readsFailAfterRejectedDelete = 0
+/** Reads of the departing player's Codewords role row fail (the team cannot be captured). */
+let failRolesRead = false
 /** The next N reads of the players table fail, then reads work again. */
 let failPlayersReadCount = 0
 /** The guarded removal answers an error that deleted nothing; 'unreadable' also makes the seat read-back fail afterwards. */
@@ -233,7 +236,11 @@ function builder(table: string) {
         wipeFailBudget--
         return { data: null, error: { message: 'wipe failed' } }
       }
-      if (table === 'players' && failPlayerDelete) return { data: null, error: { message: 'delete failed' } }
+      if (table === 'players' && failPlayerDelete) {
+        // (the seat reads that follow a rejected direct delete fail this many times)
+        if (readsFailAfterRejectedDelete) failPlayersReadCount = readsFailAfterRejectedDelete
+        return { data: null, error: { message: 'delete failed' } }
+      }
       const doomed = match()
       if (table === 'players') {
         deletePlayers(doomed.map((r) => r.id))
@@ -264,6 +271,7 @@ function builder(table: string) {
       return { data: null, error: { message: 'read failed' } }
     }
     if (table === 'players' && failPlayersRead) return { data: null, error: { message: 'read failed' } }
+    if (table === 'codewords_player_roles' && failRolesRead) return { data: null, error: { message: 'read failed' } }
     if (table === 'games' && failGamesReads && failGamesReads.count > 0 && selectedCols === failGamesReads.cols) {
       failGamesReads.count--
       return { data: null, error: { message: 'read failed' } }
@@ -803,6 +811,8 @@ beforeEach(() => {
   participantDeletes = []
   playerDeleteLosesResponse = false
   failPlayersRead = false
+  readsFailAfterRejectedDelete = 0
+  failRolesRead = false
   failPlayersReadCount = 0
   failHostStateRead = false
   removalRejected = null
@@ -2090,6 +2100,29 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
     expect(wordRushSync.reverts).toBe(0)
   })
 
+  it('a Word Rush delete rejected while every seat read-back failed restores the roster once the final read confirms the seat remains', async () => {
+    setup('word_rush')
+    failPlayerDelete = true
+    readsFailAfterRejectedDelete = 3
+    const res = await leave()
+    expect(res.status).toBe(500)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    expect(wordRushSync.reverts).toBe(1)
+  })
+
+  it('a Word Rush delete that committed with every seat read-back failing is not restored by the final read', async () => {
+    setup('word_rush')
+    playerDeleteLosesResponse = true
+    afterPlayerDelete = () => {
+      failPlayersReadCount = 3
+    }
+    const res = await leave()
+    // The final read finds the seat gone: a confirmed departure, and the roster stays without them.
+    expect(res.status).toBe(200)
+    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
+    expect(wordRushSync.reverts).toBe(0)
+  })
+
   it('a still-open game deletes the seat as before', async () => {
     setup('codewords')
     const res = await leave()
@@ -2923,7 +2956,10 @@ describe('DELETE /api/players: the credential is checked before a repeat is advi
     afterSettleAnswer = rotate
     const res = await leave()
     expect(res.status).toBe(409)
-    expect(((await res.json()) as { error: string }).error).toMatch(/no longer signed in/i)
+    const body = (await res.json()) as { error: string; handoff?: string }
+    expect(body.error).toMatch(/no longer signed in/i)
+    // The settlement succeeded: the credential conflict is reported alone, with no unresolved-handoff marker.
+    expect(body.handoff).toBeUndefined()
   })
   it('the generic removal read-back sees the rotated credential too', async () => {
     setup('trivia')
@@ -2931,6 +2967,7 @@ describe('DELETE /api/players: the credential is checked before a repeat is advi
     beforeSeatDelete = rotate
     const res = await leave()
     expect(res.status).toBe(409)
+    expect(((await res.json()) as { handoff?: string }).handoff).toBeUndefined()
   })
   it('control: the seat is open and the credential still matches, so the removal error stands', async () => {
     setup('trivia')
@@ -3064,6 +3101,17 @@ describe('DELETE /api/players: an unlinked seat whose name matches several parti
     expect(tables.participants.map((r) => r.id)).toEqual(['p1', 'p2'])
   })
 })
+
+// A host kick authenticates the HOST (the target is not the caller), unlike a leave, where the target removes their own seat.
+const KICK_HOST_TOKEN = 'host-token-1'
+const kick = (playerId: string) =>
+  DELETE(
+    new NextRequest('https://x.test/api/players', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ gameCode: 'abcd', playerId, hostToken: KICK_HOST_TOKEN }),
+    })
+  )
 
 describe('DELETE /api/players: a Codewords departure whose team repair fails', () => {
   it('an ordinary player (no host handoff) whose seat deletion is confirmed reports left with the repair pending, not a 500', async () => {
@@ -3286,14 +3334,61 @@ describe('DELETE /api/players: review 6278809218 (marker, final seat read, curre
   })
 
   it('a Play Again that returned the room to its lobby during the kick: the unchecked team is reported as `lobby`, not `pending`', async () => {
-    setup('codewords')
+    setup('codewords', { host_token: KICK_HOST_TOKEN })
     tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
     removal.reconcileError = 'read failed'
     // A real Play Again reopens the room AND bumps the generation; it can only win after the removal commits (before it, the RPC rejects the stale leave).
     afterPlayerDelete = () => Object.assign(tables.games[0], { status: 'waiting', sessions_played: 2 })
-    const res = await leaveAs(OTHER_PID)
+    const res = await kick(OTHER_PID)
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'lobby' })
+  })
+
+  it("a host kick whose active round could not be checked reports `pending` (control: the same through the player's own leave)", async () => {
+    setup('codewords', { host_token: KICK_HOST_TOKEN })
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    removal.reconcileError = 'read failed'
+    const res = await kick(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
+  })
+
+  it("a kick whose departing player's team could not be read still succeeds and reports repair guidance (nothing could reconcile it)", async () => {
+    setup('codewords', { host_token: KICK_HOST_TOKEN })
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    failRolesRead = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await kick(OTHER_PID)
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
+      expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)
+      expect(removal.reconcileTeams).toEqual([])
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('control: a role read that succeeded with no role row stays a plain success (the player had no team to repair)', async () => {
+    setup('codewords', { host_token: KICK_HOST_TOKEN })
+    const res = await kick(OTHER_PID)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.success).toBe(true)
+    expect(body.teamRepair).toBeUndefined()
+    expect(body.left).toBeUndefined()
+  })
+
+  it('a team that could not be read in a waiting lobby reports `lobby` (no board to reload)', async () => {
+    setup('codewords', { host_token: KICK_HOST_TOKEN, status: 'waiting' })
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    failRolesRead = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect(await (await kick(OTHER_PID)).json()).toEqual({ success: true, left: true, teamRepair: 'lobby' })
+    } finally {
+      log.mockRestore()
+    }
   })
 
   it('the same through a lost-reply host leave (the read-back answer uses the room as it is now)', async () => {
@@ -3307,11 +3402,11 @@ describe('DELETE /api/players: review 6278809218 (marker, final seat read, curre
   })
 
   it('a round that finished after the kick committed gets no repair guidance at all (the board repairs a roster only while active); the departure stands', async () => {
-    setup('codewords')
+    setup('codewords', { host_token: KICK_HOST_TOKEN })
     tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
     removal.reconcileError = 'read failed'
     afterPlayerDelete = () => Object.assign(tables.games[0], { status: 'finished' })
-    const res = await leaveAs(OTHER_PID)
+    const res = await kick(OTHER_PID)
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ success: true, left: true })
     expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)

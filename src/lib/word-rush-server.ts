@@ -1027,9 +1027,9 @@ export async function syncWordRushAfterPlayerRemoved(
 export async function revertWordRushRosterAfterFailedPlayerDelete(
   supabase: SupabaseClient,
   gameId: string,
-  snapshot: { roster: string[]; prompt_setter_player_id: string | null }
+  snapshot: { roster: string[]; prompt_setter_player_id: string | null; expectedRoster?: string[] }
 ): Promise<void> {
-  await supabase
+  let query = supabase
     .from('word_rush_sessions')
     .update({
       roster: snapshot.roster,
@@ -1037,6 +1037,10 @@ export async function revertWordRushRosterAfterFailedPlayerDelete(
       updated_at: new Date().toISOString(),
     })
     .eq('game_id', gameId)
+  // A late restore applies only while the session still holds the provisional roster this leave wrote (one atomic conditional update):
+  // a replay or another change in between must not be overwritten with a stale snapshot.
+  if (snapshot.expectedRoster) query = query.eq('roster', `{${snapshot.expectedRoster.join(',')}}`)
+  await query
 }
 
 export async function assignWordRushTeam(

@@ -114,16 +114,47 @@ function localConstInitializer(use: ts.Identifier): ts.Expression | null {
   const name = use.text
   const declaredIn = (list: ts.VariableDeclarationList): ts.VariableDeclaration | undefined =>
     list.declarations.find((d) => ts.isIdentifier(d.name) && d.name.text === name)
-  const resolve = (d: ts.VariableDeclaration | undefined): { found: boolean; init: ts.Expression | null } => {
+  // An initialized `let` that is never reassigned inside its scope is as good as a const (`let seats = admin.from('players')`); a
+  // reassigned one is opaque (its value at the call is not statically known), as is a `var`-less / uninitialized declaration.
+  const reassignedIn = (scope: ts.Node): boolean => {
+    let hit = false
+    const walk = (x: ts.Node) => {
+      if (hit) return
+      if (
+        ts.isBinaryExpression(x) &&
+        x.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        x.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+        ts.isIdentifier(x.left) &&
+        x.left.text === name
+      )
+        hit = true
+      if (
+        (ts.isPrefixUnaryExpression(x) || ts.isPostfixUnaryExpression(x)) &&
+        (x.operator === ts.SyntaxKind.PlusPlusToken || x.operator === ts.SyntaxKind.MinusMinusToken) &&
+        ts.isIdentifier(x.operand) &&
+        x.operand.text === name
+      )
+        hit = true
+      ts.forEachChild(x, walk)
+    }
+    walk(scope)
+    return hit
+  }
+  const resolve = (
+    d: ts.VariableDeclaration | undefined,
+    scope: ts.Node
+  ): { found: boolean; init: ts.Expression | null } => {
     if (!d) return { found: false, init: null }
     const isConst = !!(d.parent.flags & ts.NodeFlags.Const)
-    return { found: true, init: isConst && d.initializer ? d.initializer : null }
+    const isLet = !!(d.parent.flags & ts.NodeFlags.Let)
+    const stable = isConst || (isLet && !reassignedIn(scope))
+    return { found: true, init: stable && d.initializer ? d.initializer : null }
   }
   for (let n: ts.Node | undefined = use.parent; n; n = n.parent) {
     if (ts.isBlock(n) || ts.isSourceFile(n) || ts.isModuleBlock(n) || ts.isCaseClause(n) || ts.isDefaultClause(n)) {
       for (const st of n.statements) {
         if (!ts.isVariableStatement(st)) continue
-        const r = resolve(declaredIn(st.declarationList))
+        const r = resolve(declaredIn(st.declarationList), n)
         if (r.found) return r.init
       }
     }
@@ -132,7 +163,7 @@ function localConstInitializer(use: ts.Identifier): ts.Expression | null {
       n.initializer &&
       ts.isVariableDeclarationList(n.initializer)
     ) {
-      const r = resolve(declaredIn(n.initializer))
+      const r = resolve(declaredIn(n.initializer), n)
       if (r.found) return r.init
     }
     if (ts.isFunctionLike(n) && n.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === name)) return null
@@ -497,6 +528,13 @@ describe('removal from a finished game', () => {
     expect(deletes("await admin.from('players').delete().eq('id', id)")).toBe(1)
     expect(deletes("const seats = admin.from('players'); await seats.delete().eq('id', id)")).toBe(1)
     expect(deletes("const a = admin.from('players'); const b = a; await b.delete()")).toBe(1)
+    // An initialized `let` that is never reassigned is followed like a const (also inside a nested block, as a finished branch would use it).
+    expect(deletes("let seats = admin.from('players'); await seats.delete().eq('id', id)")).toBe(1)
+    expect(deletes("if (done) { let seats = admin.from('players'); await seats.delete() }")).toBe(1)
+    expect(deletes("let seats = admin.from('messages'); await seats.delete()")).toBe(0)
+    // A reassigned or uninitialized `let` is opaque (its value at the call is not statically known): not followed.
+    expect(deletes("let seats = admin.from('players'); seats = other; await seats.delete()")).toBe(0)
+    expect(deletes('let seats; await seats.delete()')).toBe(0)
     // Other tables, and receivers that are not local constants, are not seat deletes.
     expect(deletes("const m = admin.from('messages'); await m.delete()")).toBe(0)
     expect(deletes('await seats.delete()')).toBe(0)

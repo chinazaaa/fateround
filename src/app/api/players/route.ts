@@ -1901,7 +1901,13 @@ type LeaveContext = {
   resumeToken?: string | null
   /** The removal's own error when its seat read-backs were unreadable (the answer was 'unknown'); a later successful read decides. */
   unconfirmedRemovalError?: string
+  /**
+   * A Word Rush roster change whose seat delete was rejected while every seat read-back was unreadable: restored by DELETE once a later
+   * read confirms the seat remains (never when the delete committed), and only while the session still holds that provisional roster.
+   */
+  pendingWordRushRollback?: { gameId: string; playerId: string; snapshot: WordRushRollback }
 }
+type WordRushRollback = { roster: string[]; prompt_setter_player_id: string | null }
 
 /**
  * DELETE is a removal followed by ONE database call that settles the host handoff.
@@ -1926,6 +1932,17 @@ type LeaveContext = {
 export async function DELETE(req: NextRequest) {
   const ctx: LeaveContext = { handoff: null }
   const res = await removePlayer(req, ctx)
+  if (ctx.pendingWordRushRollback) {
+    const { gameId, playerId, snapshot } = ctx.pendingWordRushRollback
+    // A final read decides: only a seat that is still there (under any credential) gets its roster entry back.
+    const now = await seatPresence(gameId, playerId, ctx.resumeToken)
+    if (now === 'present' || now === 'rekeyed') {
+      await revertWordRushRosterAfterFailedPlayerDelete(getSupabaseAdmin(), gameId, {
+        ...snapshot,
+        expectedRoster: snapshot.roster.filter((rid) => rid !== playerId),
+      })
+    }
+  }
   if (!ctx.handoff) return res
   const settled = await settleHostLeave(ctx.handoff, res.status < 400)
   if (settled === 'ok') {
@@ -1936,7 +1953,7 @@ export async function DELETE(req: NextRequest) {
     if (res.status >= 500) {
       const seatNow = await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId, ctx.resumeToken)
       // Another device continued the retained seat and rotated its token: a repeat with this request's credential cannot work.
-      if (seatNow === 'rekeyed') return rekeyedLeaveResponse()
+      if (seatNow === 'rekeyed') return rekeyedLeaveResponse(false)
       if (seatNow === 'absent') {
         return departedResponse(ctx.handoff.gameId, ctx.handoff.gameType, false)
       }
@@ -1991,7 +2008,7 @@ export async function DELETE(req: NextRequest) {
     // (Also when the seat MAY have been removed: a fresh read settles it either way, and a seat that is still there means the
     // removal was rejected and the leave can simply be repeated.)
     const seatNow = await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId, ctx.resumeToken)
-    if (seatNow === 'rekeyed') return rekeyedLeaveResponse()
+    if (seatNow === 'rekeyed') return rekeyedLeaveResponse(true)
     if (seatNow === 'present') {
       if (res.status >= 500) {
         // The removal's seat read-backs were unreadable, but this final read confirms the seat (and its credential): the removal's own
@@ -2040,7 +2057,7 @@ export async function DELETE(req: NextRequest) {
   // seat, which only a read can tell from a deleted one) decides what can be claimed: a "try again" is only honest while
   // the resume token still resolves. Re-check it now, since a reopened (Play Again) and re-left game may have deleted it.
   const presence = await seatPresence(ctx.handoff.gameId, ctx.handoff.playerId, ctx.resumeToken)
-  if (presence === 'rekeyed') return rekeyedLeaveResponse()
+  if (presence === 'rekeyed') return rekeyedLeaveResponse(true)
   if (presence === 'present') {
     // The seat is KNOWN to still exist (a retained leave): the resume token still works, so this one really can be
     // repeated, and nothing is claimed about the handoff beyond that. Except Codewords: a finished round is refused up front
@@ -2121,12 +2138,13 @@ async function teamRepairField(gameId: string): Promise<{ teamRepair?: 'pending'
 }
 
 /** The seat is still there, but under a newer credential (another device continued it): this request's token cannot repeat the leave. */
-function rekeyedLeaveResponse() {
+function rekeyedLeaveResponse(handoffUnresolved: boolean) {
+  // The credential conflict is reported on its own; the `handoff: 'unresolved'` marker belongs only to a host leave whose settlement failed.
   return NextResponse.json(
     {
       error:
         'You are still in the game, but this device is no longer signed in to your seat (it was continued on another device), so it cannot leave it. Leave from the device that is now using it.',
-      handoff: 'unresolved',
+      ...(handoffUnresolved ? { handoff: 'unresolved' } : {}),
     },
     { status: 409 }
   )
@@ -2694,13 +2712,15 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
 
   if (isCodewordsGame(gameType)) {
     // Capture the team before deletion — the role row is FK-cascaded away with the player.
-    const { data: roleRow } = await getSupabaseAdmin()
+    const { data: roleRow, error: roleReadError } = await getSupabaseAdmin()
       .from('codewords_player_roles')
       .select('team')
       .eq('game_id', id)
       .eq('player_id', playerId)
       .maybeSingle()
     const removedTeam = (roleRow?.team as 'red' | 'blue' | undefined) ?? null
+    // A failed role read is not "no role": the departing player's team is unknown, so the reconcile below cannot know what to repair.
+    const teamUnreadable = !!roleReadError
 
     const { error, gameFinished, hostEnded, sessionChanged, hostChanged, handoffSettled, gameMissing } =
       await removeCodewordsPlayer(
@@ -2730,7 +2750,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       // repairs it); still there: the removal error stands and the leave can be repeated; unreadable: neither can be claimed.
       if (!ctx.handoff) {
         const seatNow = await seatPresence(id, playerId, ctx.resumeToken)
-        if (seatNow === 'rekeyed') return rekeyedLeaveResponse()
+        if (seatNow === 'rekeyed') return rekeyedLeaveResponse(false)
         if (seatNow === 'absent') {
           return NextResponse.json({
             success: true,
@@ -2763,6 +2783,13 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     // The room was deleted after this leave read the seat: the seat went with it. There is no team to reconcile (a failed read of a room that no
     // longer exists must not report a pending team repair); the departure is simply acknowledged.
     if (gameMissing) return NextResponse.json({ success: true })
+
+    // The seat is confirmed gone but its team could not be read beforehand, so nothing reconciled it: the removal stands (never undone
+    // or failed over this) and the answer carries the same repair guidance as a failed reconcile (the board read repairs the team).
+    if (teamUnreadable) {
+      console.error(`players: the departing player's team could not be read for ${id}`, roleReadError)
+      return NextResponse.json({ success: true, left: true, ...(await teamRepairField(id)) })
+    }
 
     // Keep the round playable (or end it) when the departure breaks a team's roster.
     const { error: reconcileError, outcome } = await reconcileCodewordsTeamAfterRemoval(
@@ -2956,6 +2983,10 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     }
     seat = presence === 'present' || presence === 'rekeyed' ? 'retained' : presence === 'absent' ? 'deleted' : 'unknown'
     seatRekeyed = presence === 'rekeyed'
+    // Unreadable after every attempt: keep the compensation for DELETE's final disposition read instead of dropping it.
+    if (seat === 'unknown' && wordRushRollback) {
+      ctx.pendingWordRushRollback = { gameId: id, playerId, snapshot: wordRushRollback }
+    }
   } else if (removal.gameFinished) {
     seat = 'retained'
   }
@@ -2974,7 +3005,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       return NextResponse.json({ error: 'Could not confirm that you left the game' }, { status: 500 })
     }
     // Another device continued the retained seat: the removal error's retry advice cannot work with this request's credential.
-    if (seatRekeyed) return rekeyedLeaveResponse()
+    if (seatRekeyed) return rekeyedLeaveResponse(false)
     if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
     return retainedAfterRemovalResponse(!!hostToken)
   }
