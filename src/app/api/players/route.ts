@@ -2436,6 +2436,9 @@ const HOST_CHANGED_LEAVE_MESSAGE = 'You became the host while you were leaving, 
 const HOST_SEAT_VIA_TOKEN_MESSAGE =
   "The host's own seat can't be removed this way — leave the game from your own seat so another player can take over, or transfer hosting first"
 
+const KICK_REFUSED_BY_FINISH_MESSAGE =
+  'The game finished before the player could be removed, so the player was not removed. The result keeps their seat.'
+
 /** A leave of a finished game keeps the seat (the result stays intact); the leaver just stops being pushed to. */
 async function retainedLeaveResponse(gameId: string, playerId: string) {
   await Promise.all([
@@ -2450,7 +2453,10 @@ async function retainedLeaveResponse(gameId: string, playerId: string) {
  * already be an earlier generation (a Play Again may have reopened the game since), and a delete by game and player alone would
  * remove the replayed seat's registrations. (Binding that cleanup to the finish is Play Again leave-race work, a later slice.)
  */
-function retainedAfterRemovalResponse() {
+function retainedAfterRemovalResponse(hostKick: boolean) {
+  // A HOST removing another player is not a leave: answering success would make the host UI drop the player from its local state while
+  // the database kept the seat. Say plainly that nothing was removed. A player's own leave keeps the success answer (they are done).
+  if (hostKick) return NextResponse.json({ error: KICK_REFUSED_BY_FINISH_MESSAGE }, { status: 409 })
   return NextResponse.json({ success: true, retained: true })
 }
 
@@ -2716,7 +2722,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     if (handoffSettled) ctx.handoff = null
     if (hostEnded && ctx.handoff) await completeHostEndedByRemoval(ctx.handoff, hostEnded.finishedAt)
     // The game finished after this request read it: the seat belongs to a result and was NOT deleted (a definite answer).
-    if (!error && gameFinished) return retainedAfterRemovalResponse()
+    if (!error && gameFinished) return retainedAfterRemovalResponse(!!hostToken)
     if (error) {
       // An ORDINARY leave (no host handoff: the DELETE wrapper below reads the seat back itself for a host leave): a guarded delete that
       // COMMITTED but whose reply was lost reports an error, and the leaver's resume token no longer resolves, so a retry cannot work.
@@ -2916,8 +2922,13 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
   // The seat was renamed while it was being removed: a definite refusal, decided before any write, so no read-back is needed
   // (and one that fails must not turn it into an unknown outcome). A new request reads the new name.
   if (removal.seatRenamed) {
+    ctx.handoff = null
     return NextResponse.json({ error: removal.error }, { status: 409 })
   }
+  // Likewise refused before any write (the participant is ambiguous): nothing was removed, so there is no handoff to settle. Leaving
+  // the context set would let a failed settlement replace this answer with "may or may not have completed" and hide how to resolve it.
+  // (The read-back below stays for the Word Rush roster rollback.)
+  if (removal.participantAmbiguous) ctx.handoff = null
   // The handoff committed in the transaction that deleted the seat (and answered with its result): not settled a second time.
   if (removal.handoffSettled) ctx.handoff = null
   if (removal.hostEnded && ctx.handoff) {
@@ -2965,7 +2976,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     // Another device continued the retained seat: the removal error's retry advice cannot work with this request's credential.
     if (seatRekeyed) return rekeyedLeaveResponse()
     if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
-    return retainedAfterRemovalResponse()
+    return retainedAfterRemovalResponse(!!hostToken)
   }
 
   // The room was deleted after this leave read the seat (nothing was deleted by the call): no follow-up has a game to act on.

@@ -2335,6 +2335,51 @@ describe('DELETE /api/players: joiners mode removes the participant and the seat
     expect(tables.participants.map((r) => r.id)).toEqual(['p-host'])
   })
 
+  // The refusal happens before any write, so a settlement that cannot run (and a seat that cannot be read back) must not turn it into
+  // the unknown outcome "may or may not have completed": the host keeps the instruction to retry with the seat's current name.
+  it('a renamed seat whose settlement and seat read-back both fail still answers the rename refusal', async () => {
+    setup('trivia', { participant_mode: 'joiners' })
+    tables.participants = [{ id: 'p-host', game_id: 'ABCD', name: 'Host' }]
+    beforeSeatDelete = () => {
+      tables.players = tables.players.map((p) => (p.id === HOST_PID ? { ...p, name: 'Renamed' } : p))
+      failPlayersRead = true
+    }
+    settleFailBudget = 99
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(409)
+      const body = (await res.json()) as { error: string; handoff?: string }
+      expect(body.error).toMatch(/renamed/i)
+      expect(body.error).not.toMatch(/may or may not/)
+      expect(body.handoff).toBeUndefined()
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('an ambiguous participant whose settlement and seat read-back both fail still answers the ambiguity refusal', async () => {
+    setup('trivia', { participant_mode: 'joiners' })
+    tables.participants = [
+      { id: 'p1', game_id: 'ABCD', name: 'Host' },
+      { id: 'p2', game_id: 'ABCD', name: 'Host' },
+    ]
+    beforeSeatDelete = () => {
+      failPlayersRead = true
+    }
+    settleFailBudget = 99
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(409)
+      const body = (await res.json()) as { error: string; handoff?: string }
+      expect(body.error).not.toMatch(/may or may not/)
+      expect(body.handoff).toBeUndefined()
+    } finally {
+      log.mockRestore()
+    }
+  })
+
   it('other modes never pass a participant name', async () => {
     setup('trivia')
     await leave()
@@ -2736,22 +2781,39 @@ describe('DELETE /api/players: a Two Truths reveal that fails AFTER its round cl
     }
   })
 
-  it('the observed finish is bound to its identity: a replay that finished since (another finish) is not revealed or wiped', async () => {
-    setup('two_truths')
-    seedTwoTruthsRound()
-    // The removal reports finish A while the row now holds a later finish B (a Play Again opened and ended in between).
-    reportedFinishedAt = FINISHED_AT
-    beforeSeatDelete = () =>
-      Object.assign(tables.games[0], {
-        status: 'finished',
-        result_reason: 'host_ended',
-        finished_at: '2026-06-06T06:06:06.000Z',
-      })
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(tables.rounds[0].status).toBe('active')
-    expect(published().lie_index).toBeUndefined()
-    expect(bookkeeping.calls).toEqual([])
+  describe('the observed finish is bound to its identity', () => {
+    const FINISH_B = '2026-06-06T06:06:06.000Z'
+    // The row holds a later finish B (a Play Again opened and ended in between): its round is FINISHED at B with the lie still
+    // unpublished, i.e. exactly what a stale cleanup of finish A could wrongly reveal (the reveal selects only finished rounds).
+    const finishBWithUnpublishedLie = () => {
+      beforeSeatDelete = () => {
+        Object.assign(tables.games[0], { status: 'finished', result_reason: 'host_ended', finished_at: FINISH_B })
+        Object.assign(tables.rounds[0], { status: 'finished', ended_at: FINISH_B })
+      }
+    }
+
+    it('a replay that finished since (another finish) is not revealed or wiped by the stale finish A', async () => {
+      setup('two_truths')
+      seedTwoTruthsRound()
+      // The removal reports finish A while the row now holds finish B.
+      reportedFinishedAt = FINISHED_AT
+      finishBWithUnpublishedLie()
+      const res = await leave()
+      expect(res.status).toBe(200)
+      expect(tables.rounds[0].status).toBe('finished')
+      expect(published().lie_index).toBeUndefined()
+      expect(bookkeeping.calls).toEqual([])
+    })
+
+    it('control: a response naming finish B itself publishes the lie', async () => {
+      setup('two_truths')
+      seedTwoTruthsRound()
+      reportedFinishedAt = FINISH_B
+      finishBWithUnpublishedLie()
+      const res = await leave()
+      expect(res.status).toBe(200)
+      expect(published().lie_index).toBe(2)
+    })
   })
 
   it('control: the same race with a reveal that works is a retained success', async () => {
@@ -3332,6 +3394,41 @@ describe('DELETE /api/players: a host-token removal of the current host seat', (
       expect(error).toMatch(/host's own seat/)
       expect(error).not.toMatch(/reset/)
       expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+    }
+  )
+
+  // A kick that loses to a finish keeps the seat: the host must hear that nobody was removed (a success answer would make the host UI
+  // drop the player locally while the database kept the seat). A player's own leave that loses the same race stays a retained success.
+  it.each(['codewords', 'trivia'])(
+    '%s: a host kick that loses to a finish is a conflict, not a success; the seat stays',
+    async (type) => {
+      setup(type, { host_token: HOST_TOKEN })
+      beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
+      const res = await removeWithHostToken(OTHER_PID)
+      expect(res.status).toBe(409)
+      const body = (await res.json()) as { error?: string; success?: boolean; retained?: boolean }
+      expect(body.error).toMatch(/not removed/i)
+      expect(body.success).toBeUndefined()
+      expect(body.retained).toBeUndefined()
+      expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
+    }
+  )
+
+  it.each(['codewords', 'trivia'])(
+    '%s: a player leaving their own seat that loses to a finish is still a retained 200',
+    async (type) => {
+      setup(type, { host_token: HOST_TOKEN })
+      beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
+      const res = await DELETE(
+        new NextRequest('https://x.test/api/players', {
+          method: 'DELETE',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ gameCode: 'abcd', playerId: OTHER_PID, resumeToken: 'ZZZZ9999' }),
+        })
+      )
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ success: true, retained: true })
+      expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
     }
   )
 

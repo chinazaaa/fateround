@@ -105,38 +105,54 @@ function reachableCalls(file: ts.SourceFile, roots: ts.Node[], stop: string[] = 
   return out
 }
 
-/** The initializer of a `const <name> = ...` declared anywhere in `file` (null when there is none). */
-function localConstInitializer(file: ts.SourceFile, name: string): ts.Expression | null {
-  let found: ts.Expression | null = null
-  const visit = (n: ts.Node) => {
-    if (found) return
-    if (
-      ts.isVariableDeclaration(n) &&
-      ts.isIdentifier(n.name) &&
-      n.name.text === name &&
-      n.initializer &&
-      n.parent &&
-      ts.isVariableDeclarationList(n.parent) &&
-      n.parent.flags & ts.NodeFlags.Const
-    )
-      found = n.initializer
-    else ts.forEachChild(n, visit)
+/**
+ * The initializer of the `const` binding that the identifier `use` refers to, resolved in its LEXICAL scope: the nearest enclosing block /
+ * file that declares the name wins (so two helpers that each declare their own `const seats` never see each other's), and a parameter, a
+ * `let`/`var` or a loop variable of the same name shadows an outer const (null: the receiver is opaque, not followed).
+ */
+function localConstInitializer(use: ts.Identifier): ts.Expression | null {
+  const name = use.text
+  const declaredIn = (list: ts.VariableDeclarationList): ts.VariableDeclaration | undefined =>
+    list.declarations.find((d) => ts.isIdentifier(d.name) && d.name.text === name)
+  const resolve = (d: ts.VariableDeclaration | undefined): { found: boolean; init: ts.Expression | null } => {
+    if (!d) return { found: false, init: null }
+    const isConst = !!(d.parent.flags & ts.NodeFlags.Const)
+    return { found: true, init: isConst && d.initializer ? d.initializer : null }
   }
-  visit(file)
-  return found
+  for (let n: ts.Node | undefined = use.parent; n; n = n.parent) {
+    if (ts.isBlock(n) || ts.isSourceFile(n) || ts.isModuleBlock(n) || ts.isCaseClause(n) || ts.isDefaultClause(n)) {
+      for (const st of n.statements) {
+        if (!ts.isVariableStatement(st)) continue
+        const r = resolve(declaredIn(st.declarationList))
+        if (r.found) return r.init
+      }
+    }
+    if (
+      (ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n)) &&
+      n.initializer &&
+      ts.isVariableDeclarationList(n.initializer)
+    ) {
+      const r = resolve(declaredIn(n.initializer))
+      if (r.found) return r.init
+    }
+    if (ts.isFunctionLike(n) && n.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === name)) return null
+    if (ts.isCatchClause(n) && n.variableDeclaration && ts.isIdentifier(n.variableDeclaration.name)) {
+      if (n.variableDeclaration.name.text === name) return null
+    }
+  }
+  return null
 }
 
 /** Whether `c` is the `.delete()` of a chain that starts at `.from('players')` (a direct, unguarded seat delete). */
 function isDirectPlayersDelete(c: ts.CallExpression): boolean {
   if (!ts.isPropertyAccessExpression(c.expression) || c.expression.name.text !== 'delete') return false
-  const file = c.getSourceFile()
   const seen = new Set<string>()
   let e: ts.Expression = c.expression.expression
   for (;;) {
     // `const seats = admin.from('players'); await seats.delete()`: a bare local receiver is followed to its initializer.
     if (ts.isIdentifier(e) && !seen.has(e.text)) {
       seen.add(e.text)
-      const init = localConstInitializer(file, e.text)
+      const init = localConstInitializer(e)
       if (init) {
         e = init
         continue
@@ -484,6 +500,50 @@ describe('removal from a finished game', () => {
     // Other tables, and receivers that are not local constants, are not seat deletes.
     expect(deletes("const m = admin.from('messages'); await m.delete()")).toBe(0)
     expect(deletes('await seats.delete()')).toBe(0)
+  })
+
+  it('a receiver is resolved in its own lexical scope: a same-named binding elsewhere in the file does not hide a players delete', () => {
+    const deletes = (src: string) => {
+      const f = ts.createSourceFile('x.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+      const hits: number[] = []
+      const visit = (node: ts.Node) => {
+        if (ts.isCallExpression(node) && isDirectPlayersDelete(node)) hits.push(node.getStart(f))
+        ts.forEachChild(node, visit)
+      }
+      visit(f)
+      return hits.map((at) => src.slice(0, at).split('\n').length)
+    }
+    // An earlier helper binds `seats` to messages, a later finished-game branch binds its own `seats` to players: only the second is a seat delete.
+    expect(
+      deletes(
+        [
+          'async function cleanupChat() {',
+          "  const seats = admin.from('messages')",
+          '  await seats.delete()',
+          '}',
+          'async function finishedBranch() {',
+          "  const seats = admin.from('players')",
+          '  await seats.delete()',
+          '}',
+        ].join('\n')
+      )
+    ).toEqual([7])
+    // The same names in the opposite order: the messages delete is not flagged.
+    expect(
+      deletes(
+        [
+          "function a() { const seats = admin.from('players'); return 1 }",
+          "function b() { const seats = admin.from('messages'); return seats.delete() }",
+        ].join('\n')
+      )
+    ).toEqual([])
+    // A nested block's own binding shadows an outer players const; a parameter or a `let` shadows it as well (opaque, not followed).
+    expect(
+      deletes("const seats = admin.from('players'); { const seats = admin.from('messages'); seats.delete() }")
+    ).toEqual([])
+    expect(deletes("const seats = admin.from('players'); function f(seats) { seats.delete() }")).toEqual([])
+    // An inner block without its own binding still sees the enclosing one.
+    expect(deletes("const seats = admin.from('players'); if (x) { await seats.delete() }")).toEqual([1])
   })
 
   it('runs before the generic delete too', () => {
