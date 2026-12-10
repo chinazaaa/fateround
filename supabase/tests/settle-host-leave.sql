@@ -69,32 +69,30 @@ delete from public.players where id = pg_temp.early('ST2');
 select pg_temp.assert_eq('2 status', pg_temp.settle('ST2')->>'status', 'nominated');
 select pg_temp.assert_eq('2 nominee', (pg_temp.g('ST2')).pending_host_player_id, pg_temp.late('ST2'));
 
--- 3. Nobody eligible (only a bot and a spectator left): the game ends, reason + finished_at in the same update.
+-- 3. Nobody eligible (only a bot and a spectator left) AFTER the host seat is gone: the settlement never finishes the game (a finish now
+-- would record a result whose host seat no longer exists; the finish that keeps the seat is end_game_if_host_alone's, made before the
+-- delete). It drops the dead nomination, releases the linkage and leaves the room live and hostless for the reaper.
 select pg_temp.mk('ST3', 'active');
 delete from public.players where id in (pg_temp.early('ST3'), pg_temp.late('ST3'));
--- A non-bot SPECTATOR stays: the game still ends only because spectators are not eligible.
+-- A non-bot SPECTATOR stays: not eligible either.
 insert into public.players (id, game_id, name, joined_at, is_bot, spectator) values ('00000000-0000-0000-0000-0000000004ff', 'ST3', 'Spec', now() - interval '30 minutes', false, true);
-update public.games set host_user_id = '11111111-1111-1111-1111-111111111111' where id = 'ST3';
+update public.games set host_user_id = '11111111-1111-1111-1111-111111111111', pending_host_player_id = '00000000-0000-0000-0000-0000000004ff' where id = 'ST3';
 create temp table st3_first as select pg_temp.settle('ST3', true, 1, true) as r;
-select pg_temp.assert_eq('3 status (the call that finishes)', (select r->>'status' from st3_first), 'finished');
-select pg_temp.assert_eq('3 finished_now on the call that wins (the route owes the bookkeeping for it)', (select r->>'finished_now' from st3_first), 'true');
-select pg_temp.assert_eq('3 finished_now on the repeat', pg_temp.settle('ST3', true, 1, true)->>'finished_now', 'false');
-select pg_temp.assert_eq('3 the observed finish is not a replay', pg_temp.settle('ST3', true, 1, true)->>'replayed', 'false');
-select pg_temp.assert_eq('3 an observed finish seen from ANOTHER generation is a replay', pg_temp.settle('ST3', true, 2, true)->>'replayed', 'true');
-select pg_temp.assert_eq('3 game finished', (pg_temp.g('ST3')).status, 'finished');
-select pg_temp.assert_eq('3 reason', (pg_temp.g('ST3')).result_reason, 'host_ended');
-select pg_temp.assert_eq('3 finished_at set', (pg_temp.g('ST3')).finished_at is not null, true);
--- (the route skips the finish bookkeeping unless the FIRST response carries the finish identity: it must be the stored timestamp)
-select pg_temp.assert_eq('3 the first response carries the stored finished_at', (select (r->>'finished_at')::timestamptz from st3_first), (pg_temp.g('ST3')).finished_at);
-select pg_temp.assert_eq('3 tracked finish: marker owed by this exact finish', (pg_temp.g('ST3')).finish_bookkeeping->>'attempts', '0');
-select pg_temp.assert_eq('3 marker bound to finished_at', ((pg_temp.g('ST3')).finish_bookkeeping->>'finished_at')::timestamptz, (pg_temp.g('ST3')).finished_at);
+select pg_temp.assert_eq('3 status (nobody eligible after the seat is gone: settled, not finished)', (select r->>'status' from st3_first), 'settled');
+select pg_temp.assert_eq('3 reports no_successor', (select r->>'no_successor' from st3_first), 'true');
+select pg_temp.assert_eq('3 game NOT finished', (pg_temp.g('ST3')).status, 'active');
+select pg_temp.assert_eq('3 no result reason', (pg_temp.g('ST3')).result_reason, null::text);
+select pg_temp.assert_eq('3 no finished_at', (pg_temp.g('ST3')).finished_at is null, true);
+select pg_temp.assert_eq('3 no bookkeeping marker', (pg_temp.g('ST3')).finish_bookkeeping is null, true);
+select pg_temp.assert_eq('3 dead nomination cleared', (pg_temp.g('ST3')).pending_host_player_id, null::uuid);
 select pg_temp.assert_eq('3 host_user_id cleared', (pg_temp.g('ST3')).host_user_id, null::uuid);
+select pg_temp.assert_eq('3 a repeat changes nothing', pg_temp.settle('ST3', true, 1, true)->>'status', 'settled');
 
--- 4. A waiting game ends the same way, and an untracked finish writes no bookkeeping marker.
+-- 4. A waiting game: the same (never finished by the settlement).
 select pg_temp.mk('ST4', 'waiting');
 delete from public.players where id in (pg_temp.early('ST4'), pg_temp.late('ST4'));
-select pg_temp.assert_eq('4 finished_now', pg_temp.settle('ST4', false)->>'finished_now', 'true');
-select pg_temp.assert_eq('4 untracked finish writes no marker (the game owns no durable bookkeeping)', (pg_temp.g('ST4')).finish_bookkeeping is null, true);
+select pg_temp.assert_eq('4 waiting: settled, not finished', pg_temp.settle('ST4', false)->>'status', 'settled');
+select pg_temp.assert_eq('4 still waiting', (pg_temp.g('ST4')).status, 'waiting');
 
 -- 5. The leaver's seat still exists: no handoff at all.
 select pg_temp.mk('ST5', 'active');
@@ -156,25 +154,24 @@ update public.games set host_user_id = '22222222-2222-2222-2222-222222222222' wh
 select pg_temp.assert_eq('9b status', pg_temp.settle('STC')->>'status', 'nominated');
 select pg_temp.assert_eq('9b other user linkage kept', (pg_temp.g('STC')).host_user_id, '22222222-2222-2222-2222-222222222222'::uuid);
 
--- 9c. Same for a fresh finish with nobody to hand it to.
+-- 9c. Same with nobody to hand it to (settled, never finished).
 select pg_temp.remk('STD', 'active');
 delete from public.players where id in (pg_temp.early('STD'), pg_temp.late('STD'));
 update public.games set host_user_id = '22222222-2222-2222-2222-222222222222' where id = 'STD';
-select pg_temp.assert_eq('9c finished_now', pg_temp.settle('STD')->>'finished_now', 'true');
+select pg_temp.assert_eq('9c settled, not finished', pg_temp.settle('STD')->>'status', 'settled');
 select pg_temp.assert_eq('9c other user linkage kept', (pg_temp.g('STD')).host_user_id, '22222222-2222-2222-2222-222222222222'::uuid);
 
--- 9d. A REPLAYED session (sessions_played differs) is never finished by an older leave, even with nobody left to hand it
---     to; a game that merely STARTED (same sessions_played) still is.
+-- 9d. A REPLAYED session (sessions_played differs) and a game that merely STARTED (same sessions_played) are both only settled
+--     (the settlement never finishes), with nobody left to hand it to; the live game stays live.
 select pg_temp.mk('STT', 'active');
 delete from public.players where id in (pg_temp.early('STT'), pg_temp.late('STT'));
--- The caller captured a NULL session_started_at (pg_temp.settle passes none); the game since STARTED, so its start time is set
--- and differs from the captured one. Only the generation (sessions_played) decides whether the leave is of this session.
-update public.games set sessions_played = 5, session_started_at = now() where id = 'STT';
+-- The caller captured a NULL session_started_at (pg_temp.settle passes none); the game since STARTED, so its start time is set.
+update public.games set sessions_played = 5, session_started_at = now(), host_user_id = '11111111-1111-1111-1111-111111111111' where id = 'STT';
 select pg_temp.assert_eq('9d replay: settled, not finished', pg_temp.settle('STT', true, 1)->>'status', 'settled');
 select pg_temp.assert_eq('9d replay: still active', (pg_temp.g('STT')).status, 'active');
-select pg_temp.assert_eq('9d the same generation, a start time that moved since the capture: finished', pg_temp.settle('STT', true, 5)->>'status', 'finished');
-select pg_temp.assert_eq('9d a repeat only observes the finish', pg_temp.settle('STT', true, 5)->>'finished_now', 'false');
-select pg_temp.assert_eq('9d ...and the room is finished host_ended', (pg_temp.g('STT')).result_reason, 'host_ended');
+select pg_temp.assert_eq('9d replay: the other session linkage kept', (pg_temp.g('STT')).host_user_id, '11111111-1111-1111-1111-111111111111'::uuid);
+select pg_temp.assert_eq('9d the same generation, a start time that moved: settled', pg_temp.settle('STT', true, 5)->>'status', 'settled');
+select pg_temp.assert_eq('9d ...still active, linkage released', (pg_temp.g('STT')).status || ':' || coalesce((pg_temp.g('STT')).host_user_id::text, 'null'), 'active:null');
 
 -- 10. A game that is gone, and NULL arguments.
 select pg_temp.assert_eq('10 missing', public.settle_host_leave('NOPE1', pg_temp.hostid('ST1'), null, null, 1, false)->>'status', 'game_missing');
@@ -276,12 +273,12 @@ update public.players set spectator = false where id = pg_temp.early('STW');
 update public.games set host_player_id = pg_temp.hostid('STW'), pending_host_player_id = pg_temp.early('STW') where id = 'STW';
 select pg_temp.assert_eq('12d eligible nominee: continue (the handoff path)', public.end_game_if_host_alone('STW', pg_temp.hostid('STW'), null, 1, false)->>'status', 'continue');
 
--- 12e. The settlement that FINISHES a game also clears a nomination that stopped being eligible (nobody can claim it).
+-- 12e. The settlement that finds nobody eligible (and finishes nothing) also clears a nomination that stopped being eligible (nobody can claim it).
 select pg_temp.mk('STO', 'active');
 delete from public.players where id = pg_temp.early('STO');
 update public.players set spectator = true where id = pg_temp.late('STO');
 update public.games set pending_host_player_id = pg_temp.late('STO'), pending_host_nominated_at = now() where id = 'STO';
-select pg_temp.assert_eq('12e dead nominee: the settlement finishes the game', pg_temp.settle('STO', false)->>'finished_now', 'true');
+select pg_temp.assert_eq('12e dead nominee: settled, the game stays live', pg_temp.settle('STO', false)->>'status' || ':' || (pg_temp.g('STO')).status, 'settled:active');
 select pg_temp.assert_eq('12e ...and clears the dead nomination', (pg_temp.g('STO')).pending_host_player_id, null::uuid);
 
 -- 13. FOR KEY SHARE with ORDER BY ... LIMIT 1 is accepted and still picks the oldest eligible player.
@@ -644,7 +641,7 @@ select pg_temp.assert_eq('28 a recorded leaver nominee is replaced', (pg_temp.g(
 
 -- 30. The pending nominee is a HINT, re-validated where it is USED. A demotion that lands after the host seat's deletion kept the
 -- nominee (case Z of the lock test) leaves a spectator as nominee, transiently; nothing acts on it: the settlement that follows the
--- delete replaces it with the oldest eligible player, or ends the game when nobody is eligible.
+-- delete replaces it with the oldest eligible player, or, when nobody is eligible, clears it and leaves the room live for the reaper.
 select pg_temp.remk('STG', 'active');
 select pg_temp.mk_third('STG') as third30 \gset
 update public.games set host_player_id = pg_temp.late('STG'), pending_host_player_id = pg_temp.early('STG'), pending_host_nominated_at = now() where id = 'STG';
@@ -653,12 +650,12 @@ update public.players set spectator = true where id = pg_temp.early('STG');
 select pg_temp.assert_eq('30 the stale nomination of a spectator may exist for a moment', (pg_temp.g('STG')).pending_host_player_id, pg_temp.early('STG'));
 select pg_temp.assert_eq('30 ...use-time revalidation (settle_host_leave) replaces it', pg_temp.settle('STG')->>'status', 'nominated');
 select pg_temp.assert_eq('30 ...with the eligible player', (pg_temp.g('STG')).pending_host_player_id, :'third30'::uuid);
--- the same with nobody else eligible: the settlement finishes the game instead of leaving a spectator nominated
+-- the same with nobody else eligible: the settlement clears the dead nomination (and, as the seat is gone, finishes nothing)
 select pg_temp.remk('STG', 'active');
 update public.games set host_player_id = pg_temp.late('STG'), pending_host_player_id = pg_temp.early('STG'), pending_host_nominated_at = now() where id = 'STG';
 delete from public.players where id = pg_temp.late('STG');
 update public.players set spectator = true where id = pg_temp.early('STG');
-select pg_temp.assert_eq('30 no eligible player: the settlement ends the game', pg_temp.settle('STG')->>'status', 'finished');
+select pg_temp.assert_eq('30 no eligible player: settled, the room stays live', pg_temp.settle('STG')->>'status' || ':' || (pg_temp.g('STG')).status, 'settled:active');
 select pg_temp.assert_eq('30 ...and clears the nomination', (pg_temp.g('STG')).pending_host_player_id, null::uuid);
 -- the stale nominee's own seat removal never re-nominates it and never lands on it as the successor
 select pg_temp.remk('STG', 'active');
@@ -671,15 +668,15 @@ delete from public.players where id = pg_temp.early('STG');
 select pg_temp.assert_eq('30 the stale nominee''s seat is gone', (select count(*) from public.players where id = pg_temp.early('STG')), 0::bigint);
 select pg_temp.assert_eq('30 ...and the nomination names the oldest eligible player (not the deleted spectator)', (pg_temp.g('STG')).pending_host_player_id, :'third30b'::uuid);
 
--- 31. The delete trigger only ever HANDS OVER, it never finishes a room: with nobody else eligible it does nothing (the accepted limit
--- for a host who leaves after the route's host-alone check; the stale-lobby cron / idle reaper end such a room).
+-- 31. The delete trigger only ever HANDS OVER, it never finishes a room, and neither does the settlement after it: with nobody else eligible
+-- they do nothing (the accepted limit for a host who leaves after the route's host-alone check; the stale-lobby cron / idle reaper end such a room).
 select pg_temp.remk('STN', 'active');
 update public.games set host_player_id = pg_temp.late('STN') where id = 'STN';
 update public.players set spectator = true where id = pg_temp.early('STN');
 delete from public.players where id = pg_temp.late('STN');
 select pg_temp.assert_eq('31 a bare delete of the host with nobody eligible leaves the room as it was', (select status from public.games where id = 'STN'), 'active');
 select pg_temp.assert_eq('31 ...with no nomination', (pg_temp.g('STN')).pending_host_player_id, null::uuid);
-select pg_temp.assert_eq('31 ...and the settlement that follows is the one that ends it', pg_temp.settle('STN')->>'finished_now', 'true');
+select pg_temp.assert_eq('31 ...and the settlement that follows does not finish it either (the seat is gone: the reaper ends it)', pg_temp.settle('STN')->>'status' || ':' || (select status from public.games where id = 'STN'), 'settled:active');
 -- the same for a nominee who leaves a hostless room with nobody else eligible
 select pg_temp.remk('STN', 'active');
 update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STN'), pending_host_nominated_at = now() where id = 'STN';

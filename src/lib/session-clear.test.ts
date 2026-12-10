@@ -58,13 +58,26 @@ describe('clearSessionTables', () => {
     await clearSessionTables(m.supabase, 'G', ['x'], { resetSpectators: true })
     expect(m.getSpectatorsReset()).toBe(true)
   })
-  it('returns a sanitized error and stops deleting further tables', async () => {
+  it('returns a sanitized error but still attempts every later table (the bans must not outlive a failed message delete)', async () => {
     const m = makeMockSupabase('b')
     const r = await clearSessionTables(m.supabase, 'G', ['a', 'b', 'c'])
     // The raw DB message is never surfaced to the caller (and so the client).
     expect(r.error).toBeTruthy()
     expect(r.error).not.toBe('boom')
-    expect(m.deletedTables).toEqual(['a', 'b']) // 'c' never attempted
+    expect(m.deletedTables).toEqual(['a', 'b', 'c'])
+  })
+  it('reports the FIRST error when several deletes fail, and skips the spectator reset', async () => {
+    const m = makeMockSupabase('a')
+    const r = await clearSessionTables(m.supabase, 'G', ['a', 'b'], { resetSpectators: true })
+    expect(r.error).toBeTruthy()
+    expect(m.deletedTables).toEqual(['a', 'b'])
+    expect(m.getSpectatorsReset()).toBe(false)
+  })
+  it('anonymous room wipe: a failed messages delete still attempts the bans delete', async () => {
+    const m = makeMockSupabase('anonymous_messages')
+    const r = await clearAnonymousRoomSessionData(m.supabase, 'G')
+    expect(r.error).toBeTruthy()
+    expect(m.deletedTables).toEqual(['anonymous_messages', 'anonymous_room_bans'])
   })
 })
 

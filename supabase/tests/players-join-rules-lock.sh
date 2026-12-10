@@ -30,7 +30,20 @@ GATE_DIR=""
 GATE_PID=""
 GATE_FD_OPEN=0
 GATE_KEY=7770101
-trap 'gate_release; [ -n "$GATE_PID" ] && kill "$GATE_PID" 2>/dev/null || true; [ -n "$GATE_DIR" ] && rm -rf "$GATE_DIR"; cleanup' EXIT
+# Every join worker (a local psql) and temp output file is registered the moment it is spawned, so the exit trap can stop and reap them
+# BEFORE the fixtures are deleted, whatever failed (a probe error, a failed assertion, an interrupt): a worker still joining when the
+# fixture delete runs would race it.
+WORKERS=()
+TMP_OUTS=()
+stop_workers() {
+  local p
+  for p in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$p" 2>/dev/null || true; done
+  for p in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$p" 2>/dev/null || true; done
+  WORKERS=()
+  for p in ${TMP_OUTS[@]+"${TMP_OUTS[@]}"}; do rm -f "$p"; done
+  TMP_OUTS=()
+}
+trap 'gate_release; stop_workers; [ -n "$GATE_PID" ] && kill "$GATE_PID" 2>/dev/null || true; [ -n "$GATE_DIR" ] && rm -rf "$GATE_DIR"; cleanup' EXIT
 fail() { gate_release; echo "players-join-rules-lock: FAILED - $*" >&2; exit 1; }
 
 # Poll until a query returns a row; gives up after ~10 s.
@@ -93,14 +106,17 @@ select pg_advisory_xact_lock($GATE_KEY);
 commit;
 SQL
   local a_pid=$!
+  WORKERS+=("$a_pid")
   wait_for "select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid
             where a.application_name = 'pj_A' and l.locktype = 'advisory' and not l.granted limit 1" \
     || { gate_release; fail "$label: session A never reached the gate with its join inserted"; }
 
   # B: the competing join. Refusals are read from the verbose error (SQLSTATE).
   local b_out; b_out=$(mktemp)
+  TMP_OUTS+=("$b_out")
   PGAPPNAME=pj_B psql "$DB" -X -q -t -A -v VERBOSITY=verbose -c "$(join_sql "$game" "$b_name")" >"$b_out" 2>&1 &
   local b_pid=$!
+  WORKERS+=("$b_pid")
 
   local saw_waiting=0 i b_probe
   for i in $(seq 1 100); do
@@ -123,7 +139,7 @@ SQL
   wait "$a_pid"
   wait "$b_pid" || true
   grep -q "$expect" "$b_out" || fail "$label: expected the second join to be refused with $expect, got: $(tr -d '\n' <"$b_out")"
-  rm -f "$b_out"
+  rm -f "$b_out"; TMP_OUTS=(); WORKERS=()
   kill "$GATE_PID" 2>/dev/null || true; wait "$GATE_PID" 2>/dev/null || true
   rm -rf "$GATE_DIR"; GATE_DIR=""; GATE_PID=""
 }
@@ -151,6 +167,7 @@ select pg_advisory_lock_shared($GATE_KEY); select pg_advisory_unlock_shared($GAT
 $(join_sql "$game" "$name")
 SQL
     pids+=($!)
+    WORKERS+=($!)
   done
   wait_for "select 1 from pg_stat_activity a where a.application_name = 'pj_race'
               and (select count(*) from pg_locks l where l.pid = a.pid and l.locktype = 'advisory' and not l.granted) > 0
@@ -158,6 +175,7 @@ SQL
     || { gate_release; fail "stampede $game: the $n sessions never all reached the gate"; }
   gate_release
   for p in "${pids[@]}"; do wait "$p" || true; done
+  WORKERS=()
 }
 
 ROUNDS=5

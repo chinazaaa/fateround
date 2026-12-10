@@ -14,7 +14,8 @@ vi.mock('@/lib/push', async (importOriginal) => ({
 
 let GAME: Record<string, unknown> = {}
 /** The seat insert is refused by the database (the host just ended the game). */
-const SEAT_ERROR = { message: 'game_finished: the host ended this game' }
+const CLOSED_ERROR = { message: 'game_finished: the host ended this game' }
+let SEAT_ERROR: { message: string; code?: string } = CLOSED_ERROR
 let participantDeleteError: { message: string } | null = null
 const participantDeletes: unknown[] = []
 const participantInserts: Array<Record<string, unknown>> = []
@@ -77,6 +78,7 @@ beforeAll(async () => {
 }, 120_000)
 
 beforeEach(() => {
+  SEAT_ERROR = CLOSED_ERROR
   participantDeleteError = null
   participantDeletes.length = 0
   participantInserts.length = 0
@@ -104,7 +106,16 @@ describe.each([
     expect(participantDeletes).toEqual([['id', 'part-new']])
   })
 
-  it('does not report a clean rejection while the participant row could not be removed', async () => {
+  it('keeps the CONFIRMED closed-session 409 when the participant cleanup also fails (the orphan is logged by id, not reported as a retryable 500)', async () => {
+    participantDeleteError = { message: 'delete failed' }
+    const res = await join()
+    expect(res.status).toBe(409)
+    expect(participantInserts).toHaveLength(1)
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('part-new'), expect.anything())
+  })
+
+  it('does not report a clean rejection while the participant row could not be removed (any other refusal)', async () => {
+    SEAT_ERROR = { message: 'lobby full', code: 'PJ001' }
     participantDeleteError = { message: 'delete failed' }
     const res = await join()
     expect(res.status).toBe(500)

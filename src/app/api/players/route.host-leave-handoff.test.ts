@@ -110,11 +110,24 @@ function removed(r: { error: string | null; onCall: (() => void) | null }, playe
     // The BEFORE DELETE trigger nominates the oldest eligible player in the delete's own transaction (the host seat's removal), so the
     // nomination is committed before anything the caller does next, and an unavailable settlement does not undo it.
     const game = tables.games[0]
-    if (wasHost && game && !game.pending_host_player_id && (game.status === 'waiting' || game.status === 'active')) {
-      const successor = tables.players
-        .filter((p) => p.game_id === game.id && isEligibleSeat(p))
-        .sort((x, y) => (x.joined_at as number) - (y.joined_at as number))[0]
-      if (successor) game.pending_host_player_id = successor.id
+    // A nominee counts only while it is still ELIGIBLE (same game, not a bot, not a spectator, not eliminated, not a recorded Word Rush
+    // leaver): an ineligible one is REPLACED by the oldest eligible player (or cleared when nobody is eligible), exactly like the trigger.
+    if (wasHost && game && (game.status === 'waiting' || game.status === 'active')) {
+      const nomineeStillEligible =
+        !!game.pending_host_player_id &&
+        tables.players.some(
+          (p) =>
+            p.id === game.pending_host_player_id &&
+            p.game_id === game.id &&
+            isEligibleSeat(p) &&
+            !recordedLeaver(game.id as string, p.id)
+        )
+      if (!nomineeStillEligible) {
+        const successor = tables.players
+          .filter((p) => p.game_id === game.id && isEligibleSeat(p) && !recordedLeaver(game.id as string, p.id))
+          .sort((x, y) => (x.joined_at as number) - (y.joined_at as number))[0]
+        game.pending_host_player_id = successor ? successor.id : null
+      }
     }
   }
   r.onCall?.()
@@ -421,7 +434,6 @@ function settleModel(a: SettleArgs, inTxn = false) {
     clear()
     return { status: 'settled', session_changed: changed }
   }
-  const replayed = g.sessions_played !== a.p_sessions_played
   const successor = players
     .filter((p) => p.game_id === g.id && isEligibleSeat(p) && p.id !== out && !recordedLeaver(g.id as string, p.id))
     .sort((x, y) => (x.joined_at as number) - (y.joined_at as number) || String(x.id).localeCompare(String(y.id)))[0]
@@ -433,22 +445,13 @@ function settleModel(a: SettleArgs, inTxn = false) {
     })
     return { status: 'nominated', nominee: successor.id, session_changed: changed }
   }
-  // A replay is another session: an older leave never finishes it.
-  if (replayed) return { status: 'settled', session_changed: true }
+  // Nobody eligible after the seat is gone: the settlement never finishes (the finish with a retained seat is end_game_if_host_alone's).
+  // It drops the dead nomination and releases the linkage; the room stays live for the reaper.
   Object.assign(g, {
-    status: 'finished',
-    finished_at: FINISHED_AT,
-    result_reason: 'host_ended',
-    host_user_id: g.host_user_id === a.p_outgoing_host_user_id && !replay ? null : g.host_user_id,
     pending_host_player_id: null,
+    host_user_id: g.host_user_id === a.p_outgoing_host_user_id && !replay ? null : g.host_user_id,
   })
-  return {
-    status: 'finished',
-    finished_now: true,
-    finished_at: FINISHED_AT,
-    result_reason: 'host_ended',
-    session_changed: changed,
-  }
+  return { status: 'settled', no_successor: true, session_changed: changed }
 }
 
 /** A model of public.end_game_if_host_alone (same migration; tested for real in supabase/tests/). */
@@ -1047,10 +1050,9 @@ describe('DELETE /api/players: retained seats', () => {
     // The room reopens and another leave deletes the seat before the clear reports its error.
     onSettleFail = () => deletePlayers([HOST_PID])
     const res = await leave()
-    expect(res.status).toBe(500)
-    const body = (await res.json()) as { error: string; handoff?: string }
-    expect(body.handoff).toBe('unresolved')
-    expect(body.error).not.toMatch(/try again/i)
+    // The seat read-back CONFIRMS it gone: the departure is a success (the Leave button must navigate away), with the handoff marked.
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, handoff: 'unresolved' })
   })
 
   it('a Start in the SAME generation (session_started_at moved, sessions_played did not) does not stop the retained-host clear', async () => {
@@ -1117,7 +1119,7 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
     expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, true]])
   })
 
-  it('when everyone else left before the handoff, the database function ends the game and its bookkeeping is owed', async () => {
+  it('when everyone else left after the host seat was deleted, the settlement finishes NOTHING (no result without its host seat); the room stays live for the reaper', async () => {
     setup('uno')
     removal.uno.onCall = () => {
       tables.players = tables.players.filter((p) => p.id !== OTHER_PID)
@@ -1125,10 +1127,11 @@ describe('DELETE /api/players: no-successor end and its cleanup', () => {
     const res = await leave()
     expect(res.status).toBe(200)
     const g = tables.games[0]
-    expect(g.status).toBe('finished')
-    expect(g.result_reason).toBe('host_ended')
+    expect(g.status).toBe('active')
+    expect(g.result_reason).toBeUndefined()
+    expect(g.pending_host_player_id).toBeNull()
     expect(g.host_user_id).toBeNull()
-    expect(bookkeeping.calls).toEqual([['ABCD', FINISHED_AT, false]])
+    expect(bookkeeping.calls).toEqual([])
   })
 
   it('does not owe bookkeeping (or relabel) for a game another caller finished first', async () => {
@@ -1406,13 +1409,12 @@ describe('DELETE /api/players: the stale session is never finished by the leave'
       expect(endCalls.map((c) => c.status)).toEqual(['continue'])
       expect(removeArgs.length).toBe(1)
       expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
-      // The settle step saw the seat absent and nobody left (same generation), and finished the room itself.
+      // The settle step saw the seat absent and nobody left (same generation): it finishes nothing (the host seat is already gone).
       expect(settleCalls).toHaveLength(1)
       expect(settleCalls[0].seatExisted).toBe(false)
       const g = tables.games[0]
-      expect(g.status).toBe('finished')
-      expect(g.result_reason).toBe('host_ended')
-      expect(g.finished_at).toBe(FINISHED_AT)
+      expect(g.status).toBe('active')
+      expect(g.result_reason).toBeUndefined()
       // A Start in the SAME generation is the same session: the departed host's linkage is this leave's to clear.
       expect(g.host_user_id).toBeNull()
     }
@@ -1500,14 +1502,10 @@ describe('DELETE /api/players: an unreachable settle step is an UNRESOLVED hando
     setup('uno')
     settleFailBudget = 99
     const first = await leave()
-    expect(first.status).toBe(500)
-    const body = (await first.json()) as { error: string; handoff?: string }
-    expect(body.handoff).toBe('unresolved')
-    expect(body.error).not.toMatch(/try again|retry/i)
-    // The handoff's outcome is UNKNOWN here (the seat delete's own transaction may have nominated a successor or ended the room): the
-    // answer says that, not that the handoff failed.
-    expect(body.error).toMatch(/outcome of the host handoff/)
-    expect(body.error).not.toMatch(/could not be completed/)
+    // The seat is confirmed gone: a successful departure (never an error the Leave button would keep its credential for), with the
+    // handoff marked unresolved (the seat delete's own transaction may have nominated a successor; the settlement only releases the linkage).
+    expect(first.status).toBe(200)
+    expect(await first.json()).toEqual({ success: true, left: true, handoff: 'unresolved' })
     // The leave itself committed, and so did the nomination the delete trigger wrote in the seat delete's own transaction: an unavailable
     // settlement does not undo it (it only leaves the departed host's user linkage to be released).
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
@@ -1664,12 +1662,18 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     deleteCommitsButErrors = true
     settleFailBudget = 99
     const res = await leave()
-    expect(res.status).toBe(500)
-    const body = (await res.json()) as { error: string; handoff?: string }
-    expect(body.handoff).toBe('unresolved')
-    expect(body.error).toBeTruthy()
-    // The seat is gone, so the old resume token cannot retry: the response must not advise it.
-    expect(body.error).not.toMatch(/try again|retry/i)
+    // The seat is gone (read back): a departure that succeeded, handoff unresolved, the removal's own error kept for diagnosis.
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as {
+      success?: boolean
+      left?: boolean
+      error?: string
+      handoff?: string
+      removalError?: string
+    }
+    expect(body).toMatchObject({ success: true, left: true, handoff: 'unresolved', teamRepair: 'pending' })
+    expect(body.error).toBeUndefined()
+    expect(body.removalError).toBeTruthy()
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
   })
 
@@ -1677,8 +1681,10 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     setup('codewords')
     deleteCommitsButErrors = true
     settleFailBudget = 99
-    const gone = (await (await leave()).json()) as { error: string; removalError?: string }
-    expect(gone.error).toMatch(/You left the game/)
+    const goneRes = await leave()
+    const gone = (await goneRes.json()) as { success?: boolean; left?: boolean; removalError?: string }
+    expect(goneRes.status).toBe(200)
+    expect(gone).toMatchObject({ success: true, left: true })
     expect(gone.removalError).toBeTruthy()
 
     setup('codewords')
@@ -2131,9 +2137,8 @@ describe('DELETE /api/players: a known-retained seat is never reported as an unr
     setup('uno')
     settleFailBudget = 99
     const res = await leave()
-    const body = (await res.json()) as { error: string; handoff?: string }
-    expect(body.handoff).toBe('unresolved')
-    expect(body.error).not.toMatch(/try again|retry/i)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, handoff: 'unresolved' })
   })
 })
 
@@ -2156,6 +2161,37 @@ describe('DELETE /api/players: a pending nominee counts only while it is ELIGIBL
   it('an eligible nominee is kept', async () => {
     setup('uno', { pending_host_player_id: THIRD_PID, pending_host_nominated_at: 'T' })
     tables.players.push(player(THIRD_PID, 'Third', 3))
+    await leave()
+    expect(tables.games[0].pending_host_player_id).toBe(THIRD_PID)
+  })
+
+  // The replacement is made by the seat delete's own transaction (the BEFORE DELETE trigger), BEFORE any settlement call: with the
+  // settlement unreachable the fallback cannot repair anything, so these cases only pass when the delete itself re-elected.
+  it('the delete itself replaces a spectator nominee, before the first settlement call (the settlement cannot repair it)', async () => {
+    setup('uno', { pending_host_player_id: THIRD_PID, pending_host_nominated_at: 'T' })
+    tables.players.push(player(THIRD_PID, 'Third', 3, { spectator: true }))
+    settleFailBudget = 99
+    let nomineeAtFirstSettle: unknown = 'no settle call'
+    onSettleFail = () => {
+      if (nomineeAtFirstSettle === 'no settle call') nomineeAtFirstSettle = tables.games[0].pending_host_player_id
+    }
+    await leave()
+    expect(nomineeAtFirstSettle).toBe(OTHER_PID)
+    expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+  })
+
+  it('the delete itself replaces a bot nominee the same way', async () => {
+    setup('uno', { pending_host_player_id: THIRD_PID, pending_host_nominated_at: 'T' })
+    tables.players.push(player(THIRD_PID, 'Third', 3, { is_bot: true }))
+    settleFailBudget = 99
+    await leave()
+    expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+  })
+
+  it('control: the delete keeps an eligible existing nominee (the settlement unreachable)', async () => {
+    setup('uno', { pending_host_player_id: THIRD_PID, pending_host_nominated_at: 'T' })
+    tables.players.push(player(THIRD_PID, 'Third', 3))
+    settleFailBudget = 99
     await leave()
     expect(tables.games[0].pending_host_player_id).toBe(THIRD_PID)
   })
@@ -2200,10 +2236,9 @@ describe('DELETE /api/players: a forfeit cleanup whose delete response was lost'
     playerDeleteLosesResponse = true
     settleFailBudget = 99
     const res = await leave()
-    expect(res.status).toBe(500)
-    const body = (await res.json()) as { error: string; handoff?: string; removalError?: string }
-    expect(body.handoff).toBe('unresolved')
-    expect(body.error).not.toMatch(/try again|retry/i)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { success?: boolean; left?: boolean; handoff?: string; removalError?: string }
+    expect(body).toMatchObject({ success: true, left: true, handoff: 'unresolved' })
     expect(body.removalError).toBeTruthy()
     expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
   })
@@ -2338,10 +2373,9 @@ describe('DELETE /api/players: a per-game helper whose delete response was lost'
     removal.uno.onCall = () => deletePlayers([HOST_PID])
     settleFailBudget = 99
     const res = await leave()
-    expect(res.status).toBe(500)
-    const body = (await res.json()) as { error: string; handoff?: string; removalError?: string }
-    expect(body.handoff).toBe('unresolved')
-    expect(body.error).not.toMatch(/try again|retry/i)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { success?: boolean; left?: boolean; handoff?: string; removalError?: string }
+    expect(body).toMatchObject({ success: true, left: true, handoff: 'unresolved' })
     expect(body.removalError).toBeTruthy()
   })
 
@@ -2457,10 +2491,8 @@ describe('DELETE /api/players: a retained seat is re-checked before "try again" 
     settleFailBudget = 99
     onSettleFail = () => deletePlayers([HOST_PID])
     const res = await leave()
-    expect(res.status).toBe(500)
-    const body = (await res.json()) as { error: string; handoff?: string }
-    expect(body.handoff).toBe('unresolved')
-    expect(body.error).not.toMatch(/try again/i)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, handoff: 'unresolved' })
   })
 
   it('the seat is still there: a plain repeatable error', async () => {

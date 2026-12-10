@@ -96,12 +96,15 @@ psqlq() { PGCONNECT_TIMEOUT="$CONNECT_TIMEOUT_S" PGOPTIONS="${PGOPTIONS:-} -c st
 # the test itself opens): a worker that meets ANOTHER lock after the gate opens (the successor lock, then a seat lock) would otherwise make
 # `reap` wait forever and the fixtures would never be cleaned. A timed-out worker exits non-zero and `reap` reports its status.
 WORKER_TIMEOUT_S="${WORKER_TIMEOUT_S:-60}"
-worker() { # name, then psql arguments
+worker() { # name, then psql arguments. ALWAYS started with `&` by the caller: `exec` makes the background job BE the local psql
+  # process (so `$!` / `jobs -p` name it from the moment it is spawned, even while it is still stalled in connection setup, before it has
+  # a database session that cleanup could find by application name), and the connection deadline applies to it like to every other call.
   local name="$1"; shift
+  export PGCONNECT_TIMEOUT="$CONNECT_TIMEOUT_S"
   if [ "$name" = "gate" ]; then
-    psql "$DB" -c "set application_name = '$APP-$name'" "$@"
+    exec psql "$DB" -c "set application_name = '$APP-$name'" "$@"
   else
-    psql "$DB" -c "set application_name = '$APP-$name'" -c "set statement_timeout = '${WORKER_TIMEOUT_S}s'" "$@"
+    exec psql "$DB" -c "set application_name = '$APP-$name'" -c "set statement_timeout = '${WORKER_TIMEOUT_S}s'" "$@"
   fi
 }
 
@@ -113,11 +116,15 @@ new_uuid() { psqlq -c "select gen_random_uuid()"; }
 HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; QSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"; VHOST="$(new_uuid)"; VSUCC="$(new_uuid)"
 TH="$(new_uuid)"; TN="$(new_uuid)"; TZ="$(new_uuid)"; UH="$(new_uuid)"; UN="$(new_uuid)"; UZ="$(new_uuid)"; XH="$(new_uuid)"; XN="$(new_uuid)"; XZ="$(new_uuid)"
 MH="$(new_uuid)"; MN="$(new_uuid)"; MZ="$(new_uuid)"; NH="$(new_uuid)"; NN="$(new_uuid)"; NZ="$(new_uuid)"; CLAIMANT="$(new_uuid)"
-WORKERS=()
 # Every worker's output lives in ONE run-specific directory that cleanup removes (no temp files are left behind).
 OUT_DIR="$(mktemp -d)"
 
 cleanup() {
+  # Stop and reap every local worker process first (tracked as background jobs from the moment they were spawned): one that never got
+  # a database session (stalled while connecting) cannot be found by application name below.
+  local jobs_pids; jobs_pids="$(jobs -p | tr '\n' ' ')"
+  # shellcheck disable=SC2086
+  [ -z "$jobs_pids" ] || { kill $jobs_pids 2>/dev/null || true; wait $jobs_pids 2>/dev/null || true; }
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
   # Bounded: the cleanup must return even if another session holds a conflicting lock on a fixture row (its own deadlines below replace the foreground default). On timeout the fixtures of THIS run stay behind and are named, but the script still exits with its own status.

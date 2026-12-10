@@ -18,11 +18,12 @@
 --   game_missing   the game row is gone (nothing to do)
 --   seat_retained  the leaver's players row still exists (a finisher's seat is kept): NO handoff. The caller decides
 --                  what a retained seat means (it clears the linkage only after a successful retained leave).
---   finished       the game is finished: `finished_now` says whether THIS call finished it (no eligible successor),
---                  `finished_at` is the value on the row. The caller runs the session-bound cleanup and, for
+--   finished       the game is ALREADY finished (this call never finishes a game: `finished_now` is always false here, the finish with
+--                  a retained seat is end_game_if_host_alone's), `finished_at` is the value on the row. The caller runs the session-bound cleanup and, for
 --                  `finished_now`, the post-finish bookkeeping.
 --   nominated      the oldest eligible player (non-bot, non-spectator, not eliminated, same game; joined_at, id) was nominated
---   settled        a valid nominee or another existing host is already in place (or the status is not live)
+--   settled        a valid nominee or another existing host is already in place (or the status is not live), or nobody is eligible
+--                  (`no_successor`: the dead nomination is cleared and the room stays live and hostless for the reaper)
 -- `session_changed` is true when the game's session identity (session_started_at / sessions_played) differs from the
 -- one the leave inspected: the decision is still made against the current row, never against the stale inspection.
 -- `replayed` is true only for ANOTHER Play Again generation (sessions_played differs); a Start in the same generation is
@@ -35,7 +36,8 @@
 -- no longer exists (unreachable while that foreign key holds; handled so a dangling reference could never pin the
 -- linkage). A linkage that belongs to someone else (another user, another generation) is never touched.
 --
--- Bookkeeping: a finish this function commits writes the durable `finish_bookkeeping` marker in the same UPDATE only
+-- Bookkeeping: a finish this migration commits (end_game_if_host_alone, remove_player_if_game_open; settle_host_leave no longer finishes,
+-- its `p_track_bookkeeping` is kept for the call signature) writes the durable `finish_bookkeeping` marker in the same UPDATE only
 -- when `p_track_bookkeeping` is true (Word Rush, whose Play Again already refuses to reset while the marker is owed);
 -- every other game's side effects run inline in the caller, exactly as for any other finish. Writing the marker for
 -- games whose Play Again does not honour it would let the cron sweep run a finish's bookkeeping against a replayed game.
@@ -106,7 +108,6 @@ declare
   v_ours boolean;
   v_replayed boolean;
   v_successor uuid;
-  v_now timestamptz;
 begin
   -- The user id and the session identity may legitimately be NULL (anonymous host, unstarted game); the rest may not.
   if p_game_id is null or p_outgoing_player_id is null or p_track_bookkeeping is null then
@@ -208,29 +209,18 @@ begin
     return jsonb_build_object('status', 'nominated', 'nominee', v_successor, 'session_changed', v_changed);
   end if;
 
-  -- A replay (Play Again) is another session: an older leave never finishes it (the stale-lobby cron / idle reaper end a
-  -- hostless one). A game that merely STARTED (same sessions_played) is still the session the leave inspected.
-  if v_game.sessions_played is distinct from p_sessions_played then
-    return jsonb_build_object('status', 'settled', 'session_changed', true);
-  end if;
-
-  -- Nobody left to hand it to: end the game, with its reason in the same statement.
-  v_now := clock_timestamp();
+  -- Nobody left to hand it to. The seat is ALREADY GONE here (a retained seat returned above), and a finish recorded now would leave a
+  -- finished room whose host seat (and, for Word Rush, the host's answers) no longer exists: the only other eligible player can
+  -- sit out after the host-alone check said "continue" and before this call. A finish that keeps the seat is end_game_if_host_alone's
+  -- (made BEFORE the delete); this settlement never finishes. It drops the dead nomination and releases the linkage, and the room
+  -- stays live and hostless until the stale-lobby cron / idle reaper end it (the documented fallback for a bare removal with no
+  -- successor; the merge-base route did the same). A replay is another session whose leave settles nothing either way.
   update public.games
-    set status = 'finished',
-        finished_at = v_now,
-        result_reason = 'host_ended',
-        host_user_id = case when v_ours then null else host_user_id end,
-        pending_host_player_id = null,
-        finish_bookkeeping = case
-          when p_track_bookkeeping then jsonb_build_object('finished_at', v_now, 'attempts', 0)
-          else finish_bookkeeping
-        end
-    where id = v_id;
-  return jsonb_build_object(
-    'status', 'finished', 'finished_now', true,
-    'finished_at', v_now, 'result_reason', 'host_ended', 'session_changed', v_changed
-  );
+    set pending_host_player_id = null,
+        host_user_id = case when v_ours then null else host_user_id end
+    where id = v_id
+      and (pending_host_player_id is not null or (v_ours and host_user_id is not null));
+  return jsonb_build_object('status', 'settled', 'no_successor', true, 'session_changed', v_changed);
 end;
 $$;
 

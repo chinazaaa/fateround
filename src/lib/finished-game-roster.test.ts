@@ -230,6 +230,14 @@ const deleteCalls = (() => {
     finishedBranchRemovals: guard
       ? seatRemovalsIn(reachableCalls(file, [guard], ['completePendingFinishedLeave']), file)
       : ['(no guard)'],
+    /**
+     * Seat removals reachable from the code positioned BEFORE the guard (the statements of `removePlayer` above it): written there or in a
+     * same-file helper they call, transitively. A dispatch moved above the guard that goes through a helper
+     * (`finishMahjongDeparture` -> `removeMahjongPlayer`) never shows up in the engine-position check, which reads direct calls only.
+     */
+    preGuardRemovals: guard
+      ? seatRemovalsIn(reachableCalls(file, statements.slice(0, statements.indexOf(guard))), file)
+      : ['(no guard)'],
   }
 })()
 
@@ -306,6 +314,41 @@ describe('removal from a finished game', () => {
     // The positive checks read the calls written in `removePlayer` itself; a helper called from the finished branch that calls an
     // engine removal (or a bare / direct delete) would delete a finished seat and still report it retained.
     expect(deleteCalls.finishedBranchRemovals).toEqual([])
+  })
+
+  it('no seat removal is reachable from code before the guard, directly or through a same-file helper', () => {
+    expect(deleteCalls.preGuardRemovals).toEqual([])
+  })
+
+  it('the pre-guard walk sees a removal reached through a helper that the direct-call position check misses', () => {
+    const f = ts.createSourceFile(
+      'x.ts',
+      `async function finishMahjongDeparture(a) { await removeMahjongPlayer(a) }
+       async function removePlayer(a) {
+         if (isMahjongGame(t)) { return finishMahjongDeparture(a) }
+         if (g.status === 'finished') { return retainedLeaveResponse(a) }
+         await removeChessPlayer(a)
+       }`,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS
+    )
+    const fn = f.statements.find(
+      (st) => ts.isFunctionDeclaration(st) && st.name?.text === 'removePlayer'
+    ) as ts.FunctionDeclaration
+    const sts = fn.body!.statements
+    // (the first `if` is the mahjong dispatch; the guard is the status check)
+    const g = sts.find((st) => ts.isIfStatement(st) && st.getText(f).includes("'finished'")) as ts.IfStatement
+    const before = seatRemovalsIn(reachableCalls(f, sts.slice(0, sts.indexOf(g))), f)
+    expect(before).toEqual(['removeMahjongPlayer'])
+    // The shallow scan of removePlayer's own calls sees only the call AFTER the guard.
+    const own: ts.CallExpression[] = []
+    const visit = (n: ts.Node) => {
+      if (ts.isCallExpression(n)) own.push(n)
+      ts.forEachChild(n, visit)
+    }
+    visit(fn.body!)
+    expect(engineRemovalStarts(own, f).every((at) => at > g.getEnd())).toBe(true)
   })
 
   it('reachableCalls follows same-file helpers transitively and stops at the named exception', () => {

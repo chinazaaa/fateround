@@ -254,10 +254,14 @@ const ROOM_JOIN_MESSAGES: JoinMessages = {
 // then took it for another join. Whether "watch instead" would still work depends on state that can change
 // between this refusal and the viewer retry (host turns viewers off, the game starts or finishes), so it can
 // never be promised: a race loser always gets the plain full error, with no `full: true` watch flag.
+/** The BEFORE INSERT trigger refused the seat because the room's host just ended it (the confirmed closed-session answer). */
+function isClosedSessionRefusal(error: unknown): boolean {
+  return !!(error as { message?: string } | null)?.message?.startsWith('game_finished')
+}
+
 function joinInsertFailure(error: unknown, context: string, messages: JoinMessages) {
   // The BEFORE INSERT trigger also refuses a seat in a game its host just ended: the same answer as the closed-session check.
-  if ((error as { message?: string } | null)?.message?.startsWith('game_finished'))
-    return playerInsertFailure(error as { message?: string })
+  if (isClosedSessionRefusal(error)) return playerInsertFailure(error as { message?: string })
   const rejection = playerJoinRejection(error)
   if (rejection === 'name_taken') return NextResponse.json({ error: messages.nameTaken }, { status: 400 })
   if (rejection === 'lobby_full') return NextResponse.json({ error: messages.full }, { status: 400 })
@@ -1276,6 +1280,10 @@ export async function POST(req: NextRequest) {
       const { error: cleanupError } = await getSupabaseAdmin().from('participants').delete().eq('id', participant.id)
       if (cleanupError) {
         console.error(`players: participant ${participant.id} is orphaned after a refused seat insert`, cleanupError)
+        // A CONFIRMED closed-session refusal stays the answer (the same join against the finished room is a 409 before any participant
+        // exists): the orphan is reported to the operator through the log above, not by turning a known refusal into a retryable 500.
+        if (isClosedSessionRefusal(playerError))
+          return await joinInsertFailure(playerError, 'players', ROOM_JOIN_MESSAGES)
         return NextResponse.json({ error: internalErrorMessage('players', cleanupError) }, { status: 500 })
       }
       return await joinInsertFailure(playerError, 'players', ROOM_JOIN_MESSAGES)
@@ -1499,6 +1507,10 @@ export async function POST(req: NextRequest) {
       const { error: cleanupError } = await getSupabaseAdmin().from('participants').delete().eq('id', participant.id)
       if (cleanupError) {
         console.error(`players: participant ${participant.id} is orphaned after a refused seat insert`, cleanupError)
+        // A CONFIRMED closed-session refusal stays the answer (the same join against the finished room is a 409 before any participant
+        // exists): the orphan is reported to the operator through the log above, not by turning a known refusal into a retryable 500.
+        if (isClosedSessionRefusal(playerError))
+          return await joinInsertFailure(playerError, 'players', ROOM_JOIN_MESSAGES)
         return NextResponse.json({ error: internalErrorMessage('players', cleanupError) }, { status: 500 })
       }
       return await joinInsertFailure(playerError, 'players', ROOM_JOIN_MESSAGES)
@@ -1892,7 +1904,7 @@ type LeaveContext = { handoff: HostHandoff | null; resumeToken?: string | null }
  * `settle_host_leave` (migration 20261204100000) locks the game row and, against the CURRENT row and roster, decides
  * everything that used to be a chain of separate statements: whether the leaver's seat is really gone (a retained
  * finisher keeps it and stays host), a nominee who still exists, a different host, a finished game, the oldest
- * eligible successor, or ending the game when there is none. Nothing about the handoff is written before the removal,
+ * eligible successor (with none, the settlement finishes nothing: the seat is already gone, so a finish now would record a result without its host; the room stays live for the reaper). Nothing about the handoff is written before the removal,
  * so a failed or conflicting leave has nothing to roll back, and there is no interleaving left between "read" and
  * "write" for a start, replay, claim or another leave to land in.
  *
@@ -1921,13 +1933,7 @@ export async function DELETE(req: NextRequest) {
       // Another device continued the retained seat and rotated its token: a repeat with this request's credential cannot work.
       if (seatNow === 'rekeyed') return rekeyedLeaveResponse()
       if (seatNow === 'absent') {
-        // Only Codewords has a team to repair: the board read repairs a team left without a spymaster or operatives
-        // (repairBrokenCodewordsRoster).
-        return NextResponse.json(
-          isCodewordsGame(parseGameType(ctx.handoff.gameType))
-            ? { success: true, left: true, teamRepair: 'pending' }
-            : { success: true, left: true }
-        )
+        return departedResponse(ctx.handoff.gameType, false)
       }
       // A removal that reports only an error (Codewords' bare removal error, a per-game engine's such as Ludo's) may have committed
       // although its response was lost: an unreadable seat is uncertain, not a failure the leaver can repeat.
@@ -1975,10 +1981,19 @@ export async function DELETE(req: NextRequest) {
       }
       return res
     }
+    // The seat is CONFIRMED gone after a removal that only reported a server error (a lost response, or a follow-up step that failed):
+    // the departure happened, so the leaver is told so, with the unsettled handoff marked. An error answer would leave the web Leave
+    // button holding a credential that no longer resolves and not navigating away. (A 4xx is the removal's own refusal: kept below.)
     const original = (await res
       .clone()
       .json()
       .catch(() => ({}))) as Record<string, unknown>
+    if (seatNow === 'absent' && res.status >= 500) {
+      console.error(
+        `players: leave of ${ctx.handoff.playerId} ended with a server error after the seat was deleted; handoff unresolved`
+      )
+      return departedResponse(ctx.handoff.gameType, true, original.error)
+    }
     // The original status and details stay (`removalError` carries the removal's own message); its retry advice goes:
     // the seat may be gone, so the resume token may no longer authenticate a repeat.
     return NextResponse.json(
@@ -2024,14 +2039,24 @@ export async function DELETE(req: NextRequest) {
       { status: 500 }
     )
   }
-  return NextResponse.json(
-    {
-      error:
-        'You left the game, but the outcome of the host handoff could not be confirmed. Repeating the leave may not work.',
-      handoff: 'unresolved',
-    },
-    { status: 500 }
-  )
+  // The seat is confirmed gone (the removal succeeded and the read-back found nothing): the departure is a success, and the handoff is
+  // marked unresolved (the nomination, if any, committed with the delete; the idle reaper is the backstop for the linkage).
+  return departedResponse(ctx.handoff.gameType, true)
+}
+
+/**
+ * The answer for a departure whose seat is confirmed gone. `unresolved` marks a host handoff that could not be settled. Only Codewords has
+ * a team to repair: the board read repairs a team left without a spymaster or operatives (repairBrokenCodewordsRoster), and the
+ * host's repair action is the existing host-token kick path (see `teamRepair` in the DELETE response of a host kick).
+ */
+function departedResponse(gameType: string | null | undefined, unresolved: boolean, removalError?: unknown) {
+  return NextResponse.json({
+    success: true,
+    left: true,
+    ...(removalError ? { removalError } : {}),
+    ...(isCodewordsGame(parseGameType(gameType)) ? { teamRepair: 'pending' } : {}),
+    ...(unresolved ? { handoff: 'unresolved' } : {}),
+  })
 }
 
 /** The seat is still there, but under a newer credential (another device continued it): this request's token cannot repeat the leave. */
