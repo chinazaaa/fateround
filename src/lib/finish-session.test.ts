@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 vi.mock('server-only', () => ({}))
 const recover = vi.hoisted(() => vi.fn())
@@ -23,6 +23,11 @@ const call = (rpcResult: { data?: unknown; error?: unknown }, gameRow?: { data?:
   )
 
 describe('callFinishRpc', () => {
+  // console.error spies must not leak into later tests (their real diagnostics would be swallowed)
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   beforeEach(() => {
     recover.mockReset()
     recover.mockResolvedValue({ state: 'none' })
@@ -135,6 +140,17 @@ describe('callFinishRpc', () => {
     // the failed attempt is logged with the game it belongs to (the marker is retried by the sweep, so this is the only trace)
     expect(logged).toHaveBeenCalledWith('[uno]', expect.stringContaining('finish bookkeeping for game G failed: x'))
     logged.mockRestore()
+  })
+
+  it('a deferral (retry, no error) is logged with the game, and the finish stays a success', async () => {
+    recover.mockResolvedValue({ state: 'retry' })
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(await call({ data: { status: 'finished', games_flipped: true } })).toEqual({ won: true })
+    expect(logged).toHaveBeenCalledWith('[uno]', expect.stringContaining('finish bookkeeping for game G deferred'))
+  })
+
+  it('does not leak a console.error spy out of the missing-RPC test', () => {
+    expect(vi.isMockFunction(console.error)).toBe(false)
   })
 })
 

@@ -3737,9 +3737,12 @@ async function expireUnoTurn(
   // the overdue turn the previous attempt asked to be retried for: the retry must not act on a different turn
   let expectTurn: UnoObservedTurn | undefined
   for (let attempt = 0; attempt < UNO_EXPIRY_MAX_ATTEMPTS; attempt++) {
-    last = await expireUnoTurnOnce(supabase, gameId, expectTurn, attempt > 0)
-    // The original turn identity is kept across attempts (an idle answer in between must not drop it): a later attempt that finds
-    // a REPLACEMENT turn overdue is a conflict, never an expiry of the turn nobody observed.
+    last = await expireUnoTurnOnce(supabase, gameId, expectTurn, attempt > 0, (turn) => {
+      // The FIRST overdue turn any attempt observes is the identity for every later attempt, however that attempt ends (an idle
+      // answer for a not-yet-due replacement included): a later attempt that finds a REPLACEMENT turn overdue is a conflict,
+      // never an expiry of the turn nobody observed. A version-only change keeps the same identity and is still retried.
+      expectTurn ??= turn
+    })
     if (last.retry && last.turn) expectTurn = last.turn
     if (last.retry) {
       last = { skipped: true }
@@ -3795,7 +3798,9 @@ async function expireUnoTurnOnce(
   gameId: string,
   expectTurn?: UnoObservedTurn,
   /** a retry: an earlier attempt of this request already observed a round, so a session that is gone now was reset under it */
-  observedRound = false
+  observedRound = false,
+  /** called with the overdue turn this attempt observed, before it acts on it */
+  onObservedTurn?: (turn: UnoObservedTurn) => void
 ): Promise<UnoExpiryAttempt> {
   const {
     error: loadError,
@@ -3860,6 +3865,12 @@ async function expireUnoTurnOnce(
       new Date(session.turn_deadline_at as string).getTime() !== expectTurn.deadlineMs)
   )
     return { skipped: true }
+
+  onObservedTurn?.({
+    index: session.current_turn_index,
+    phase: session.phase,
+    deadlineMs: new Date(session.turn_deadline_at as string).getTime(),
+  })
 
   const currentId = currentPlayerId(session)
   if (!currentId) return { error: 'No current player' }

@@ -14,6 +14,9 @@ vi.mock('next/server', async (importOriginal) => ({
   },
 }))
 vi.mock('server-only', () => ({}))
+vi.mock('@/lib/trophies/outcome', () => ({
+  resolveWinners: async () => winnerReads[Math.min(winnerCalls++, winnerReads.length - 1)],
+}))
 
 let game: Record<string, unknown> = gameRow({ status: 'active', game_type: 'word_rush' })
 // the games row as read AFTER a lost compare-and-set (the second games select of one request)
@@ -21,7 +24,13 @@ let reread: Record<string, unknown> | null = null
 let gameSelects = 0
 const resultReasonUpdates: unknown[] = []
 const snapshotInserts: unknown[] = []
-let existingSnapshot = false
+// session_numbers that already have a game_snapshots row; the select answers only for the round it filters on (a select
+// with no session_number filter matches any of them, as the database would)
+let existingRounds: number[] = []
+let votes: unknown[] = [{ id: 'v1' }]
+// winner ids as resolved per call (the last entry repeats), and the players table name rows
+let winnerReads: (string[] | null)[] = [null]
+let winnerCalls = 0
 const supabase = makeSupabaseStub({
   games: ({ op, payload }) => {
     if (op === 'update') {
@@ -32,10 +41,14 @@ const supabase = makeSupabaseStub({
     return { data: gameSelects > 1 && reread ? reread : game, error: null }
   },
   rounds: () => ({ data: null, error: null }),
-  votes: () => ({ data: [{ id: 'v1' }], error: null }),
-  game_snapshots: ({ op, payload }) => {
+  votes: () => ({ data: votes, error: null }),
+  players: () => ({ data: [{ id: 'p1', name: 'Ada' }], error: null }),
+  game_snapshots: ({ op, payload, filters }) => {
     if (op === 'insert') snapshotInserts.push(payload)
-    return { data: op === 'select' && existingSnapshot ? [{ id: 's1' }] : null, error: null }
+    const hit =
+      op === 'select' &&
+      existingRounds.some((r) => filters.session_number === undefined || filters.session_number === r)
+    return { data: hit ? [{ id: 's1' }] : null, error: null }
   },
 })
 vi.mock('@/lib/supabase-admin', () => ({ getSupabaseAdmin: () => supabase }))
@@ -59,7 +72,10 @@ beforeEach(() => {
   deferred.length = 0
   resultReasonUpdates.length = 0
   snapshotInserts.length = 0
-  existingSnapshot = false
+  existingRounds = []
+  votes = [{ id: 'v1' }]
+  winnerReads = [null]
+  winnerCalls = 0
   markGameFinished.mockReset()
   markGameFinished.mockResolvedValue({ error: null, won: true })
 })
@@ -138,18 +154,54 @@ describe('POST /api/games/[code]/finish-game — a lost UNO compare-and-set is n
     expect(deferred).toHaveLength(0)
   })
 
-  it('a lost claim on the same finished round still saves the round winner snapshot, keyed by the claimed round, once', async () => {
+  it('a lost claim on the same finished round still saves the round snapshot, keyed by the claimed round, once', async () => {
     game = gameRow({ status: 'active', game_type: 'uno', ...round })
     reread = { status: 'finished', ...round }
     const res = await post()
     expect(res.status).toBe(400)
     expect(snapshotInserts).toHaveLength(1)
     expect((snapshotInserts[0] as { session_number: number }).session_number).toBe(2)
-    // idempotent: a row already present for the round is not duplicated
+    // idempotent: a row already present for THIS round is not duplicated
     gameSelects = 0
-    existingSnapshot = true
+    existingRounds = [2]
     await post()
     expect(snapshotInserts).toHaveLength(1)
+  })
+
+  it("an earlier round's snapshot does not stop this round's snapshot from saving", async () => {
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    reread = { status: 'finished', ...round }
+    existingRounds = [1]
+    await post()
+    expect(snapshotInserts).toHaveLength(1)
+    expect((snapshotInserts[0] as { session_number: number }).session_number).toBe(2)
+  })
+
+  it('recovery saves the winner published after the first read (no votes, so the winner is the only content)', async () => {
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    reread = { status: 'finished', ...round }
+    votes = []
+    winnerReads = [null, ['p1']]
+    const res = await post()
+    expect(res.status).toBe(400)
+    expect(snapshotInserts).toHaveLength(1)
+    expect((snapshotInserts[0] as { snapshot_data: { winnerNames: string[] } }).snapshot_data.winnerNames).toEqual([
+      'Ada',
+    ])
+  })
+
+  it("keeps round A's resolved winner when Play Again wins the reread, and still answers 409", async () => {
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    reread = { status: 'waiting', ...round, sessions_played: 3 }
+    votes = []
+    winnerReads = [['p1']]
+    const res = await post()
+    expect(res.status).toBe(409)
+    expect(snapshotInserts).toHaveLength(1)
+    const saved = snapshotInserts[0] as { session_number: number; snapshot_data: { winnerNames: string[] } }
+    expect(saved.session_number).toBe(2)
+    expect(saved.snapshot_data.winnerNames).toEqual(['Ada'])
+    expect(resultReasonUpdates).toEqual([])
   })
 
   it('writes no history snapshot for a conflict (room moved on)', async () => {

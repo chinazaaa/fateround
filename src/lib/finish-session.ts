@@ -102,6 +102,12 @@ export async function callFinishRpc(
     // marker is retried by the sweep, so the log is the only trace of a failed attempt: name the game in it.
     if (bookkeeping.error)
       internalErrorMessage(context, `finish bookkeeping for game ${gameId} failed: ${bookkeeping.error}`)
+    // a lease-renewal error releases the lease and returns `retry` WITHOUT an error: log that deferral too (the marker stays for the sweep)
+    else if (bookkeeping.state === 'retry')
+      internalErrorMessage(
+        context,
+        `finish bookkeeping for game ${gameId} deferred (lease renewal failed or a step needs a retry); the marker is kept for the sweep`
+      )
   }
   return outcome.status === 'finished' ? { won: true } : { won: false, already: true }
 }

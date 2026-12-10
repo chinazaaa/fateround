@@ -765,6 +765,24 @@ begin
   perform pg_temp.assert_eq('6ar the standalone call is unaffected', v_out->>'status', 'applied');
 end $$;
 
+-- 6ar2. A move cannot write an elimination list that repeats an id ([B, B] would be counted twice by a later finish); distinct and
+-- empty lists stay valid, and a move that does not touch the list is never judged by it.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXE9', 62, false);
+  v_out jsonb;
+begin
+  v_out := public.apply_uno_move('GXE9', v_v,
+    jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(623)::text, pg_temp.pid(623)::text)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6ar2 duplicate knockout ids', v_out->>'reason', 'eliminated_duplicate');
+  perform pg_temp.assert_eq('6ar2 refused: nothing written', (pg_temp.sess('GXE9')).updated_at, v_v);
+  v_out := public.apply_uno_move('GXE9', v_v, jsonb_build_object('eliminated_player_ids', '[]'::jsonb), '[]'::jsonb);
+  perform pg_temp.assert_eq('6ar2 empty list', v_out->>'status', 'applied');
+  v_out := public.apply_uno_move('GXE9', (pg_temp.sess('GXE9')).updated_at,
+    jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(623)::text)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6ar2 one id', v_out->>'status', 'applied');
+end $$;
+
 -- 6as. A move cannot give the turn to a DEPARTED seat (left_player_ids, which a move cannot change) even when that seat still holds
 -- cards (a producer working from a snapshot older than the leave). Judged like the elimination check: when the move changes the turn
 -- or the phase. The standalone call (turn and phase untouched) and a move onto a seat that has not left are unaffected.

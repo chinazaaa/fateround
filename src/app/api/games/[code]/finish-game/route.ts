@@ -131,21 +131,29 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   const lastSession = snapshotCountRes.data?.[0]?.session_number ?? 0
 
   // Resolve winners before the snapshot so per-session winner names survive play-again resets.
-  let winnerNames: string[] = []
-  try {
-    const winnerIds = await resolveWinners(admin, gameId, gameType)
-    if (winnerIds && winnerIds.length > 0) {
-      const { data: nameRows } = await admin.from('players').select('id, name').in('id', winnerIds)
-      if (nameRows) winnerNames = nameRows.map((r) => r.name as string)
+  const resolveWinnerNames = async (): Promise<string[]> => {
+    try {
+      const winnerIds = await resolveWinners(admin, gameId, gameType)
+      if (winnerIds && winnerIds.length > 0) {
+        const { data: nameRows } = await admin.from('players').select('id, name').in('id', winnerIds)
+        if (nameRows) return nameRows.map((r) => r.name as string)
+      }
+    } catch {
+      // Best-effort — don't block game finish
     }
-  } catch {
-    // Best-effort — don't block game finish
+    return []
   }
+  let winnerNames = await resolveWinnerNames()
 
   // A UNO snapshot is keyed by the round generation this request read (`sessions_played`), never by the latest snapshot
   // visible at write time: a delayed insert after Play Again must not collide with the next round's `lastSession + 1`.
   // It is also written idempotently (skipped when this round already has a row), so the CAS winner and a losing host
   // request that sees the round's natural finish cannot add it twice.
+  // ACCEPTED LIMIT: `game_snapshots` has no unique (game_id, session_number) index and this slice adds no schema, so the
+  // idempotence is check-then-insert, not atomic. The only duplicate window is two requests for the SAME round that both
+  // run the existence select before either insert commits (the CAS winner racing a losing request that rereads the finished
+  // round, or two such losers); both then insert and history lists that round twice. A unique index plus ON CONFLICT DO
+  // NOTHING would close it and is left to a separate migration.
   const unoRound = game.sessions_played ?? 1
   const saveSnapshot = async (idempotent = false) => {
     if (snapshotVotes.length === 0 && winnerNames.length === 0) return
@@ -206,10 +214,15 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
       current.session_started_at === game.session_started_at &&
       current.sessions_played === game.sessions_played
     if (sameRound) {
-      // The round's natural finish won the race and writes no snapshot: keep the winner this host request resolved.
+      // The round's natural finish won the race and writes no snapshot. The winner read above may predate its publish
+      // (a null read just before the last-card play committed), so reread it now that the round is confirmed finished.
+      if (winnerNames.length === 0) winnerNames = await resolveWinnerNames()
       await saveSnapshot(true)
       return NextResponse.json({ error: 'Game already ended' }, { status: 400 })
     }
+    // Play Again (or a later round) won the reread. A winner this request already resolved is round A's published result and
+    // Play Again clears A's UNO session, so persist it under A's round key before answering; round B's row is untouched.
+    if (winnerNames.length > 0) await saveSnapshot(true)
     return NextResponse.json({ error: 'Game state changed, please refresh' }, { status: 409 })
   }
 

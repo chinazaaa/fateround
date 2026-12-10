@@ -857,19 +857,32 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       const mvOrder = (mvPatch.turn_order ?? sess.turn_order) as string[]
       const mvSeat = mvOrder[Number(mvPatch.current_turn_index ?? sess.current_turn_index)]
       const mvSeatWrite = mvWrites.find((w) => w.player_id === mvSeat && 'cards' in w)
-      if (
+      // A CARDS write lands only on a seat that can still hold cards: not a departed seat and a hand row that exists (both judged
+      // before any mutation, like the SQL; a stats-only write is exempt)
+      for (const w of mvWrites) {
+        if (!('cards' in w)) continue
+        if (((sess.left_player_ids ?? []) as string[]).includes(w.player_id as string))
+          return invalid('hand_write_departed')
+        const target = (tables.uno_player_hands ?? []).find(
+          (r) => r.game_id === args.p_game_id && r.player_id === w.player_id
+        )
+        if (!target) return invalid('hand_write_missing')
+      }
+      const turnOrPhaseMoved =
         (mvPatch.current_turn_index !== undefined && mvPatch.current_turn_index !== sess.current_turn_index) ||
-        (mvPatch.phase !== undefined && mvPatch.phase !== sess.phase) ||
-        mvSeatWrite
-      ) {
+        (mvPatch.phase !== undefined && mvPatch.phase !== sess.phase)
+      if (turnOrPhaseMoved || mvSeatWrite) {
         const stored = (tables.uno_player_hands ?? []).find(
           (r) => r.game_id === args.p_game_id && r.player_id === mvSeat
         )
         const cards = (mvSeatWrite ? mvSeatWrite.cards : stored?.cards) as unknown[] | undefined
         if (!cards || cards.length === 0) return invalid('turn_seat_without_hand')
-        const out = (mvPatch.eliminated_player_ids ?? sess.eliminated_player_ids ?? []) as string[]
-        if (out.includes(mvSeat)) return invalid('turn_seat_eliminated')
       }
+      // the RESULTING elimination list is judged separately from the hand check: when the turn, the phase or the list changes, the
+      // seat on turn must not be in it (a stats-only move that changes none of the three stays valid)
+      const mvOut = (mvPatch.eliminated_player_ids ?? sess.eliminated_player_ids ?? []) as string[]
+      const listChanged = JSON.stringify(mvOut) !== JSON.stringify(sess.eliminated_player_ids ?? [])
+      if ((turnOrPhaseMoved || listChanged) && mvOut.includes(mvSeat)) return invalid('turn_seat_eliminated')
       // a handoff (turn index or phase change) to a DEPARTED seat is `invalid/turn_seat_departed`, checked before any mutation; a
       // stats-only call that keeps turn and phase is exempt
       if (
@@ -1430,5 +1443,76 @@ describe('unoTeamModeEnabled (the one effective Team-Up rule)', () => {
     expect(unoTeamModeEnabled({ uno_team_mode: true, uno_mode: 'no_mercy' })).toBe(false)
     expect(unoTeamModeEnabled({ uno_team_mode: false, uno_mode: 'classic' })).toBe(false)
     expect(unoTeamModeEnabled(null)).toBe(false)
+  })
+})
+
+// The in-memory apply_uno_move above must refuse what the SQL refuses, BEFORE mutating: otherwise a producer test passes against a
+// payload the database rejects.
+describe('in-memory apply_uno_move: rejections leave the session version and hands untouched', () => {
+  const world = () => {
+    const sess: Row = {
+      game_id: 'G',
+      turn_order: ['A', 'B', 'C'],
+      current_turn_index: 0,
+      phase: 'playing',
+      eliminated_player_ids: [],
+      left_player_ids: [],
+      updated_at: 'v1',
+    }
+    const hands: Row[] = ['A', 'B', 'C'].map((id) => ({
+      game_id: 'G',
+      player_id: id,
+      cards: [{ id: `${id}1` }],
+      stats: {},
+    }))
+    const db = makeSupabase({ uno_sessions: [sess], uno_player_hands: hands, games: [{ id: 'G', status: 'active' }] })
+    const move = (patch: Row, writes: Row[] = []) =>
+      db.rpc('apply_uno_move', {
+        p_game_id: 'G',
+        p_expected_updated_at: 'v1',
+        p_session_patch: patch,
+        p_hand_writes: writes,
+      })
+    return { sess, hands, move }
+  }
+  const untouched = (w: ReturnType<typeof world>) => {
+    expect(w.sess.updated_at).toBe('v1')
+    expect(w.hands.map((h) => h.cards)).toEqual([[{ id: 'A1' }], [{ id: 'B1' }], [{ id: 'C1' }]])
+  }
+
+  it('an elimination list that eliminates the seat the turn stays on is refused, with no hand write', async () => {
+    const w = world()
+    const r = await w.move({ eliminated_player_ids: ['A'] })
+    expect(r.data).toEqual({ status: 'invalid', reason: 'turn_seat_eliminated' })
+    untouched(w)
+  })
+
+  it('a stats-only move that changes no turn, phase or list is still applied', async () => {
+    const w = world()
+    const r = await w.move({ status_message: 'x' }, [{ player_id: 'A', stats: { n: 1 } }])
+    expect(r.data).toEqual({ status: 'applied' })
+  })
+
+  it('a cards write to a missing hand is refused before the board patch applies', async () => {
+    const w = world()
+    const r = await w.move({ current_turn_index: 1 }, [{ player_id: 'Z', cards: [{ id: 'z' }] }])
+    expect(r.data).toEqual({ status: 'invalid', reason: 'hand_write_missing' })
+    untouched(w)
+    expect(w.sess.current_turn_index).toBe(0)
+  })
+
+  it('a cards write to a departed seat whose hand row still exists is refused', async () => {
+    const w = world()
+    w.sess.left_player_ids = ['C']
+    const r = await w.move({ status_message: 'x' }, [{ player_id: 'C', cards: [{ id: 'c9' }] }])
+    expect(r.data).toEqual({ status: 'invalid', reason: 'hand_write_departed' })
+    untouched(w)
+  })
+
+  it('a stats-only write to a departed seat is exempt', async () => {
+    const w = world()
+    w.sess.left_player_ids = ['C']
+    const r = await w.move({ status_message: 'x' }, [{ player_id: 'C', stats: { n: 1 } }])
+    expect(r.data).toEqual({ status: 'applied' })
   })
 })

@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, vi, afterEach } from 'vitest'
 import { HOST_TOKEN, codeParams, jsonRequest, makeSupabaseStub } from '@/test-support/host-auth'
 
 vi.mock('server-only', () => ({}))
@@ -34,6 +34,9 @@ beforeEach(() => {
   resolveH2H.mockReset()
   resolveKnockout.mockReset()
   vi.spyOn(console, 'error').mockImplementation(() => {})
+})
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 describe('POST /api/tournaments/[code]/rounds/start: reconciling finished rooms', () => {

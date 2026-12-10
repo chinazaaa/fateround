@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   incrementTournamentPointsBatch,
@@ -86,6 +86,10 @@ describe('resolveKnockoutGroupRoom: a failed score read is a thrown failure (the
     } as unknown as SupabaseClient
     return { client, writes }
   }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
 
   it.each(['players', 'scrabble_player_state', 'tournament_players'] as const)(
     'throws when the %s query fails, and commits nothing',

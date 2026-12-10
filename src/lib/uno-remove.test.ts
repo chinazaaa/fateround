@@ -162,7 +162,9 @@ describe('removeUnoPlayer: a leaver holding the pending Wild Draw Four', () => {
     })
     await removeUnoPlayer(m.supabase, 'G1', 'Z', 'Zola')
     expect(m.sessionUpdates[0]!.wd4_player_id).toBeNull()
-    // the clear is COMPLETE before the delete starts (a delete first would take the session lock under the games lock)
+    // Lock order protected: the session update must complete BEFORE the players delete starts. Otherwise the delete's
+    // ON DELETE SET NULL locks uno_sessions first and the player activity trigger then touches games, the reverse of
+    // apply_uno_move's games -> session order (a deadlock window).
     expect(m.events.indexOf('players-delete-start')).toBeGreaterThan(m.events.indexOf('session-update-done'))
     expect(m.events.indexOf('session-update-done')).toBeGreaterThanOrEqual(0)
   })

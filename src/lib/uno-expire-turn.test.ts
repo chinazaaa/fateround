@@ -224,6 +224,25 @@ describe('processUnoExpireTurn: a deadline-preserving UNO call must not strand a
     expect(rpcs).toEqual([])
   })
 
+  it('keeps the ORIGINAL turn identity when the first attempt ends idle (no version-only retry in between): a replacement that is overdue by the reread is a conflict, never played', async () => {
+    // attempt 1: A overdue (read 0); the delegated action reloads B (not due until 2s, read 1) and the answer-time checks (reads 2-5)
+    // find B not due -> idle; the clock passes B's deadline at read 5 (the outer loop's last reread), so attempt 2 reads B overdue
+    const B = () => session({ updated_at: 'v2', current_turn_index: 1, turn_deadline_at: iso(2000) })
+    const both = [
+      { player_id: 'p1', cards: [{ id: 'c1', kind: 'number', color: 'red', value: 1 }] },
+      { player_id: 'p2', cards: [{ id: 'c2', kind: 'number', color: 'red', value: 2 }] },
+    ]
+    const { client, rpcs } = makeCounting({
+      hands: both,
+      sessionAt: (i) => {
+        if (i === 5) vi.setSystemTime(new Date(NOW.getTime() + 3000))
+        return i === 0 ? session({}) : B()
+      },
+    })
+    expect(await processUnoExpireTurn(client, 'G')).toEqual({ skipped: true, conflict: true })
+    expect(rpcs).toEqual([])
+  })
+
   it('stays a conflict once the attempts are exhausted (bounded, never a loop)', async () => {
     const { client, rpcs, sessionReads } = makeCounting({ sessionAt: bumped })
     expect(await processUnoExpireTurn(client, 'G')).toEqual({ skipped: true, conflict: true })

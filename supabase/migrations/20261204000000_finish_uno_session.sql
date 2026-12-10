@@ -588,6 +588,14 @@ begin
   if v_next.left_player_ids is distinct from v_session.left_player_ids then
     return jsonb_build_object('status', 'invalid', 'reason', 'departures_changed');
   end if;
+  -- A knockout is recorded once: a list this move WRITES must not repeat an id (a later last-card finish counts every entry, so
+  -- [B, B] would award two knockouts for one). Judged only when the list changed, so a stored list is never what rejects an
+  -- unrelated move (no round can be stranded by an old row); empty and distinct lists are valid.
+  if v_next.eliminated_player_ids is distinct from v_session.eliminated_player_ids
+     and (select count(distinct x) from unnest(v_next.eliminated_player_ids) x)
+         <> coalesce(cardinality(v_next.eliminated_player_ids), 0) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'eliminated_duplicate');
+  end if;
 
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no

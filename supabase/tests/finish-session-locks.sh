@@ -413,6 +413,8 @@ insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLB$S', 
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLB$S', '$P3', '[{"id":"a"}]', 0), ('FINLB$S', '$P4', '[{"id":"b"}]', 1);
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLB$S'")
+# the version read above is unfenced (see case A): re-verify the reservation before any worker uses it
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
 start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) update public.games set sessions_played = 2, session_started_at = '2026-02-01T00:00:00Z' where id = 'FINLB$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
@@ -450,6 +452,8 @@ insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLC$S', 
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLC$S', '$P5', '[{"id":"a"}]', 0), ('FINLC$S', '$P6', '[{"id":"b"}]', 1);
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLC$S'")
+# the version read above is unfenced (see case A): re-verify the reservation before any worker uses it
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
 CALL_F="select public.finish_uno_session('FINLC$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P5\",\"cards\":[]}]'::jsonb, '{\"winner_id\":\"$P5\",\"points\":30}'::jsonb)->>'status'"
 CALL_W="select public.finish_uno_session('FINLC$S', '$VER'::timestamptz - interval '1 second', '{\"status_message\":\"late\"}'::jsonb, '[{\"player_id\":\"$P5\",\"cards\":[{\"id\":\"zz\"}]}]'::jsonb, '{\"winner_id\":\"$P6\",\"points\":999}'::jsonb)->>'status'"
 start_gate
@@ -485,6 +489,8 @@ insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLD$S', 
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLD$S', '$P7', '[{"id":"a"}]', 0), ('FINLD$S', '$P8', '[{"id":"x"}]', 1);
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLD$S'")
+# the version read above is unfenced (see case A): re-verify the reservation before any worker uses it
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
 CALL_D="select public.finish_uno_session('FINLD$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P7\",\"cards\":[]}]'::jsonb, null, null, null)->>'status'"
 start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_D" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
@@ -520,6 +526,8 @@ insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLE$S', 
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLE$S', '$P9', '[{"id":"a"}]', 0), ('FINLE$S', '$P10', '[{"id":"x"}]', 1);
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLE$S'")
+# the version read above is unfenced (see case A): re-verify the reservation before any worker uses it
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
 CALL_E="select public.apply_uno_move('FINLE$S', '$VER', '{\"status_message\":\"moved\"}'::jsonb, '[{\"player_id\":\"$P9\",\"cards\":[{\"id\":\"a\"},{\"id\":\"drawn\"}]}]'::jsonb)->>'status'"
 start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_E" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
@@ -553,6 +561,8 @@ insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLF$S', 
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLF$S', '$P11', '[{"id":"a"}]', 0), ('FINLF$S', '$P12', '[{"id":"x"}]', 1);
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLF$S'")
+# the version read above is unfenced (see case A): re-verify the reservation before any worker uses it
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
 CALL_F1="select public.apply_uno_move('FINLF$S', '$VER', '{\"status_message\":\"first\"}'::jsonb, '[{\"player_id\":\"$P11\",\"cards\":[{\"id\":\"first\"}]}]'::jsonb)->>'status'"
 start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "$CALL_F1" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
@@ -586,6 +596,8 @@ insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLG$S', 
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLG$S', '$P13', '[{"id":"a"}]', 0), ('FINLG$S', '$P14', '[{"id":"x"}]', 1);
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLG$S'")
+# the version read above is unfenced (see case A): re-verify the reservation before any worker uses it
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
 start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) update public.games set status = 'finished', finished_at = now() where id = 'FINLG$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
@@ -614,6 +626,8 @@ insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLH$S', 
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLH$S', '$P15', '[{"id":"a"}]', 0), ('FINLH$S', '$P16', '[{"id":"x"}]', 1);
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLH$S'")
+# the version read above is unfenced (see case A): re-verify the reservation before any worker uses it
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
 start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) update public.uno_sessions set status_message = 'other writer' where game_id = 'FINLH$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
@@ -646,6 +660,8 @@ insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLI$S', 
 insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLI$S', '$P26', '[{"id":"a"}]', 0), ('FINLI$S', '$P27', '[{"id":"x"}]', 1);
 SQL
 VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLI$S'")
+# the version read above is unfenced (see case A): re-verify the reservation before any worker uses it
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
 start_gate
 PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) delete from public.uno_player_hands where game_id = 'FINLI$S' and player_id = '$P27'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
 W1=$!
