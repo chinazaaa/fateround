@@ -45,8 +45,8 @@ begin
   -- the previous owner's late release no longer clears the new owner's claim
   perform public.release_game_start('GSC01', t2);
   reset role;
-  if (select claim_token from public.game_start_claims where game_id = 'GSC01') <> t3 then
-    raise exception 'FAIL a stale owner released the new owner''s claim';
+  if (select claim_token from public.game_start_claims where game_id = 'GSC01') is distinct from t3 then
+    raise exception 'FAIL the replacement claim is missing or not the new owner''s (a stale release cleared it or takeover kept the old token)';
   end if;
 
   -- privileges: anon/authenticated can neither run the functions nor touch the table
