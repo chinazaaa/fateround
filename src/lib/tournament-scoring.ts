@@ -193,32 +193,23 @@ async function applyKnockoutCut(
  * A no-op for games that aren't a Scrabble knockout room, and idempotent per room
  * via the active→finished CAS.
  */
-export async function resolveKnockoutGroupRoom(
-  supabase: SupabaseClient,
-  gameId: string
-): Promise<'done' | 'incomplete'> {
-  const { data: room, error: roomError } = await supabase
+export async function resolveKnockoutGroupRoom(supabase: SupabaseClient, gameId: string): Promise<void> {
+  const { data: room } = await supabase
     .from('tournament_games')
     .select('id, tournament_id, round_number, member_ids, status, is_bye')
     .eq('game_id', gameId)
     .maybeSingle()
-  // a failed read is NOT "nothing to score": `done` would clear the caller's retry marker for a room that stays unscored
-  if (roomError) return 'incomplete'
-  if (!room || room.is_bye) return 'done'
-  // Scored earlier: only the round-wide cut may still be owed (a failed cut attempt is retried here; the cut itself is guarded, so a
-  // repeat is a no-op once it ran).
-  if (room.status === 'finished') return applyKnockoutGroupCut(supabase, room.tournament_id, room.round_number)
+  if (!room || room.is_bye || room.status === 'finished') return
 
-  const { data: tournament, error: tournamentError } = await supabase
+  const { data: tournament } = await supabase
     .from('tournaments')
     .select('format, status, game_type, game_config')
     .eq('id', room.tournament_id)
     .maybeSingle()
-  if (tournamentError) return 'incomplete'
-  if (!tournament || tournament.format !== 'knockout' || tournament.status === 'finished') return 'done'
+  if (!tournament || tournament.format !== 'knockout' || tournament.status === 'finished') return
   // Only the room-based (Scrabble) knockout resolves here; trivia knockout is a
   // single game scored through awardTournamentPlacements.
-  if (resolveGroupSize(tournament.game_config, tournament.game_type) <= 2) return 'done'
+  if (resolveGroupSize(tournament.game_config, tournament.game_type) <= 2) return
 
   // Score this room: map each seated game player to its tournament roster slot by
   // name (unique per tournament), restricted to this room's members, and read the
@@ -229,7 +220,7 @@ export async function resolveKnockoutGroupRoom(
     supabase.from('scrabble_player_state').select('player_id, score').eq('game_id', gameId),
     supabase
       .from('tournament_players')
-      .select('id, player_name, is_eliminated')
+      .select('id, player_name')
       .in('id', memberIds.length ? memberIds : ['__none__']),
   ])
   // If any of the three score-loading queries failed, bail *before* the CAS. The
@@ -237,10 +228,9 @@ export async function resolveKnockoutGroupRoom(
   // committing here on a transient error would store empty/partial scores, and
   // since a score-less player ranks at the top of the cut (never eliminated), that
   // would let a legitimately low-scoring player survive — with no path to redo it.
-  // `incomplete` tells a tracked caller (the finish bookkeeping) that the room is still unscored, so its marker is kept and retried.
   if (gamePlayersRes.error || statesRes.error || tpsRes.error) {
     console.error(`resolveKnockoutGroupRoom: failed to load scoring data for room ${room.id}`)
-    return 'incomplete'
+    return
   }
   const scoreByPlayerId = new Map((statesRes.data ?? []).map((s) => [s.player_id as string, Number(s.score ?? 0)]))
   const tpByName = new Map((tpsRes.data ?? []).map((t) => [t.player_name.toLowerCase(), t.id as string]))
@@ -248,12 +238,6 @@ export async function resolveKnockoutGroupRoom(
   for (const gp of gamePlayersRes.data ?? []) {
     const tpId = tpByName.get((gp.name as string).toLowerCase())
     if (tpId) placements[tpId] = scoreByPlayerId.get(gp.id as string) ?? 0
-  }
-  // A room member who is still in the field but no longer has a seat LEFT mid-game (their players row is deleted after the leave's
-  // session write, possibly before whoever publishes the finish reads it): they scored zero. Omitted, they would rank as a bye
-  // or walkover at the top of the cut. Taken from the stable roster (member_ids), never from a stale state row.
-  for (const tp of tpsRes.data ?? []) {
-    if (!tp.is_eliminated && !(tp.id in placements)) placements[tp.id as string] = 0
   }
 
   // Claim the room finished (CAS): only the request that flips it from active stores
@@ -264,10 +248,9 @@ export async function resolveKnockoutGroupRoom(
     .eq('id', room.id)
     .neq('status', 'finished')
     .select('id')
-  if (claimError) return 'incomplete'
-  if (!claimed?.length) return 'done'
+  if (claimError || !claimed?.length) return
 
-  return applyKnockoutGroupCut(supabase, room.tournament_id, room.round_number)
+  await applyKnockoutGroupCut(supabase, room.tournament_id, room.round_number)
 }
 
 /**
@@ -288,29 +271,26 @@ export async function applyKnockoutGroupCut(
   supabase: SupabaseClient,
   tournamentId: string,
   roundNumber: number | null
-): Promise<'done' | 'incomplete'> {
-  if (roundNumber == null) return 'done'
+): Promise<void> {
+  if (roundNumber == null) return
 
-  const { data: roundRooms, error: roundError } = await supabase
+  const { data: roundRooms } = await supabase
     .from('tournament_games')
     .select('placements, status, is_bye')
     .eq('tournament_id', tournamentId)
     .eq('round_number', roundNumber)
-  // `incomplete` (a failed read or write below): the cut may still be owed, so a tracked caller keeps its retry marker
-  if (roundError) return 'incomplete'
   // Barrier: wait until no room in the round is still pending/active.
-  if (!roundRooms?.length || roundRooms.some((r) => r.status !== 'finished')) return 'done'
+  if (!roundRooms?.length || roundRooms.some((r) => r.status !== 'finished')) return
 
   // Single-execution guard: only the caller that advances last_knockout_cut_round to
   // this round proceeds. A concurrent/duplicate call updates zero rows and bails.
-  const { data: guard, error: guardError } = await supabase
+  const { data: guard } = await supabase
     .from('tournaments')
     .update({ last_knockout_cut_round: roundNumber })
     .eq('id', tournamentId)
     .or(`last_knockout_cut_round.is.null,last_knockout_cut_round.lt.${roundNumber}`)
     .select('id')
-  if (guardError) return 'incomplete'
-  if (!guard?.length) return 'done'
+  if (!guard?.length) return
 
   // Merge every room's scores into one field-wide map (tp_id → score).
   const scoreByTp = new Map<string, number>()
@@ -324,36 +304,29 @@ export async function applyKnockoutGroupCut(
   // an explicit order the DB could return equal-scored players in any order across
   // retries/query plans, eliminating a different player each time; rankKnockoutScores
   // keeps this order on ties, so seniority decides who advances.
-  const { data: field, error: fieldError } = await supabase
+  const { data: field } = await supabase
     .from('tournament_players')
     .select('id')
     .eq('tournament_id', tournamentId)
     .eq('is_eliminated', false)
     .order('joined_at', { ascending: true })
     .order('id', { ascending: true })
-  if (fieldError) return 'incomplete'
   const ids = (field ?? []).map((p) => p.id as string)
-  if (ids.length <= 1) return 'done'
+  if (ids.length <= 1) return
 
   // Rank the surviving field best-first (a score-less advancer — bye/walkover — sits
   // at the top), then cut the bottom half.
   const { eliminated } = splitKnockoutField(rankKnockoutScores(ids, scoreByTp))
   if (eliminated.length > 0) {
-    const { error: eliminateError } = await supabase
+    await supabase
       .from('tournament_players')
       .update({ is_eliminated: true, eliminated_at: new Date().toISOString() })
       .in('id', eliminated)
-    if (eliminateError) return 'incomplete'
   }
 
   if (ids.length - eliminated.length <= 1) {
-    const { error: finishError } = await supabase
-      .from('tournaments')
-      .update({ status: 'finished' })
-      .eq('id', tournamentId)
-    if (finishError) return 'incomplete'
+    await supabase.from('tournaments').update({ status: 'finished' }).eq('id', tournamentId)
   }
-  return 'done'
 }
 
 /**

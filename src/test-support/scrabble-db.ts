@@ -29,9 +29,28 @@ const FORBIDDEN_PATCH_KEYS = [
 // one tile symbol: a single visible character (a letter of any edition, or '?')
 const isTile = (t: unknown) => typeof t === 'string' && /^\S$/u.test(t)
 
+const isInt4 = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= -2147483648 && v <= 2147483647
+
+// mirrors scrabble_last_move_ok: {player_id: string, kind: play|exchange|pass, words: string[], score: int4, tiles: [{row, col}: int4]}
+function lastMoveOk(m: unknown): boolean {
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return false
+  const x = m as Row
+  return (
+    typeof x.player_id === 'string' &&
+    (x.kind === 'play' || x.kind === 'exchange' || x.kind === 'pass') &&
+    Array.isArray(x.words) &&
+    x.words.every((w) => typeof w === 'string') &&
+    isInt4(x.score) &&
+    Array.isArray(x.tiles) &&
+    x.tiles.every((t) => !!t && typeof t === 'object' && isInt4((t as Row).row) && isInt4((t as Row).col))
+  )
+}
+
 // mirrors scrabble_patch_shapes_ok: the bag holds tile symbols; a board is the full 15 x 15 grid whose cells are null or a tile object
 // with a string letter and a boolean isBlank
 function shapeProblem(patch: Row): boolean {
+  // `last_move`: omitted and an explicit null are valid; an object carries every field the clients read (scrabble_last_move_ok)
+  if ('last_move' in patch && patch.last_move !== null && !lastMoveOk(patch.last_move)) return true
   if ('bag' in patch && !(Array.isArray(patch.bag) && (patch.bag as unknown[]).every(isTile))) return true
   if ('board' in patch) {
     const board = patch.board
@@ -111,7 +130,6 @@ export function makeScrabbleDb(init: {
 
   // mirrors scrabble_state_write_malformed: only known keys, and the right type for each field (a 32-bit integer score, a rack of
   // tile strings, a nullable integer clock, a boolean flag, an object of stats)
-  const isInt4 = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= -2147483648 && v <= 2147483647
   function stateWriteMalformed(w: Row): boolean {
     if (
       Object.keys(w).some(

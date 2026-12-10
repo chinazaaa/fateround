@@ -798,18 +798,32 @@ describe('the in-memory database answers like the real functions', () => {
       ['a ragged row', { board: [fullBoard()[0].slice(1), ...fullBoard().slice(1)] }],
       ['a cell that is not a tile object', { board: fullBoard('A') }],
       ['a tile without a boolean isBlank', { board: fullBoard({ letter: 'A', isBlank: 'false' }) }],
-      ['an empty bag entry', { bag: ['X', ''] }],
-      ['a multi-character bag entry', { bag: ['XY'] }],
-      ['a clock mode change', { clock_mode: 'chess' }],
+      // five entries like the fixture's bag: the count is unchanged, so only the shape guard (not tile conservation) can reject these
+      ['an empty bag entry', { bag: ['X', 'Y', 'Z', 'Q', ''] }],
+      ['a multi-character bag entry', { bag: ['X', 'Y', 'Z', 'Q', 'XY'] }],
+      ['a last_move without tiles', { last_move: { player_id: 'A', kind: 'play', words: ['AB'], score: 3 } }],
+      [
+        'a last_move with a mistyped kind',
+        { last_move: { player_id: 'A', kind: 'x', words: [], score: 3, tiles: [] } },
+      ],
     ] as [string, Row][])('%s', async (_name, patch) => {
       const a = setup()
-      expect((await finishCall(a, [], patch)).data).toMatchObject({ status: 'invalid' })
+      expect((await finishCall(a, [], patch)).data).toMatchObject({ status: 'invalid', reason: 'json_shape' })
       expect(a.game.status).toBe('active')
       expect(a.session.phase).toBe('playing')
       const b = setup()
       const before = JSON.stringify([b.session, b.states])
-      expect((await move(b, patch)).data).toMatchObject({ status: 'invalid' })
+      expect((await move(b, patch)).data).toMatchObject({ status: 'invalid', reason: 'json_shape' })
       expect(JSON.stringify([b.session, b.states])).toBe(before)
+    })
+
+    it('a clock mode change is a protected column, not a shape problem', async () => {
+      const db = setup()
+      expect((await finishCall(db, [], { clock_mode: 'chess' })).data).toMatchObject({
+        status: 'invalid',
+        reason: 'patch_column: clock_mode',
+      })
+      expect((await move(db, { clock_mode: 'chess' })).data).toMatchObject({ status: 'invalid' })
     })
 
     it('an omitted board, a valid 15 x 15 board and a blank (?) bag entry are accepted', async () => {

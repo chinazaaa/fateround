@@ -38,6 +38,10 @@
 --
 -- Execute is revoked from public / anon / authenticated and granted to service_role only. NULL arguments for the required
 -- parameters raise. Additive: new functions and a version trigger only, nothing existing is altered.
+--
+-- DEPLOY: this file contains `revoke execute` statements (on the NEW functions only; no column is revoked, so no installed mobile
+-- build loses anything it reads, and none calls these functions). The CI revoke guard matches any `revoke`, so the environment's
+-- MOBILE_ROLLOUT_ACK must list 20261204200000 before this migration is applied.
 
 -- A JSON number is a usable integer column value only when it is integer syntax AND fits the signed 32-bit range of the database
 -- type it is written to (a nine-digit text check wrongly rejects 1000000000, which fits).

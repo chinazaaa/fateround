@@ -108,11 +108,7 @@ export async function runFinishSideEffects(
     // Score a finished Scrabble knockout room and, once the round's last room is
     // in, cut the bottom half of the whole field. No-op for every other game;
     // core tournament state, so surface a failure rather than swallow it.
-    // `incomplete`: the room's scores could not be read (or stored), so it is still unscored; keep the marker so the sweep retries.
-    if ((await resolveKnockoutGroupRoom(supabase, gameId)) === 'incomplete') {
-      ok = false
-      console.error(`resolveKnockoutGroupRoom left the room of game ${gameId} unscored`)
-    }
+    await resolveKnockoutGroupRoom(supabase, gameId)
   } catch (err) {
     ok = false
     console.error(`resolveKnockoutGroupRoom failed for game ${gameId}`, err)

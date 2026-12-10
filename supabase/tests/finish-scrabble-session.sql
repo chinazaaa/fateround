@@ -664,6 +664,7 @@ begin
     'public.finish_scrabble_session(text, timestamptz, jsonb, jsonb, jsonb)',
     'public.apply_scrabble_move(text, timestamptz, jsonb, jsonb, boolean)',
     'public.scrabble_is_int4(text)',
+    'public.scrabble_is_tile(text)',
     'public.scrabble_last_move_ok(jsonb)',
     'public.scrabble_patch_nulls_required_column(jsonb)',
     'public.scrabble_patch_shapes_ok(jsonb)',

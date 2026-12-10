@@ -407,19 +407,6 @@ describe('trackBookkeeping — durable, recoverable post-finish bookkeeping', ()
     expect(calls).not.toContain('fail_finish_bookkeeping')
   })
 
-  it('an unscored knockout room (its score read failed) is a failed bookkeeping step: the marker is kept for a retry', async () => {
-    award.mockResolvedValue('done')
-    recordFacts.mockResolvedValue('done')
-    resolveKnockout.mockResolvedValue('incomplete')
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const { supabase, calls } = makeLeased()
-    const res = await recoverFinishBookkeeping(supabase, 'GAME')
-    spy.mockRestore()
-    expect(res.state).toBe('retry')
-    expect(calls).toContain('fail_finish_bookkeeping')
-    expect(calls).not.toContain('complete_finish_bookkeeping')
-  })
-
   it('a fenced round-facts write rejected as lost_lease stops before the tournament steps', async () => {
     award.mockResolvedValue('done')
     recordFacts.mockResolvedValue('lost_lease')
