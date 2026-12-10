@@ -22,7 +22,7 @@
 --     points (added in SQL, only while scoring is on and no series winner exists), the spectator flags, and the games-row flip (status
 --     finished, finished_at, and the durable finish_bookkeeping marker owed by exactly this finish) -> `finished`.
 --   * a malformed payload (non-object patch, unknown / protected column, a changed departure list, a hand / series / spectator entry that
---     is null, mistyped, duplicated or not part of THIS game) -> `invalid` with a `reason`, nothing written.
+--     is null, mistyped, duplicated or not part of THIS game; a stats-only hand entry for a hand that is already gone is not an error) -> `invalid` with a `reason`, nothing written.
 -- jsonb outcome: { status: finished | already_finished | lost | invalid, games_flipped: bool, finished_at?, reason? }
 --
 -- Execute is revoked from public / anon / authenticated and granted to service_role only (the API routes call it with the service
@@ -280,9 +280,11 @@ begin
        or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
        or (v_elem ? 'cards' and public.uno_cards_malformed(v_elem->'cards'))
        or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object')
-       or not exists (
+       -- only a CARDS write needs its hand row to exist (locked and re-counted below): a stats-only credit (e.g. a Colour Roulette
+       -- caster's) whose hand a concurrent leave already deleted updates zero rows, as it did before this RPC, and must not block a terminal reveal
+       or (v_elem ? 'cards' and not exists (
          select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = (v_elem->>'player_id')::uuid
-       ) then
+       )) then
       return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
     end if;
   end loop;
@@ -632,10 +634,15 @@ begin
      <> (select count(*) from jsonb_array_elements(p_hand_writes) e where e ? 'cards') then
     return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_missing');
   end if;
+  -- Every spectator target is a player of THIS game (a NULL element matches no player, so it is rejected by the same test), as
+  -- finish_uno_session judges it: an id from another game would update zero rows and the move would still be reported `applied`.
   if p_spectator_ids is not null
      and (array_ndims(p_spectator_ids) > 1
           or (select count(distinct sid) from unnest(p_spectator_ids) sid) <> cardinality(p_spectator_ids)
-          or exists (select 1 from unnest(p_spectator_ids) sid where sid is null)) then
+          or exists (
+            select 1 from unnest(p_spectator_ids) sid
+            where not exists (select 1 from public.players p where p.id = sid and p.game_id = v_id)
+          )) then
     return jsonb_build_object('status', 'invalid', 'reason', 'spectators');
   end if;
 

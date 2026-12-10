@@ -848,6 +848,12 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       // `finished` is reserved for finish_uno_session: a move that publishes it is `invalid/phase_finished` (as in the SQL)
       if (mvPatch.phase === 'finished') return invalid('phase_finished')
       if (new Set(mvWrites.map((w) => w.player_id)).size !== mvWrites.length) return invalid('hand_write_duplicate')
+      // a move never changes the rotation: a supplied, different turn_order is `invalid/rotation_changed` (omitted or unchanged is fine)
+      if (
+        'turn_order' in mvPatch &&
+        JSON.stringify(mvPatch.turn_order ?? null) !== JSON.stringify(sess.turn_order ?? null)
+      )
+        return invalid('rotation_changed')
       const mvOrder = (mvPatch.turn_order ?? sess.turn_order) as string[]
       const mvSeat = mvOrder[Number(mvPatch.current_turn_index ?? sess.current_turn_index)]
       const mvSeatWrite = mvWrites.find((w) => w.player_id === mvSeat && 'cards' in w)
@@ -1173,6 +1179,34 @@ describe('High Stakes stacking (server flow)', () => {
 // Every card is in exactly one place (a hand, the draw pile, the discard pile or the top of the discard). Skip / Reverse
 // / Draw Two sequences wrap the turn differently at 2 and 3 seats; none of them may duplicate or lose a card, and the
 // mover's played cards may never reappear in their hand.
+describe('the apply_uno_move fake mirrors the rotation contract', () => {
+  const run = async (patch: Row) => {
+    const tables: Record<string, Row[]> = {
+      uno_sessions: [{ ...session({ turn_order: ['A', 'B'], current_turn_index: 0, updated_at: 't0' }), game_id: 'G' }],
+      uno_player_hands: [
+        handRow('A', [card({ id: 'a1', color: 'red', kind: 'number', value: 1 })], 0),
+      ] as unknown as Row[],
+      games: [{ id: 'G', status: 'active' }],
+    }
+    const { data } = await makeSupabase(tables).rpc('apply_uno_move', {
+      p_game_id: 'G',
+      p_expected_updated_at: 't0',
+      p_session_patch: patch,
+      p_hand_writes: [],
+      p_spectator_ids: [],
+    })
+    return data
+  }
+  it('rejects a replacement turn_order, accepts an unchanged or omitted one', async () => {
+    expect(await run({ turn_order: ['B', 'A'], direction: -1 })).toEqual({
+      status: 'invalid',
+      reason: 'rotation_changed',
+    })
+    expect(await run({ turn_order: ['A', 'B'] })).toEqual({ status: 'applied' })
+    expect(await run({ direction: -1 })).toEqual({ status: 'applied' })
+  })
+})
+
 describe('Multi-Play card conservation (every skip / reverse / draw-two sequence)', () => {
   const KINDS = ['skip', 'reverse', 'draw2'] as const
   const sequences: (typeof KINDS)[number][][] = []

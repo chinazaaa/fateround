@@ -142,11 +142,26 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     // Best-effort — don't block game finish
   }
 
-  const saveSnapshot = async () => {
+  // A UNO snapshot is keyed by the round generation this request read (`sessions_played`), never by the latest snapshot
+  // visible at write time: a delayed insert after Play Again must not collide with the next round's `lastSession + 1`.
+  // It is also written idempotently (skipped when this round already has a row), so the CAS winner and a losing host
+  // request that sees the round's natural finish cannot add it twice.
+  const unoRound = game.sessions_played ?? 1
+  const saveSnapshot = async (idempotent = false) => {
     if (snapshotVotes.length === 0 && winnerNames.length === 0) return
+    if (idempotent) {
+      const { data: existing, error: existingErr } = await admin
+        .from('game_snapshots')
+        .select('id')
+        .eq('game_id', gameId)
+        .eq('session_number', unoRound)
+        .limit(1)
+      if (existingErr) console.error('Failed to check game snapshot:', existingErr.message)
+      if (existing && existing.length > 0) return
+    }
     const { error: snapErr } = await admin.from('game_snapshots').insert({
       game_id: gameId,
-      session_number: lastSession + 1,
+      session_number: idempotent ? unoRound : lastSession + 1,
       snapshot_data: {
         votes: snapshotVotes,
         participants: snapshotParticipants,
@@ -190,11 +205,15 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
       current.status === 'finished' &&
       current.session_started_at === game.session_started_at &&
       current.sessions_played === game.sessions_played
-    if (sameRound) return NextResponse.json({ error: 'Game already ended' }, { status: 400 })
+    if (sameRound) {
+      // The round's natural finish won the race and writes no snapshot: keep the winner this host request resolved.
+      await saveSnapshot(true)
+      return NextResponse.json({ error: 'Game already ended' }, { status: 400 })
+    }
     return NextResponse.json({ error: 'Game state changed, please refresh' }, { status: 409 })
   }
 
-  if (isUno) await saveSnapshot()
+  if (isUno) await saveSnapshot(true)
 
   // Host force-ended without a natural winner → tag as an aborted finish so the
   // trophy/coin pass skips "play N games" / streak / first-mode credit. A game

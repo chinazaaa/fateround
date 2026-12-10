@@ -1222,4 +1222,31 @@ begin
     jsonb_build_object('winner_id', pg_temp.pid(281), 'points', 30))->>'status', 'finished');
 end $$;
 
+-- 6by: review fixes. (a) a terminal finish with a STATS-ONLY entry whose hand a concurrent leave already deleted still lands (the credit
+-- updates zero rows, as before this RPC), while a CARDS write for that missing hand stays `hand_write`; (b) apply_uno_move rejects a
+-- spectator target that is not a player of THIS game (finish_uno_session already does) and still accepts an empty list and valid targets.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GXY1', 55, false);
+  v_w timestamptz := pg_temp.mk('GXY2', 56, false);
+begin
+  delete from public.uno_player_hands where game_id = 'GXY1' and player_id = pg_temp.pid(553);
+  perform pg_temp.assert_eq('6by finish: cards write for a missing hand stays invalid', public.finish_uno_session('GXY1', v_v, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(553), 'cards', '[]'::jsonb)))->>'reason', 'hand_write');
+  perform pg_temp.assert_eq('6by finish: a hand that is not in this game (cards) is still invalid', public.finish_uno_session('GXY1', v_v, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(561), 'cards', '[]'::jsonb)))->>'reason', 'hand_write');
+  perform pg_temp.assert_eq('6by finish: nothing written by the refusals', (pg_temp.sess('GXY1')).updated_at = v_v, true);
+  perform pg_temp.assert_eq('6by finish: a stats-only credit for a missing hand does not block the finish', public.finish_uno_session('GXY1', v_v, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(553), 'stats', '{"x":1}'::jsonb)))->>'status', 'finished');
+
+  perform pg_temp.assert_eq('6by move: a spectator from another game is invalid', public.apply_uno_move('GXY2', v_w, '{}'::jsonb, '[]'::jsonb,
+    array[pg_temp.pid(551)])->>'reason', 'spectators');
+  perform pg_temp.assert_eq('6by move: the refusal wrote nothing', (pg_temp.sess('GXY2')).updated_at = v_w, true);
+  perform pg_temp.assert_eq('6by move: an empty spectator list is accepted', public.apply_uno_move('GXY2', (pg_temp.sess('GXY2')).updated_at, '{}'::jsonb, '[]'::jsonb,
+    array[]::uuid[])->>'status', 'applied');
+  perform pg_temp.assert_eq('6by move: a valid off-turn target is accepted', public.apply_uno_move('GXY2', (pg_temp.sess('GXY2')).updated_at, '{}'::jsonb, '[]'::jsonb,
+    array[pg_temp.pid(563)])->>'status', 'applied');
+  perform pg_temp.assert_eq('6by move: ... and flagged', (select spectator from public.players where id = pg_temp.pid(563)), true);
+end $$;
+
 rollback;

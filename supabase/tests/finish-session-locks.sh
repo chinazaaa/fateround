@@ -234,7 +234,7 @@ terminate_backend() { # pid, start, application name, description: ends exactly 
   wait_for "the $4 backend ended" "select not exists (select 1 from pg_stat_activity a where a.pid = $1 and extract(epoch from a.backend_start)::text = '$2')"
 }
 start_gate() {
-  GATE_ID="$(mktemp -p "$TMPD")"
+  GATE_ID="$(mktemp "$TMPD/f.XXXXXX")"
   PGAPPNAME=fin-$RUN-gate psqlw -t -A -c "$ID_SQL" -c "select pg_advisory_lock($GATE)" -c "select pg_sleep(120)" >"$GATE_ID" 2>&1 &
   GATE_PID=$!
   track "$GATE_PID"
@@ -292,7 +292,7 @@ P27=00000000-0000-0000-$RUN-00000000f027
 # a RUN reserved through the cleanup transaction. MX is outside the 16-bit RUN space, and derived from this run's reserved RUN, so two
 # runs (different reserved RUNs) never draw the same key: a second run cannot take the mutex while the first still asserts on it.
 MX=$((65536 + 16#$RUN))
-MX_ID="$(mktemp -p "$TMPD")"
+MX_ID="$(mktemp "$TMPD/f.XXXXXX")"
 PGAPPNAME=fin-$RUN-mutex psqlw -t -A -c "$ID_SQL" -c "select pg_advisory_lock(1179796557, $MX)" -c "select pg_sleep(60)" >"$MX_ID" 2>&1 &
 MX_PID=$!
 track "$MX_PID"
@@ -303,8 +303,8 @@ wait_for "claim mutex held" "select exists (select 1 from pg_locks l join pg_sta
 # The refused claimant STAYS CONNECTED while a second connection checks the namespace lock: a claim that took the lock and still answered
 # false would release it as soon as its own connection closed, so a check made after the close could never see it.
 # both files live in TMPD, which the exit trap removes (a failed assertion below exits before any explicit cleanup)
-CL_OUT="$(mktemp -p "$TMPD")"
-CL_SQL="$(mktemp -p "$TMPD")"
+CL_OUT="$(mktemp "$TMPD/f.XXXXXX")"
+CL_SQL="$(mktemp "$TMPD/f.XXXXXX")"
 printf 'select %s as got \\gset\n\\echo got=:got\nselect pg_backend_pid() as bp, (select extract(epoch from backend_start)::text from pg_stat_activity where pid = pg_backend_pid()) as bs \\gset\n\\echo id=:bp :bs\nselect pg_sleep(60);\n' "$(claim_expr "$MX")" >"$CL_SQL"
 PGAPPNAME=fin-$RUN-claimant psqlw -f "$CL_SQL" >"$CL_OUT" 2>&1 &
 CL_PID=$!

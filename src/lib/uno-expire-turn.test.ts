@@ -206,14 +206,21 @@ describe('processUnoExpireTurn: a deadline-preserving UNO call must not strand a
   })
 
   it('keeps the ORIGINAL turn identity across an idle retry: a replacement seat that is overdue by the third attempt is a conflict, never played', async () => {
-    const B = (over: Record<string, unknown> = {}) =>
-      session({ updated_at: 'v9', current_turn_index: 1, turn_deadline_at: D, ...over })
-    const { client, rpcs } = makeCounting({
+    // B's deadline never changes: it is simply not due yet at the time attempt 2 reads it, and the fake clock passes it during the
+    // answer-time read (read 4), so attempt 3 (read 6) reads the SAME seat and deadline as overdue.
+    const B = () => session({ updated_at: 'v9', current_turn_index: 1, turn_deadline_at: iso(2000) })
+    const { client, rpcs, sessionReads } = makeCounting({
       // attempt 1 (reads 0-2): A overdue, an UNO call bumps the version -> retry for A. Attempt 2 (read 3): A acted and B is not yet due
-      // -> idle (reads 4-5 are its answer-time checks, where B has become overdue) -> attempt 3 (read 6+): B overdue, A's identity applies
-      sessionAt: (i) => (i < 3 ? bumped(i) : i === 3 ? B({ turn_deadline_at: iso(5000) }) : B()),
+      // -> idle (reads 4-5 are its answer-time checks, the clock passes B's deadline at read 4) -> attempt 3 (read 6): B overdue, A's identity applies
+      sessionAt: (i) => {
+        if (i === 4) vi.setSystemTime(new Date(NOW.getTime() + 3000))
+        return i < 3 ? bumped(i) : B()
+      },
     })
     expect(await processUnoExpireTurn(client, 'G')).toEqual({ skipped: true, conflict: true })
+    // the third attempt did read B (overdue by then) ...
+    expect(sessionReads()).toBeGreaterThanOrEqual(7)
+    // ... and played nothing for it
     expect(rpcs).toEqual([])
   })
 

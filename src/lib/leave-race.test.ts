@@ -1951,11 +1951,18 @@ describe('review round fixes: a move commits its hands with its session claim (n
   })
 
   it('a move that finds an expired timer on a just-written session ends the round instead of refusing', async () => {
-    const t = recent()
-    t.uno_player_hands[0].cards = [num('A1', 'red', 5), num('A2', 'red', 9)]
-    const db = makeDb(t)
-    expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({ error: "Time's up — the game has ended" })
-    expect(t.uno_sessions[0].phase).toBe('finished')
+    // the clock is frozen from the fixture's stamp through the move, so the version stays fresh however slow the runner is
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:30.000Z'))
+      const t = recent()
+      t.uno_player_hands[0].cards = [num('A1', 'red', 5), num('A2', 'red', 9)]
+      const db = makeDb(t)
+      expect(await processUnoPlay(db.supabase, 'G', 'A', 'A1')).toEqual({ error: "Time's up — the game has ended" })
+      expect(t.uno_sessions[0].phase).toBe('finished')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

@@ -21,6 +21,7 @@ let reread: Record<string, unknown> | null = null
 let gameSelects = 0
 const resultReasonUpdates: unknown[] = []
 const snapshotInserts: unknown[] = []
+let existingSnapshot = false
 const supabase = makeSupabaseStub({
   games: ({ op, payload }) => {
     if (op === 'update') {
@@ -34,7 +35,7 @@ const supabase = makeSupabaseStub({
   votes: () => ({ data: [{ id: 'v1' }], error: null }),
   game_snapshots: ({ op, payload }) => {
     if (op === 'insert') snapshotInserts.push(payload)
-    return { data: null, error: null }
+    return { data: op === 'select' && existingSnapshot ? [{ id: 's1' }] : null, error: null }
   },
 })
 vi.mock('@/lib/supabase-admin', () => ({ getSupabaseAdmin: () => supabase }))
@@ -58,6 +59,7 @@ beforeEach(() => {
   deferred.length = 0
   resultReasonUpdates.length = 0
   snapshotInserts.length = 0
+  existingSnapshot = false
   markGameFinished.mockReset()
   markGameFinished.mockResolvedValue({ error: null, won: true })
 })
@@ -136,11 +138,22 @@ describe('POST /api/games/[code]/finish-game — a lost UNO compare-and-set is n
     expect(deferred).toHaveLength(0)
   })
 
-  it('writes no history snapshot for a lost claim (no duplicate / misattributed entry), nor for a conflict', async () => {
+  it('a lost claim on the same finished round still saves the round winner snapshot, keyed by the claimed round, once', async () => {
     game = gameRow({ status: 'active', game_type: 'uno', ...round })
     reread = { status: 'finished', ...round }
-    await post()
+    const res = await post()
+    expect(res.status).toBe(400)
+    expect(snapshotInserts).toHaveLength(1)
+    expect((snapshotInserts[0] as { session_number: number }).session_number).toBe(2)
+    // idempotent: a row already present for the round is not duplicated
     gameSelects = 0
+    existingSnapshot = true
+    await post()
+    expect(snapshotInserts).toHaveLength(1)
+  })
+
+  it('writes no history snapshot for a conflict (room moved on)', async () => {
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
     reread = { status: 'waiting', ...round }
     await post()
     expect(snapshotInserts).toEqual([])
@@ -151,6 +164,7 @@ describe('POST /api/games/[code]/finish-game — a lost UNO compare-and-set is n
     game = gameRow({ status: 'active', game_type: 'uno', ...round })
     await post()
     expect(snapshotInserts).toHaveLength(1)
+    expect((snapshotInserts[0] as { session_number: number }).session_number).toBe(2)
     game = gameRow({ status: 'active', game_type: 'trivia' })
     await post()
     expect(snapshotInserts).toHaveLength(2)
