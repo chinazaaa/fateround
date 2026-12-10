@@ -593,8 +593,16 @@ begin
   perform pg_temp.assert_eq('6am unknown column', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{"nope":1}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6am null player id', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[{"player_id":null,"cards":[]}]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6am bad key', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(151), 'owner', 'x')))->>'status', 'invalid');
-  perform pg_temp.assert_eq('6am duplicate (mixed case)', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb,
-    '[{"player_id":"abcdef00-0000-0000-0000-00000000abcd","cards":[]},{"player_id":"ABCDEF00-0000-0000-0000-00000000ABCD","stats":{}}]'::jsonb)->>'status', 'invalid');
+  -- the uuid has a REAL hand in GUF: only the canonicalising duplicate check can reject the pair (were it spelling-sensitive, both
+  -- entries would pass and the move would apply, and a missing hand would answer hand_write_missing instead)
+  update public.games set status = 'waiting' where id = 'GUF';
+  insert into public.players (id, game_id, name) values ('abcdef00-0000-0000-0000-00000000abce', 'GUF', 'D');
+  update public.games set status = 'active' where id = 'GUF';
+  insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUF', 'abcdef00-0000-0000-0000-00000000abce', '[{"id":"d1"}]', 3);
+  v_out := public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb,
+    '[{"player_id":"abcdef00-0000-0000-0000-00000000abce","cards":[]},{"player_id":"ABCDEF00-0000-0000-0000-00000000ABCE","stats":{}}]'::jsonb);
+  perform pg_temp.assert_eq('6am duplicate (mixed case)', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/hand_write_duplicate');
+  perform pg_temp.assert_eq('6am duplicate (mixed case): the hand was not written', (select cards from public.uno_player_hands where game_id = 'GUF' and player_id = 'abcdef00-0000-0000-0000-00000000abce'), '[{"id":"d1"}]'::jsonb);
   perform pg_temp.assert_eq('6am duplicate spectators', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[pg_temp.pid(151), pg_temp.pid(151)])->>'status', 'invalid');
   perform pg_temp.assert_eq('6am null spectator', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[null]::uuid[])->>'status', 'invalid');
   perform pg_temp.assert_eq('6am malformed: nothing written', pg_temp.hand('GUF', 15, 1), '[{"id":"z"}]'::jsonb);
