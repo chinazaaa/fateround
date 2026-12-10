@@ -4,6 +4,16 @@ import { buildGameFacts, hasGameFacts } from './game-facts'
 import { resolveFinishers, resolveWinners } from './outcome'
 
 /**
+ * Whether the games row still shows the round that finished at `finishedAt`. `undefined` means the column was not read (a
+ * caller that does not track the round) and is accepted; `null` (Play Again clears it) or another instant is a later round.
+ */
+function isFinishedRound(current: unknown, finishedAt: string): boolean {
+  if (current === undefined) return true
+  if (typeof current !== 'string') return false
+  return Date.parse(current) === Date.parse(finishedAt)
+}
+
+/**
  * Snapshot one finished round's trophy facts, at finish.
  *
  * WHY THIS RUNS HERE AND NOT AT ATTRIBUTION. Facts used to be derived when the client posted
@@ -30,7 +40,7 @@ export async function recordRoundFacts(
 ): Promise<'done' | 'lost_lease'> {
   const { data: game, error: gameError } = await supabase
     .from('games')
-    .select('game_type, timer_seconds, question_source, theme')
+    .select('game_type, timer_seconds, question_source, theme, finished_at')
     .eq('id', gameId)
     .maybeSingle()
   // Thrown (not returned) so a tracked finish can tell a failed snapshot from "nothing to snapshot" and
@@ -39,6 +49,10 @@ export async function recordRoundFacts(
   if (!game) return 'done'
 
   const gameType = game.game_type as GameType
+  // A retained marker (a failed in-request attempt) is swept later, possibly after Play Again reset the room and a new round
+  // replaced the Scrabble state: facts built then would describe the NEW round under THIS round's `finishedAt`. The round
+  // that finished is identified by the `finished_at` its finish stamped; recovery with no replay still matches and runs.
+  if (gameType === 'scrabble' && !isFinishedRound(game.finished_at, finishedAt)) return 'done'
   // Nothing to snapshot for a game with no builder — and no reason to load its players.
   if (!hasGameFacts(gameType)) return 'done'
 
@@ -65,6 +79,16 @@ export async function recordRoundFacts(
     winners,
   })
   if (!facts.size) return 'done'
+  // The state was read after the check above: a replay that landed in between must not be written under this round.
+  if (gameType === 'scrabble') {
+    const { data: again, error: againError } = await supabase
+      .from('games')
+      .select('finished_at')
+      .eq('id', gameId)
+      .maybeSingle()
+    if (againError) throw new Error(`round_facts: game recheck failed: ${againError.message}`)
+    if (!again || !isFinishedRound(again.finished_at, finishedAt)) return 'done'
+  }
 
   const rows = [...facts.entries()]
     // A player who left mid-game may still appear in the round's rows; only seated players have

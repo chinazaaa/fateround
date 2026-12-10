@@ -94,6 +94,16 @@ function scalarProblem(patch: Row): boolean {
   return false
 }
 
+// the stored value of a patch: the database converts integer text to an integer (and boolean text to a boolean) before it stores it
+// and before it compares the turn index, so '0' is the same seat as 0 and the fixture must hold the converted value too
+const BOOL_TRUE = /^\s*(t|true|y|yes|on|1)\s*$/i
+function normalizeScalars(patch: Row): Row {
+  const out = { ...patch }
+  for (const k of INT_COLUMNS) if (typeof out[k] === 'string') out[k] = Number(out[k])
+  if (typeof out.is_tie === 'string') out.is_tie = BOOL_TRUE.test(out.is_tie)
+  return out
+}
+
 // timestamps compare as instants (the function casts to timestamptz); an unparseable stored value never matches
 const sameInstant = (a: unknown, b: unknown) => {
   if (a === null || b === null || a === undefined || b === undefined) return (a ?? null) === (b ?? null)
@@ -276,9 +286,9 @@ export function makeScrabbleDb(init: {
         return ok({ status: 'lost' })
       if (game.status === 'waiting') return ok({ status: 'invalid', reason: 'game_waiting' })
       if (game.status !== 'active') return ok({ status: 'lost' })
-      const patch = args.p_session_patch as Row
-      const problem = patchProblem(patch)
+      const problem = patchProblem(args.p_session_patch)
       if (problem) return ok({ status: 'invalid', reason: problem })
+      const patch = normalizeScalars(args.p_session_patch as Row)
       const writes = validWrites(args.p_state_writes)
       if (!writes || writesOutsideRotation(writes)) return ok({ status: 'invalid', reason: 'state_write' })
       const prevIndex = session.current_turn_index
@@ -324,11 +334,11 @@ export function makeScrabbleDb(init: {
       if (winnerOutsideRotation(session, args.p_session_patch as Row))
         return ok({ status: 'invalid', reason: 'winner', games_flipped: false })
       if (game.status === 'waiting') return ok({ status: 'invalid', reason: 'game_waiting', games_flipped: false })
-      const patch = args.p_session_patch as Row
       const writes = validWrites(args.p_state_writes)
+      const patch = normalizeScalars((args.p_session_patch ?? {}) as Row)
       if (game.status !== 'active' && (Object.keys(patch ?? {}).length > 0 || (writes ?? []).length > 0))
         return ok({ status: 'lost', reason: 'game_ended', games_flipped: false })
-      const problem = patchProblem(patch)
+      const problem = patchProblem(args.p_session_patch)
       if (problem) return ok({ status: 'invalid', reason: problem, games_flipped: false })
       if (!writes || writesOutsideRotation(writes))
         return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })

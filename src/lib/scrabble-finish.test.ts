@@ -389,6 +389,40 @@ describe('a host time extension', () => {
     expect(db.session.status_message).toMatch(/^Host added .* game continues\.$/)
   })
 
+  it('does not overwrite a finish that commits between its session read and its announcement write', async () => {
+    const db = setup({ game: { status: 'active', game_duration_seconds: 1800 } })
+    expect(db.session.phase).toBe('playing')
+    // the finish lands after the extension read the (playing) session and before its version-guarded write
+    const from = db.supabase.from.bind(db.supabase)
+    let finished = false
+    db.supabase.from = (table: string) => {
+      const builder = from(table)
+      if (table !== 'scrabble_sessions') return builder
+      const read = builder.maybeSingle.bind(builder)
+      builder.maybeSingle = async () => {
+        const row = await read()
+        if (!finished) {
+          finished = true
+          const outcome = await db.supabase.rpc('finish_scrabble_session', {
+            p_game_id: 'G',
+            p_expected_updated_at: db.session.updated_at,
+            p_session_patch: { status_message: 'Alice wins!', winner_player_id: 'A' },
+            p_state_writes: [],
+            p_round: null,
+          })
+          expect(outcome.data).toMatchObject({ status: 'finished' })
+        }
+        return row
+      }
+      return builder
+    }
+    expect(await extendScrabbleGameDuration(db.supabase, 'G', 600)).toEqual({ newDurationSeconds: 2400 })
+    expect(finished).toBe(true)
+    expect(db.game.game_duration_seconds).toBe(2400)
+    expect(db.session.phase).toBe('finished')
+    expect(db.session.status_message).toBe('Alice wins!')
+  })
+
   it('does not overwrite a session that finished meanwhile', async () => {
     const db = setup({ game: { status: 'active', game_duration_seconds: 1800 }, session: { phase: 'finished' } })
     const before = db.session.status_message
@@ -906,9 +940,27 @@ describe('the in-memory database answers like the real functions', () => {
           expect(JSON.stringify([b.session, b.states])).toBe(before)
         }
         expect((await move(setup(), { [column]: 0 })).data).toMatchObject({ status: 'applied' })
-        expect((await move(setup(), { [column]: '1' })).data).toMatchObject({ status: 'applied' })
+        const text = setup()
+        expect((await move(text, { [column]: '1' })).data).toMatchObject({ status: 'applied' })
+        // the database stores the converted integer, never the text
+        expect(text.session[column]).toBe(1)
+        const text0 = setup()
+        expect((await finishCall(text0, [], { [column]: ' 0 ' })).data).toMatchObject({ status: 'finished' })
+        expect(text0.session[column]).toBe(0)
       }
     )
+
+    it('a same-seat text turn index keeps the turn deadline (the database compares the converted integer)', async () => {
+      const db = setup({ game: { timer_seconds: 30 } })
+      db.session.turn_deadline_at = '2020-01-01T00:00:00.000Z'
+      expect((await move(db, { current_turn_index: '0' })).data).toMatchObject({ status: 'applied' })
+      expect(db.session.current_turn_index).toBe(0)
+      expect(db.session.turn_deadline_at).toBe('2020-01-01T00:00:00.000Z')
+      // a real seat change through text still restarts it
+      expect((await move(db, { current_turn_index: '1' })).data).toMatchObject({ status: 'applied' })
+      expect(db.session.current_turn_index).toBe(1)
+      expect(Date.parse(db.session.turn_deadline_at as string)).toBeGreaterThan(Date.now())
+    })
 
     it('a turn change stamps the next seat clock even without p_start_turn_clock; a same-seat move keeps the deadline', async () => {
       const db = setup({ game: { timer_seconds: 30 } })

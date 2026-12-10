@@ -59,6 +59,14 @@ WORKERS=()
 psqlw() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=150000 -c lock_timeout=150000" exec timeout -k 5 200 psql "$DB" -X -q -c "set application_name = '${PGAPPNAME:-psqlw}'" "$@"; }
 track() { WORKERS+=("$1"); }
 
+CLEANUP_DEADLINE=0 # set when the cleanup starts; the reservation release in exit_cleanup spends from the SAME budget
+# one cleanup database call: min(60, what is left of the budget) as its external deadline
+cq() {
+  local rem=$((CLEANUP_DEADLINE - SECONDS))
+  [ "$rem" -gt 0 ] || { echo "cleanup: the time budget (${CLEANUP_BUDGET}s) is spent" >&2; return 124; }
+  PSQLQ_TIMEOUT=$((rem < 60 ? rem : 60)) psqlq "$@"
+}
+
 cleanup() {
   # stop and reap every background client this run started (they may never have reached the server)
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
@@ -70,12 +78,8 @@ cleanup() {
   # database call below gets min(60, what is left) as its external deadline, so a database that stopped answering costs one
   # timeout, never one per retry. A FAILED call (timeout, connection loss) ends the retries with its own error preserved; only a
   # query that ran and showed the run's backends still present is retried.
-  local deadline=$((SECONDS + CLEANUP_BUDGET)) gone=0 left err
-  cq() {
-    local rem=$((deadline - SECONDS))
-    [ "$rem" -gt 0 ] || { echo "cleanup: the time budget (${CLEANUP_BUDGET}s) is spent" >&2; return 124; }
-    PSQLQ_TIMEOUT=$((rem < 60 ? rem : 60)) psqlq "$@"
-  }
+  CLEANUP_DEADLINE=$((SECONDS + CLEANUP_BUDGET))
+  local gone=0 left err
   # The run's backends must be GONE (not merely signalled) before the reservation can be released: a termination that failed, or a
   # backend that is still listed after it, is RETURNED just like a failed fixture delete (the reservation then stays and the run
   # exits nonzero), whatever the fixture delete did. The termination is retried inside the budget.
@@ -101,7 +105,9 @@ exit_cleanup() {
     # the reservation stays: it marks the run as still owning whatever the failed cleanup could not remove
     [ "$rc" -ne 0 ] || rc=1
   elif cleanup; then
-    psqlq -c "delete from public.games where id = 'SLKR$S'" >/dev/null 2>&1 || { echo "cleanup: could not release the run reservation (SLKR$S)" >&2; [ "$rc" -ne 0 ] || rc=1; }
+    # inside the cleanup's budget too: a stalled release costs what is left of it, never a fresh timeout; when the budget is spent the
+    # reservation stays and the run exits nonzero
+    cq -c "delete from public.games where id = 'SLKR$S'" >/dev/null 2>&1 || { echo "cleanup: could not release the run reservation (SLKR$S) within the cleanup budget" >&2; [ "$rc" -ne 0 ] || rc=1; }
   else
     [ "$rc" -ne 0 ] || rc=1
   fi

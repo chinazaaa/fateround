@@ -9,7 +9,22 @@
 -- functions only VALIDATE and APPLY it.
 --
 -- Both functions take FOR UPDATE on the games row, then the scrabble_sessions row, then the round's scrabble_player_state rows in id
--- order (the one order every writer takes: games -> session -> state), and decide against the CURRENT rows.
+-- order (the order every function in this file takes: games -> session -> state), and decide against the CURRENT rows.
+--
+-- LOCK ORDER AND THE LEAVE (accepted limit, tied to slice S2). The leave (removeScrabblePlayer in the app, unchanged here) is not a
+-- transaction: it is separate autocommit statements (session update, state delete, games flip, players delete), so it never holds
+-- one table's lock while it waits for another's, and the "session before games" order of its statements cannot form a cycle with
+-- the games -> session -> state order above. The only statement that touches several tables is the players delete: it holds the
+-- leaver's players row and then (a) the games row (the players_touch_game_activity trigger) and (b) rows the ON DELETE actions
+-- reach. A finish or move holds the games row first, so the players delete can wait for it; a cycle would need that finish to wait
+-- for the leaver's players row in return, which it only does when it writes a foreign key to that player (a winner naming the
+-- leaver). It cannot: the leave committed the shrunken rotation (a version bump) BEFORE its players delete, so a finish or move that
+-- read an older version is `lost` under the lock (nothing written), one that read the new version names a winner outside the
+-- rotation (`invalid`/`winner`, nothing written), and one that passed its checks first holds the session row, which the leave's
+-- session update waits for, so the leave's players delete cannot have started. Hence no deadlock, and an aborted statement cannot
+-- strand a round (the leave never leaves a state delete without its players delete beyond what dev's own non-atomic leave already
+-- does, and the finish completes such a half-done departure itself). Moving the leave into one transaction with this order
+-- (re-checking the game status under the lock before it deletes anything) is S2's job.
 --
 -- finish_scrabble_session():
 --   * `p_round` (optional) names the round the caller decided about ({session_started_at, sessions_played, game_duration_seconds}); a
@@ -42,6 +57,9 @@
 -- DEPLOY: this file contains `revoke execute` statements (on the NEW functions only; no column is revoked, so no installed mobile
 -- build loses anything it reads, and none calls these functions). The CI revoke guard matches any `revoke`, so the environment's
 -- MOBILE_ROLLOUT_ACK must list 20261204200000 before this migration is applied.
+-- The new app image is gated on the result: build-push-image.yml runs scripts/ci/wait-for-db-functions.sh before the redeploy and
+-- leaves the previous image running unless finish_scrabble_session AND apply_scrabble_move are both visible to PostgREST
+-- (20261204190000, the version trigger, sorts first and is applied by the same `db push`).
 
 -- A JSON number is a usable integer column value only when it is integer syntax AND fits the signed 32-bit range of the database
 -- type it is written to (a nine-digit text check wrongly rejects 1000000000, which fits).

@@ -135,7 +135,7 @@ begin
   perform pg_temp.assert_eq('3 nothing published', (pg_temp.g('GS3')).status, 'active');
   perform pg_temp.assert_eq('3 no marker owed', (pg_temp.g('GS3')).finish_bookkeeping is null, true);
   perform pg_temp.assert_eq('3 scores untouched', (pg_temp.st('GS3', 3, 1)).score, 10);
-  perform pg_temp.assert_eq('3 a bare request is lost too', pg_temp.finish('GS3', v_v, '{}', '[]'), 'lost');
+  perform pg_temp.assert_eq('3 a bare request is lost too', pg_temp.finish('GS3', (pg_temp.sess('GS3')).updated_at, '{}', '[]'), 'lost'); -- the CURRENT version (the leave advanced it), so only the finished phase can make it lost
   perform pg_temp.assert_eq('3 still nothing published', (pg_temp.g('GS3')).status, 'active');
 end $$;
 

@@ -146,6 +146,16 @@ jobs:
           secrets: |
             sentry_auth_token=${{ secrets.SENTRY_AUTH_TOKEN }}
 
+      - name: Wait for the database functions this image calls
+        # DB Migrate (ci.yml) runs independently of this workflow. Activating an image whose Scrabble functions
+        # (finish_scrabble_session / apply_scrabble_move, migrations 20261204190000 + 20261204200000) are not yet in
+        # PostgREST would answer valid game actions with 503, so the redeploy waits for both and, if they never
+        # appear, fails with the previous image still running. The trigger migration 20261204190000 sorts before
+        # 20261204200000 and `db push` applies in order, so the functions being visible implies both are applied.
+        run: |
+          scripts/ci/wait-for-db-functions.sh "$NEXT_PUBLIC_SUPABASE_URL" "$NEXT_PUBLIC_SUPABASE_ANON_KEY" \
+            finish_scrabble_session apply_scrabble_move
+
       - name: Redeploy on the instance (SSM)
         # Auto-redeploy on every build: a push to dev deploys the dev box; a
         # workflow_dispatch deploys the chosen environment. The dev-project flip is
