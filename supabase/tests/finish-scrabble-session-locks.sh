@@ -37,6 +37,8 @@ esac
 # The run id is RESERVED in the database before anything is cleaned up or created: a reservation row (a games row whose primary key is
 # derived from the candidate) is inserted atomically, and a candidate that is already reserved by another run is skipped without touching
 # that run's workers or fixtures. The advisory-lock gate is derived from the reserved id, so two runs can never share one.
+CLEANUP_BUDGET="${CLEANUP_BUDGET:-90}" # seconds for ONE whole cleanup (all of its database calls and retries)
+CLEANUP_FAILED=0  # the startup cleanup already used its budget and failed: the exit handler does not run a second one
 TMPD=""
 RUN=""
 S=""
@@ -46,7 +48,7 @@ GATE=""
 # workers are separate psql processes by design: their waits are exactly what the cases observe.)
 # EVERY psql call also has an EXTERNAL deadline (timeout): a connection string that carries its own options (keyword / value form,
 # percent-encoded names) could disable the server-side timeouts, but it can never make a client wait forever.
-psqlq() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_timeout=30000" timeout -k 5 60 psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
+psqlq() { PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_timeout=30000" timeout -k 5 "${PSQLQ_TIMEOUT:-60}" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
 # The background clients (the gate and the case workers) are separate psql processes by design, but they are bounded too:
 # a finite connect deadline, a statement / lock deadline long enough for the intended gate wait (the gate itself sleeps at
 # most 120s), and their LOCAL pids are tracked so the exit handler can stop and reap them even when no backend of theirs
@@ -62,19 +64,29 @@ cleanup() {
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$w" 2>/dev/null || true; done
   [ -n "$TMPD" ] && rm -rf "$TMPD"
+  # The WHOLE cleanup has ONE elapsed-time budget (CLEANUP_BUDGET seconds, plus at most the 5s kill grace of the last call): every
+  # database call below gets min(60, what is left) as its external deadline, so a database that stopped answering costs one
+  # timeout, never one per retry. A FAILED call (timeout, connection loss) ends the retries with its own error preserved; only a
+  # query that ran and showed the run's backends still present is retried.
+  local deadline=$((SECONDS + CLEANUP_BUDGET)) gone=0 left err
+  cq() {
+    local rem=$((deadline - SECONDS))
+    [ "$rem" -gt 0 ] || { echo "cleanup: the time budget (${CLEANUP_BUDGET}s) is spent" >&2; return 124; }
+    PSQLQ_TIMEOUT=$((rem < 60 ? rem : 60)) psqlq "$@"
+  }
   # The run's backends must be GONE (not merely signalled) before the reservation can be released: a termination that failed, or a
   # backend that is still listed after it, is RETURNED just like a failed fixture delete (the reservation then stays and the run
-  # exits nonzero), whatever the fixture delete did. The termination is retried inside the bounded check.
-  local gone=0 left
+  # exits nonzero), whatever the fixture delete did. The termination is retried inside the budget.
   for _ in $(seq 1 50); do
-    psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-    if left="$(psqlq -c "select count(*) from pg_stat_activity where datname = current_database() and application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" 2>/dev/null)" && [ "$left" = "0" ]; then gone=1; break; fi
+    err="$(cq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" 2>&1 >/dev/null)" || { echo "cleanup: could not terminate the run's sessions: ${err:-no answer (timed out or killed)}" >&2; break; }
+    left="$(cq -c "select count(*) from pg_stat_activity where datname = current_database() and application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" 2>&1)" || { echo "cleanup: could not list the run's sessions: ${left:-no answer (timed out or killed)}" >&2; break; }
+    if [ "$left" = "0" ]; then gone=1; break; fi
     sleep 0.1
   done
   local rc=0
   [ "$gone" -eq 1 ] || { echo "cleanup: the run's sessions did not exit (slk-$RUN-*)" >&2; rc=1; }
   # a failed fixture delete is RETURNED too (the committed fixtures would stay on the database)
-  psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" >/dev/null 2>&1 || { echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2; rc=1; }
+  err="$(cq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" 2>&1 >/dev/null)" || { echo "cleanup: could not delete the run's fixtures (SLK*$S): ${err:-no answer (timed out or killed)}" >&2; rc=1; }
   return "$rc"
 }
 # The reservation is held for the WHOLE run (startup cleanup must not delete it: another run drawing the same suffix could then reserve
@@ -84,7 +96,10 @@ cleanup() {
 PASSED=0
 exit_cleanup() {
   local rc=$?
-  if cleanup; then
+  if [ "$CLEANUP_FAILED" -eq 1 ]; then
+    # the reservation stays: it marks the run as still owning whatever the failed cleanup could not remove
+    [ "$rc" -ne 0 ] || rc=1
+  elif cleanup; then
     psqlq -c "delete from public.games where id = 'SLKR$S'" >/dev/null 2>&1 || { echo "cleanup: could not release the run reservation (SLKR$S)" >&2; [ "$rc" -ne 0 ] || rc=1; }
   else
     [ "$rc" -ne 0 ] || rc=1
@@ -103,7 +118,7 @@ S="${RUN^^}" # game ids are upper-cased by the functions: the per-run suffix mus
 GATE=$((100000 + 0x$RUN))
 trap exit_cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
-cleanup || fail "could not clear earlier fixtures of this run id"
+cleanup || { CLEANUP_FAILED=1; fail "could not clear earlier fixtures of this run id"; }
 # worker outputs live in ONE temp directory that the exit handler removes (also after a failed assertion)
 # a failed mktemp must stop the run HERE (an empty TMPD would send the worker outputs to /first_A ...): the exit trap releases the reservation
 TMPD="$(mktemp -d)" || fail "could not create the worker output directory"

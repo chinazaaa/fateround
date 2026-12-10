@@ -231,6 +231,31 @@ begin
   perform pg_temp.assert_eq('3j the rotation is unchanged', (pg_temp.sess('GS3J')).turn_order, array[pg_temp.pid(411), pg_temp.pid(412)]);
 end $$;
 
+-- 3k. Tiles are counted over the racks the finish KEEPS: C left the rotation (its row survives only until the finish deletes it). A
+--     call that moves the bag's tile into C's rack would be "conserved" if C's rack were counted, and the finish would then delete
+--     that rack and publish a round that dropped a tile. A write to a seat outside the rotation is `invalid` (finish and move alike),
+--     and C's pre-existing rack is no part of the round a normal finish compares.
+do $$
+declare
+  v_v timestamptz;
+begin
+  perform pg_temp.mk('GS3K', 42);
+  update public.scrabble_sessions set turn_order = array[pg_temp.pid(421), pg_temp.pid(422)], bag = '["X"]' where game_id = 'GS3K';
+  update public.scrabble_player_state set rack = '["C"]' where game_id = 'GS3K' and player_id = pg_temp.pid(423);
+  select updated_at into v_v from public.scrabble_sessions where game_id = 'GS3K';
+  perform pg_temp.assert_eq('3k a tile moved into the departed rack is invalid', pg_temp.finish('GS3K', v_v, '{"bag":[]}',
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(423), 'rack', jsonb_build_array('C', 'X')))), 'invalid');
+  perform pg_temp.assert_eq('3k a move into the departed rack is invalid', pg_temp.move('GS3K', v_v, '{"bag":[]}',
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(423), 'rack', jsonb_build_array('C', 'X')))), 'invalid');
+  perform pg_temp.assert_eq('3k a dropped bag tile is invalid', pg_temp.finish('GS3K', v_v, '{"bag":[]}', '[]'), 'invalid');
+  perform pg_temp.assert_eq('3k nothing was published', (pg_temp.g('GS3K')).status || ',' || (pg_temp.sess('GS3K')).updated_at::text, 'active,' || v_v::text);
+  perform pg_temp.assert_eq('3k the departed rack is untouched', (pg_temp.st('GS3K', 42, 3)).rack, '["C"]'::jsonb);
+  -- the seated racks still conserve: the bag tile may move into a SEATED rack
+  perform pg_temp.assert_eq('3k a tile moved into a seated rack is fine', pg_temp.finish('GS3K', v_v, '{"bag":[]}',
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(421), 'rack', jsonb_build_array('A', 'B', 'X')))), 'finished');
+  perform pg_temp.assert_eq('3k the departed row was deleted', (select count(*) from public.scrabble_player_state where game_id = 'GS3K' and player_id = pg_temp.pid(423)), 0::bigint);
+end $$;
+
 -- 4. Stale version: lost, nothing written.
 do $$
 declare
@@ -681,7 +706,7 @@ begin
     'public.scrabble_patch_nulls_required_column(jsonb)',
     'public.scrabble_patch_shapes_ok(jsonb)',
     'public.scrabble_state_write_malformed(jsonb)',
-    'public.scrabble_tiles_conserved(text, public.scrabble_sessions, public.scrabble_sessions, jsonb)'
+    'public.scrabble_tiles_conserved(text, public.scrabble_sessions, public.scrabble_sessions, jsonb, boolean)'
   ] loop
     perform pg_temp.assert_eq('priv anon ' || f, has_function_privilege('anon', f, 'execute'), false);
     perform pg_temp.assert_eq('priv authenticated ' || f, has_function_privilege('authenticated', f, 'execute'), false);

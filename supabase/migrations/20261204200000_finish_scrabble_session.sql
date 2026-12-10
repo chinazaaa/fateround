@@ -203,11 +203,15 @@ grant execute on function public.scrabble_state_write_malformed(jsonb) to servic
 -- The tiles of a round are conserved by every step: bag + board + every rack is the same total before and after (a play moves tiles
 -- from a rack to the board and refills from the bag, an exchange swaps rack and bag tiles, a finish moves none). Compares the locked
 -- session row and the CURRENT racks with the session as it would be after the patch and the racks as they would be after the writes.
+-- p_rotation_only: count only the racks of the LOCKED rotation's seats (p_before.turn_order) on both sides. A finish keeps exactly
+-- those rows and deletes the others (a departure a leave left half done), so a rack that is about to be deleted is no part of the
+-- round the finish publishes; the caller rejects a write to such a seat.
 create or replace function public.scrabble_tiles_conserved(
   p_game_id text,
   p_before public.scrabble_sessions,
   p_after public.scrabble_sessions,
-  p_state_writes jsonb
+  p_state_writes jsonb,
+  p_rotation_only boolean default false
 )
 returns boolean
 language sql
@@ -235,6 +239,7 @@ as $fn$
       where e ? 'rack'
     ) w on w.player_id = st.player_id
     where st.game_id = p_game_id
+      and (not p_rotation_only or st.player_id = any (coalesce(p_before.turn_order, '{}'::uuid[])))
   )
   select
     (case when jsonb_typeof(p_before.bag) = 'array' then jsonb_array_length(p_before.bag) else 0 end) + b.before_tiles + r.before_tiles
@@ -242,8 +247,8 @@ as $fn$
   from board_count b, racks r
 $fn$;
 
-revoke execute on function public.scrabble_tiles_conserved(text, public.scrabble_sessions, public.scrabble_sessions, jsonb) from public, anon, authenticated;
-grant execute on function public.scrabble_tiles_conserved(text, public.scrabble_sessions, public.scrabble_sessions, jsonb) to service_role;
+revoke execute on function public.scrabble_tiles_conserved(text, public.scrabble_sessions, public.scrabble_sessions, jsonb, boolean) from public, anon, authenticated;
+grant execute on function public.scrabble_tiles_conserved(text, public.scrabble_sessions, public.scrabble_sessions, jsonb, boolean) to service_role;
 
 create or replace function public.finish_scrabble_session(
   p_game_id text,
@@ -419,8 +424,17 @@ begin
   end if;
 
   -- (every state write was validated above: well-formed, a player of THIS game, no player twice)
-  -- the tiles of the round are conserved (bag + board + racks): a payload that creates or drops a tile is a bug, never a finish
-  if not public.scrabble_tiles_conserved(v_id, v_session, v_next, p_state_writes) then
+  -- A finish keeps only the LOCKED rotation's state rows (the others are deleted below), so it may write only those: a write to a
+  -- seat that already left (its row survives only until this finish deletes it) is `invalid`, never published as a finish.
+  if exists (
+       select 1 from jsonb_array_elements(p_state_writes) e
+       where not ((e->>'player_id')::uuid = any (coalesce(v_session.turn_order, '{}'::uuid[])))
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
+  end if;
+  -- the tiles of the round are conserved (bag + board + racks): a payload that creates or drops a tile is a bug, never a finish.
+  -- Counted over the racks the finish KEEPS (the rotation's): the rack of a seat about to be deleted is not part of the round.
+  if not public.scrabble_tiles_conserved(v_id, v_session, v_next, p_state_writes, true) then
     return jsonb_build_object('status', 'invalid', 'reason', 'tiles', 'games_flipped', false);
   end if;
 
@@ -593,8 +607,16 @@ begin
   if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_state_writes) e) <> jsonb_array_length(p_state_writes) then
     return jsonb_build_object('status', 'invalid', 'reason', 'state_write_duplicate');
   end if;
+  -- A move writes only the rotation's seats (a seat a half-done leave already dropped from the rotation is no part of the round: a
+  -- tile moved into its rack would be dropped by the finish), and its tiles are counted over those racks, as the finish counts them.
+  if exists (
+       select 1 from jsonb_array_elements(p_state_writes) e
+       where not ((e->>'player_id')::uuid = any (coalesce(v_session.turn_order, '{}'::uuid[])))
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'state_write');
+  end if;
   -- the tiles of the round are conserved (bag + board + racks): a payload that creates or drops a tile is a bug, never a move
-  if not public.scrabble_tiles_conserved(v_id, v_session, v_next, p_state_writes) then
+  if not public.scrabble_tiles_conserved(v_id, v_session, v_next, p_state_writes, true) then
     return jsonb_build_object('status', 'invalid', 'reason', 'tiles');
   end if;
 

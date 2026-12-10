@@ -60,6 +60,21 @@ const winnerOutsideRotation = (session: Row, patch: Row) =>
   patch.winner_player_id !== null &&
   !((session.turn_order as unknown[] | undefined) ?? []).includes(patch.winner_player_id)
 
+const ROUND_KEYS = ['session_started_at', 'sessions_played', 'game_duration_seconds']
+// mirrors the function's p_round validation (the snake_case keys only; sessions_played / game_duration_seconds null or an int4,
+// session_started_at null or a parseable timestamp string)
+function roundProblem(round: unknown): boolean {
+  if (!round || typeof round !== 'object' || Array.isArray(round)) return true
+  const r = round as Row
+  if (Object.keys(r).some((k) => !ROUND_KEYS.includes(k))) return true
+  if ('sessions_played' in r && r.sessions_played !== null && !isInt4(r.sessions_played)) return true
+  if ('game_duration_seconds' in r && r.game_duration_seconds !== null && !isInt4(r.game_duration_seconds)) return true
+  if ('session_started_at' in r && r.session_started_at !== null) {
+    if (typeof r.session_started_at !== 'string' || Number.isNaN(Date.parse(r.session_started_at))) return true
+  }
+  return false
+}
+
 function shapeProblem(patch: Row): boolean {
   // `last_move`: omitted and an explicit null are valid; an object carries every field the clients read (scrabble_last_move_ok)
   if ('last_move' in patch && patch.last_move !== null && !lastMoveOk(patch.last_move)) return true
@@ -177,13 +192,21 @@ export function makeScrabbleDb(init: {
     return w && w.every((x) => states.some((s) => s.player_id === x.player_id)) ? w : null
   }
 
+  const rotation = () => ((session.turn_order as string[] | undefined) ?? []) as unknown[]
+
+  // mirrors the function's own rule for BOTH entry points: a write names a seat of the locked rotation (a seat a half-done leave
+  // dropped is no part of the round; a finish deletes its row)
+  const writesOutsideRotation = (writes: Row[]) => writes.some((w) => !rotation().includes(w.player_id))
+
+  // the racks are counted over the rotation's seats only (the rows a finish keeps), on both sides of the comparison
   function tilesConserved(patch: Row, writes: Row[]): boolean {
+    const seated = states.filter((s) => rotation().includes(s.player_id))
     const after = { ...session, ...patch }
-    const afterStates = states.map((s) => {
+    const afterStates = seated.map((s) => {
       const w = writes.find((x) => x.player_id === s.player_id)
       return w && 'rack' in w ? { ...s, rack: w.rack } : s
     })
-    return totalTiles(session, states) === totalTiles(after, afterStates)
+    return totalTiles(session, seated) === totalTiles(after, afterStates)
   }
 
   /** The completion of an interrupted departure: a leave wrote the shrunken rotation and stopped before deleting the seat's state row. */
@@ -193,14 +216,14 @@ export function makeScrabbleDb(init: {
     states.splice(0, states.length, ...keep)
   }
 
-  function patchProblem(patch: unknown): string | null {
+  function patchProblem(patch: unknown, checkWinner = true): string | null {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return 'payload_shape'
     for (const k of Object.keys(patch as Row)) {
       if (FORBIDDEN_PATCH_KEYS.includes(k) || !(k in session)) return `patch_column: ${k}`
     }
     if (nullsRequiredColumn(patch as Row)) return 'null_required_column'
     if (shapeProblem(patch as Row)) return 'json_shape'
-    if (winnerOutsideRotation(session, patch as Row)) return 'winner'
+    if (checkWinner && winnerOutsideRotation(session, patch as Row)) return 'winner'
     return null
   }
 
@@ -231,7 +254,7 @@ export function makeScrabbleDb(init: {
       const problem = patchProblem(patch)
       if (problem) return ok({ status: 'invalid', reason: problem })
       const writes = validWrites(args.p_state_writes)
-      if (!writes) return ok({ status: 'invalid', reason: 'state_write' })
+      if (!writes || writesOutsideRotation(writes)) return ok({ status: 'invalid', reason: 'state_write' })
       const next = { ...session, ...patch }
       const order = next.turn_order as string[]
       if (JSON.stringify(order) !== JSON.stringify(session.turn_order))
@@ -252,7 +275,10 @@ export function makeScrabbleDb(init: {
     }
     if (name === 'finish_scrabble_session') {
       const round = args.p_round as Row | null
-      if (round) {
+      if (round !== null && round !== undefined) {
+        // mirrors the function: an object with only the three supported keys, each of its type (null allowed), is validated BEFORE any
+        // value is compared; anything else is `invalid/round`, never published
+        if (roundProblem(round)) return ok({ status: 'invalid', reason: 'round', games_flipped: false })
         if (
           ('sessions_played' in round && round.sessions_played !== game.sessions_played) ||
           ('session_started_at' in round && round.session_started_at !== game.session_started_at) ||
@@ -262,10 +288,14 @@ export function makeScrabbleDb(init: {
       }
       // a finished round is never re-tallied or published again; a stale version lost its claim (both checked before the payload)
       const malformed =
-        patchProblem(args.p_session_patch) ?? (wellFormedWrites(args.p_state_writes) ? null : 'state_write')
+        patchProblem(args.p_session_patch, false) ?? (wellFormedWrites(args.p_state_writes) ? null : 'state_write')
       if (malformed) return ok({ status: 'invalid', reason: malformed, games_flipped: false })
       if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)
         return ok({ status: 'lost', games_flipped: false })
+      // the winner is judged against the LOCKED rotation only once the call is known to be current (a seat that left and published
+      // the finish makes this call `lost`, not `invalid`)
+      if (winnerOutsideRotation(session, args.p_session_patch as Row))
+        return ok({ status: 'invalid', reason: 'winner', games_flipped: false })
       if (game.status === 'waiting') return ok({ status: 'invalid', reason: 'game_waiting', games_flipped: false })
       const patch = args.p_session_patch as Row
       const writes = validWrites(args.p_state_writes)
@@ -273,7 +303,8 @@ export function makeScrabbleDb(init: {
         return ok({ status: 'lost', reason: 'game_ended', games_flipped: false })
       const problem = patchProblem(patch)
       if (problem) return ok({ status: 'invalid', reason: problem, games_flipped: false })
-      if (!writes) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
+      if (!writes || writesOutsideRotation(writes))
+        return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
       if ('turn_order' in patch && JSON.stringify(patch.turn_order) !== JSON.stringify(session.turn_order))
         return ok({ status: 'invalid', reason: 'turn_order', games_flipped: false })
       if (!tilesConserved(patch, writes)) return ok({ status: 'invalid', reason: 'tiles', games_flipped: false })

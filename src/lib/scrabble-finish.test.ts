@@ -636,6 +636,24 @@ describe('a lost or repeated finish is only a success once the game is published
     expect(db.rpcCalls.map((c) => c.name)).toContain('finish_scrabble_session')
   })
 
+  it('a leave that removes the PROPOSED WINNER and publishes the finish after the host read: lost, not invalid/winner', async () => {
+    // B leads (20 > 10), so the host proposes B; B then leaves (rotation shrinks, row deleted) and the leave publishes the finish
+    const db = setup()
+    db.hooks.beforeRpc = () => {
+      db.session.turn_order = ['A']
+      db.states.splice(1, 1)
+      db.session.phase = 'finished'
+      db.session.updated_at = 'leave-version'
+      db.game.status = 'finished'
+      db.game.finished_at = '2026-01-01T00:00:05.000Z'
+    }
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(await finishScrabbleGameEarly(db.supabase, 'G')).toEqual({ error: null })
+    const call = db.rpcCalls.find((c) => c.name === 'finish_scrabble_session')
+    expect((call?.args.p_session_patch as Row).winner_player_id).toBe('B')
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
   it('a finished session is always a lost claim (never invalid), a current-version call with a missing target on a live one is invalid', async () => {
     const finished = setup({ session: { phase: 'finished' } })
     const call = (db: ReturnType<typeof setup>, version: unknown, writes: Row[]) =>
@@ -863,6 +881,71 @@ describe('the in-memory database answers like the real functions', () => {
       expect((await finishCall(db, [], { winner_player_id: null, is_tie: true })).data).toMatchObject({
         status: 'finished',
       })
+    })
+
+    it('a departed seat is outside the round: no state write to it, and its rack is not counted (finish and move)', async () => {
+      const db = setup({ session: { bag: ['X'] }, racks: [['A'], ['B']] })
+      db.session.turn_order = ['A'] // B left the rotation; its row survives until the finish deletes it
+      const intoB = [{ player_id: 'B', rack: ['B', 'X'] }]
+      expect((await finishCall(db, intoB, { bag: [] })).data).toMatchObject({
+        status: 'invalid',
+        reason: 'state_write',
+      })
+      const moved = await db.supabase.rpc('apply_scrabble_move', {
+        p_game_id: 'G',
+        p_expected_updated_at: db.session.updated_at,
+        p_session_patch: { bag: [] },
+        p_state_writes: intoB,
+        p_start_turn_clock: false,
+      })
+      expect(moved.data).toMatchObject({ status: 'invalid', reason: 'state_write' })
+      // a dropped bag tile is not hidden by the departed rack, a tile into a seated rack is fine
+      expect((await finishCall(db, [], { bag: [] })).data).toMatchObject({ status: 'invalid', reason: 'tiles' })
+      expect(db.game.status).toBe('active')
+      expect((await finishCall(db, [{ player_id: 'A', rack: ['A', 'X'] }], { bag: [] })).data).toMatchObject({
+        status: 'finished',
+      })
+      expect(db.states.map((s) => s.player_id)).toEqual(['A'])
+    })
+
+    it('p_round: unknown keys, a non-object and bad value types are invalid/round; null and matching snake_case keys pass', async () => {
+      const call = (round: unknown) => {
+        const db = setup()
+        return db.supabase
+          .rpc('finish_scrabble_session', {
+            p_game_id: 'G',
+            p_expected_updated_at: db.session.updated_at,
+            p_session_patch: {},
+            p_state_writes: [],
+            p_round: round,
+          })
+          .then((r: { data: unknown }) => ({ r: r.data, status: db.game.status }))
+      }
+      for (const bad of [
+        { sessionStartedAt: null },
+        { session_started_at: null, extra: 1 },
+        [],
+        'x',
+        { sessions_played: '1' },
+        { sessions_played: 1.5 },
+        { session_started_at: 5 },
+        { session_started_at: 'not a date' },
+      ]) {
+        const out = await call(bad)
+        expect(out.r).toMatchObject({ status: 'invalid', reason: 'round', games_flipped: false })
+        expect(out.status).toBe('active')
+      }
+      expect((await call(null)).r).toMatchObject({ status: 'finished' })
+      expect(
+        (
+          await call({
+            sessions_played: 1,
+            session_started_at: '2026-01-01T00:00:00.000Z',
+            game_duration_seconds: null,
+          })
+        ).r
+      ).toMatchObject({ status: 'finished' })
+      expect((await call({ sessions_played: 2 })).r).toMatchObject({ status: 'lost', reason: 'round' })
     })
 
     it('a clock mode change is a protected column, not a shape problem', async () => {
