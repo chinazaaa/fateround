@@ -16,19 +16,55 @@ afterEach(async () => {
   server = undefined
 })
 
-/** A PostgREST stand-in: `installed` functions answer the service-role-only permission error, the rest answer PGRST202. */
-async function startPostgrest(installed: () => string[], seen: string[] = []): Promise<string> {
+/** The real signatures (supabase/migrations/20261204200000_finish_scrabble_session.sql): PostgREST resolves an RPC by body key names. */
+const sigs: Record<string, string[]> = {
+  finish_scrabble_session: ['p_game_id', 'p_expected_updated_at', 'p_session_patch', 'p_state_writes', 'p_round'],
+  apply_scrabble_move: [
+    'p_game_id',
+    'p_expected_updated_at',
+    'p_session_patch',
+    'p_state_writes',
+    'p_start_turn_clock',
+  ],
+}
+const specs = Object.entries(sigs).map(([fn, params]) => `${fn}:${params.join(',')}`)
+
+/**
+ * A PostgREST stand-in that mimics real 12.x behaviour: a rejected key answers 401 PGRST301; a function is found only when the
+ * body names exactly its parameters (404 PGRST202 otherwise); a found function that anon cannot execute answers 401 {"code":"42501"}.
+ */
+async function startPostgrest(
+  installed: () => string[],
+  seen: string[] = [],
+  opts: { badKey?: boolean } = {}
+): Promise<string> {
   server = createServer((req, res) => {
     const fn = (req.url ?? '').replace('/rest/v1/rpc/', '')
     seen.push(fn)
-    res.setHeader('Content-Type', 'application/json')
-    if (installed().includes(fn)) {
-      res.statusCode = 401
-      res.end(JSON.stringify({ code: '42501', message: `permission denied for function ${fn}` }))
-    } else {
-      res.statusCode = 404
-      res.end(JSON.stringify({ code: 'PGRST202', message: `Could not find the function public.${fn}` }))
-    }
+    let raw = ''
+    req.on('data', (chunk) => (raw += chunk))
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json')
+      if (opts.badKey) {
+        res.statusCode = 401
+        res.end(JSON.stringify({ code: 'PGRST301', message: 'JWSError JWSInvalidSignature' }))
+        return
+      }
+      let names: string[] = []
+      try {
+        names = Object.keys(JSON.parse(raw) as Record<string, unknown>).sort()
+      } catch {
+        // not JSON: no names
+      }
+      const want = [...(sigs[fn] ?? [])].sort()
+      if (installed().includes(fn) && JSON.stringify(names) === JSON.stringify(want)) {
+        res.statusCode = 401
+        res.end(JSON.stringify({ code: '42501', message: `permission denied for function ${fn}` }))
+      } else {
+        res.statusCode = 404
+        res.end(JSON.stringify({ code: 'PGRST202', message: `Could not find the function public.${fn}` }))
+      }
+    })
   })
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
   return `http://127.0.0.1:${(server!.address() as AddressInfo).port}`
@@ -49,24 +85,24 @@ function run(url: string, fns: string[], env: Record<string, string> = {}) {
 }
 
 describe('wait-for-db-functions.sh (image activation gate)', () => {
-  const both = ['finish_scrabble_session', 'apply_scrabble_move']
+  const both = Object.keys(sigs)
 
   it('passes when every function is installed (a permission error means the function exists)', async () => {
     const url = await startPostgrest(() => both)
-    const result = await run(url, both)
+    const result = await run(url, specs)
     expect(result.code).toBe(0)
   })
 
   it('fails closed when one of the two functions is missing', async () => {
     const url = await startPostgrest(() => ['finish_scrabble_session'])
-    const result = await run(url, both)
+    const result = await run(url, specs)
     expect(result.code).toBe(1)
     expect(result.out).toContain('apply_scrabble_move')
     expect(result.out).not.toMatch(/finish_scrabble_session: /)
   })
 
   it('fails closed when PostgREST cannot be reached', async () => {
-    const result = await run('http://127.0.0.1:9', both)
+    const result = await run('http://127.0.0.1:9', specs)
     expect(result.code).toBe(1)
     expect(result.out).toContain('no answer from PostgREST')
   })
@@ -75,14 +111,48 @@ describe('wait-for-db-functions.sh (image activation gate)', () => {
     let installed: string[] = []
     const url = await startPostgrest(() => installed)
     setTimeout(() => (installed = both), 1200)
-    const result = await run(url, both, { DB_GATE_TIMEOUT_SECONDS: '10' })
+    const result = await run(url, specs, { DB_GATE_TIMEOUT_SECONDS: '10' })
     expect(result.code).toBe(0)
   })
 
-  it('probes every named function with the key and no side effects (bare POST)', async () => {
+  it('probes every named function exactly once per round with the key', async () => {
     const seen: string[] = []
     const url = await startPostgrest(() => both, seen)
-    await run(url, both)
+    await run(url, specs)
     expect(seen).toEqual(both)
+  })
+
+  it('fails closed on a rejected key (401 PGRST301 is not "present")', async () => {
+    const url = await startPostgrest(() => both, [], { badKey: true })
+    const result = await run(url, specs)
+    expect(result.code).toBe(1)
+    expect(result.out).toContain('unexpected answer (HTTP 401)')
+  })
+
+  it('fails closed when the parameter names are not sent (PostgREST answers PGRST202 for a bare function name)', async () => {
+    const url = await startPostgrest(() => both)
+    const result = await run(url, both)
+    expect(result.code).toBe(1)
+    expect(result.out).toContain('not in the PostgREST schema cache')
+  })
+
+  it('sends every parameter name with a JSON null as the body', async () => {
+    const bodies: Record<string, string> = {}
+    server = createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => (raw += chunk))
+      req.on('end', () => {
+        bodies[(req.url ?? '').replace('/rest/v1/rpc/', '')] = raw
+        res.statusCode = 401
+        res.end(JSON.stringify({ code: '42501' }))
+      })
+    })
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server!.address() as AddressInfo).port}`
+    const result = await run(url, specs)
+    expect(result.code).toBe(0)
+    for (const [fn, params] of Object.entries(sigs)) {
+      expect(JSON.parse(bodies[fn]!)).toEqual(Object.fromEntries(params.map((p) => [p, null])))
+    }
   })
 })

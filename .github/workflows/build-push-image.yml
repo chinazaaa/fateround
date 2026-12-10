@@ -154,7 +154,8 @@ jobs:
         # 20261204200000 and `db push` applies in order, so the functions being visible implies both are applied.
         run: |
           scripts/ci/wait-for-db-functions.sh "$NEXT_PUBLIC_SUPABASE_URL" "$NEXT_PUBLIC_SUPABASE_ANON_KEY" \
-            finish_scrabble_session apply_scrabble_move
+            finish_scrabble_session:p_game_id,p_expected_updated_at,p_session_patch,p_state_writes,p_round \
+            apply_scrabble_move:p_game_id,p_expected_updated_at,p_session_patch,p_state_writes,p_start_turn_clock
 
       - name: Redeploy on the instance (SSM)
         # Auto-redeploy on every build: a push to dev deploys the dev box; a
