@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { internalErrorMessage } from '@/lib/api-errors'
+import { actionErrorStatus, internalErrorMessage } from '@/lib/api-errors'
 import { getSupabaseAnon } from '@/lib/supabase-anon'
 import { withGameNotification } from '@/lib/push-route'
 import { playAgainSchema } from '@/lib/validation'
@@ -227,9 +227,12 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   const wordRushCanReplay = isWordRushGame(gameType) ? canWordRushPlayAgain(game) : false
   // Service-role client (host already authorized above): the repair path calls `finish_scrabble_session`, which is revoked
   // from anon/authenticated.
-  const scrabbleDecision = isScrabbleGame(gameType)
+  const scrabbleDecision: Awaited<ReturnType<typeof decideScrabblePlayAgain>> = isScrabbleGame(gameType)
     ? await decideScrabblePlayAgain(getSupabaseAdmin(), gameId, game.status)
     : { allowed: false }
+  // a failed repair (the retryable "updating" 503, a database error) is answered as such, not as "Game must be finished"
+  if (scrabbleDecision.error)
+    return NextResponse.json({ error: scrabbleDecision.error }, { status: actionErrorStatus(scrabbleDecision.error) })
   const scrabbleCanReplay = scrabbleDecision.allowed
   // The round a repair published for this request: the reset below applies only while the game still names it.
   const scrabbleRound = scrabbleDecision.round

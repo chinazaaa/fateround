@@ -62,18 +62,25 @@ cleanup() {
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$w" 2>/dev/null || true; done
   [ -n "$TMPD" ] && rm -rf "$TMPD"
-  # cleanup failures are REPORTED but never change the exit status of the run (the original failure, if any, stays)
+  # a failed termination is only REPORTED; a failed fixture delete is RETURNED (the committed fixtures would stay on the database)
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" >/dev/null 2>&1 || echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2
+  psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" >/dev/null 2>&1 || { echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2; return 1; }
   return 0
 }
 # The reservation is held for the WHOLE run (startup cleanup must not delete it: another run drawing the same suffix could then reserve
 # it, terminate this run's workers and delete its fixtures). It is released only on exit, after the workers are stopped and the
-# fixtures are removed.
+# fixtures are removed. When the fixtures could not be removed the reservation STAYS (it marks the run as still owning them) and the run
+# exits nonzero; a failure that already happened keeps its own status. `ok` is printed only once the cleanup succeeded.
+PASSED=0
 exit_cleanup() {
-  cleanup
-  psqlq -c "delete from public.games where id = 'SLKR$S'" >/dev/null 2>&1 || echo "cleanup: could not release the run reservation (SLKR$S)" >&2
-  return 0
+  local rc=$?
+  if cleanup; then
+    psqlq -c "delete from public.games where id = 'SLKR$S'" >/dev/null 2>&1 || { echo "cleanup: could not release the run reservation (SLKR$S)" >&2; [ "$rc" -ne 0 ] || rc=1; }
+  else
+    [ "$rc" -ne 0 ] || rc=1
+  fi
+  [ "$rc" -ne 0 ] || [ "$PASSED" -ne 1 ] || echo "finish-scrabble-session-locks: ok"
+  exit "$rc"
 }
 for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   cand="$(printf '%04x' $((RANDOM % 65536)))"
@@ -85,9 +92,9 @@ done
 S="${RUN^^}" # game ids are upper-cased by the functions: the per-run suffix must already be upper case
 GATE=$((100000 + 0x$RUN))
 trap exit_cleanup EXIT
-cleanup
-# worker outputs live in ONE temp directory that the exit handler removes (also after a failed assertion)
 fail() { echo "FAIL: $*" >&2; exit 1; }
+cleanup || fail "could not clear earlier fixtures of this run id"
+# worker outputs live in ONE temp directory that the exit handler removes (also after a failed assertion)
 # a failed mktemp must stop the run HERE (an empty TMPD would send the worker outputs to /first_A ...): the exit trap releases the reservation
 TMPD="$(mktemp -d)" || fail "could not create the worker output directory"
 [ -n "$TMPD" ] && [ -d "$TMPD" ] || fail "could not create the worker output directory"
@@ -158,14 +165,15 @@ P14=00000000-0000-0000-$RUN-00000000e014
 
 # ---- Case A: a double finish ----------------------------------------------------------------------------------
 CASE=A
-psqlq <<SQL
+psqlq -1 -f - <<SQL || fail "case $CASE: fixture setup failed"
 insert into public.games (id, title, host_token, game_type, status) values ('SLKA$S', 'lock test A', 'tok-slka$S', 'scrabble', 'waiting');
 insert into public.players (id, game_id, name) values ('$P1', 'SLKA$S', 'A'), ('$P2', 'SLKA$S', 'B');
 update public.games set status = 'active' where id = 'SLKA$S';
 insert into public.scrabble_sessions (game_id, turn_order, phase) values ('SLKA$S', array['$P1'::uuid, '$P2'::uuid], 'playing');
 insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('SLKA$S', '$P1', '["A"]', 10, 0), ('SLKA$S', '$P2', '[]', 20, 1);
 SQL
-VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKA$S'")
+VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKA$S'") || fail "case $CASE: could not read the session version"
+[ -n "$VER" ] || fail "case $CASE: fixture setup left no session"
 start_gate
 # each statement is its own -c, so the status is PRINTED (the first line of the output) and judged after the worker is reaped
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.finish_scrabble_session('SLKA$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P1\",\"score\":7}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
@@ -188,14 +196,15 @@ reap "$W1" "case A first backend"
 [ "$(psqlq -c "select (finish_bookkeeping is not null) from public.games where id = 'SLKA$S'")" = "t" ] || fail "case A: the finish owes its bookkeeping marker"
 # ---- Case B: a move racing a finish ----------------------------------------------------------------------------------
 CASE=B
-psqlq <<SQL
+psqlq -1 -f - <<SQL || fail "case $CASE: fixture setup failed"
 insert into public.games (id, title, host_token, game_type, status) values ('SLKB$S', 'lock test B', 'tok-slkb$S', 'scrabble', 'waiting');
 insert into public.players (id, game_id, name) values ('$P3', 'SLKB$S', 'A'), ('$P4', 'SLKB$S', 'B');
 update public.games set status = 'active' where id = 'SLKB$S';
 insert into public.scrabble_sessions (game_id, turn_order, phase) values ('SLKB$S', array['$P3'::uuid, '$P4'::uuid], 'playing');
 insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('SLKB$S', '$P3', '["A"]', 10, 0), ('SLKB$S', '$P4', '[]', 20, 1);
 SQL
-VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKB$S'")
+VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKB$S'") || fail "case $CASE: could not read the session version"
+[ -n "$VER" ] || fail "case $CASE: fixture setup left no session"
 start_gate
 # each statement is its own -c, so the status is PRINTED (the first line of the output) and judged after the worker is reaped
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.finish_scrabble_session('SLKB$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[{\"player_id\":\"$P3\",\"score\":7}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
@@ -217,14 +226,15 @@ reap "$W1" "case B first backend"
 [ "$(psqlq -c "select (select status from public.games where id = 'SLKB$S') || '/' || (select phase from public.scrabble_sessions where game_id = 'SLKB$S')")" = "finished/finished" ] || fail "case B: the finish did not publish the round (game and session finished)"
 # ---- Case C: two moves claiming one version ----------------------------------------------------------------------------------
 CASE=C
-psqlq <<SQL
+psqlq -1 -f - <<SQL || fail "case $CASE: fixture setup failed"
 insert into public.games (id, title, host_token, game_type, status) values ('SLKC$S', 'lock test C', 'tok-slkc$S', 'scrabble', 'waiting');
 insert into public.players (id, game_id, name) values ('$P5', 'SLKC$S', 'A'), ('$P6', 'SLKC$S', 'B');
 update public.games set status = 'active' where id = 'SLKC$S';
 insert into public.scrabble_sessions (game_id, turn_order, phase) values ('SLKC$S', array['$P5'::uuid, '$P6'::uuid], 'playing');
 insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('SLKC$S', '$P5', '["A"]', 10, 0), ('SLKC$S', '$P6', '[]', 20, 1);
 SQL
-VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKC$S'")
+VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKC$S'") || fail "case $CASE: could not read the session version"
+[ -n "$VER" ] || fail "case $CASE: fixture setup left no session"
 start_gate
 # each statement is its own -c, so the status is PRINTED (the first line of the output) and judged after the worker is reaped
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.apply_scrabble_move('SLKC$S', '$VER', '{\"status_message\":\"first\"}'::jsonb, '[{\"player_id\":\"$P5\",\"score\":31}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
@@ -245,14 +255,15 @@ reap "$W1" "case C first backend"
 [ "$(psqlq -c "select score || '/' || (select status_message from public.scrabble_sessions where game_id = 'SLKC$S') from public.scrabble_player_state where game_id = 'SLKC$S' and player_id = '$P5'")" = "31/first" ] || fail "case C: the losing move's write landed (or the winning one did not)"
 # ---- Case D: a finish racing a move that claimed the version first ----------------------------------------------------------------------------------
 CASE=D
-psqlq <<SQL
+psqlq -1 -f - <<SQL || fail "case $CASE: fixture setup failed"
 insert into public.games (id, title, host_token, game_type, status) values ('SLKD$S', 'lock test D', 'tok-slkd$S', 'scrabble', 'waiting');
 insert into public.players (id, game_id, name) values ('$P7', 'SLKD$S', 'A'), ('$P8', 'SLKD$S', 'B');
 update public.games set status = 'active' where id = 'SLKD$S';
 insert into public.scrabble_sessions (game_id, turn_order, phase, bag) values ('SLKD$S', array['$P7'::uuid, '$P8'::uuid], 'playing', '["Z"]');
 insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('SLKD$S', '$P7', '["A"]', 10, 0), ('SLKD$S', '$P8', '[]', 20, 1);
 SQL
-VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKD$S'")
+VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKD$S'") || fail "case $CASE: could not read the session version"
+[ -n "$VER" ] || fail "case $CASE: fixture setup left no session"
 start_gate
 # each statement is its own -c, so the status is PRINTED (the first line of the output) and judged after the worker is reaped
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "select public.apply_scrabble_move('SLKD$S', '$VER', '{\"current_turn_index\":1,\"bag\":[\"A\"]}'::jsonb, '[{\"player_id\":\"$P7\",\"score\":31,\"rack\":[\"Z\"]}]'::jsonb)->>'status'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
@@ -273,14 +284,15 @@ reap "$W1" "case D first backend"
 [ "$(psqlq -c "select (select score from public.scrabble_player_state where game_id = 'SLKD$S' and player_id = '$P7') || '/' || (select current_turn_index from public.scrabble_sessions where game_id = 'SLKD$S') || '/' || (select phase from public.scrabble_sessions where game_id = 'SLKD$S') || '/' || (select status from public.games where id = 'SLKD$S') || '/' || (select rack::text from public.scrabble_player_state where game_id = 'SLKD$S' and player_id = '$P7') || '/' || (select bag::text from public.scrabble_sessions where game_id = 'SLKD$S')")" = '31/1/playing/active/["Z"]/["A"]' ] || fail "case D: the move (score, turn, its rack write and its bag) is not visible together, or the lost finish published something"
 # ---- Case F: a finish racing a session-only writer ----------------------------------------------------------------------------------
 CASE=F
-psqlq <<SQL
+psqlq -1 -f - <<SQL || fail "case $CASE: fixture setup failed"
 insert into public.games (id, title, host_token, game_type, status) values ('SLKF$S', 'lock test F', 'tok-slkf$S', 'scrabble', 'waiting');
 insert into public.players (id, game_id, name) values ('$P11', 'SLKF$S', 'A'), ('$P12', 'SLKF$S', 'B');
 update public.games set status = 'active' where id = 'SLKF$S';
 insert into public.scrabble_sessions (game_id, turn_order, phase) values ('SLKF$S', array['$P11'::uuid, '$P12'::uuid], 'playing');
 insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('SLKF$S', '$P11', '["A"]', 10, 0), ('SLKF$S', '$P12', '[]', 20, 1);
 SQL
-VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKF$S'")
+VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKF$S'") || fail "case $CASE: could not read the session version"
+[ -n "$VER" ] || fail "case $CASE: fixture setup left no session"
 start_gate
 # each statement is its own -c, so the status is PRINTED (the first line of the output) and judged after the worker is reaped
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "update public.scrabble_sessions set status_message = 'leaving' where game_id = 'SLKF$S' returning 'updated'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
@@ -302,14 +314,15 @@ reap "$W1" "case F first backend"
 
 # ---- Case G: a move racing a session-only writer ----------------------------------------------------------------------------------
 CASE=G
-psqlq <<SQL
+psqlq -1 -f - <<SQL || fail "case $CASE: fixture setup failed"
 insert into public.games (id, title, host_token, game_type, status) values ('SLKG$S', 'lock test G', 'tok-slkg$S', 'scrabble', 'waiting');
 insert into public.players (id, game_id, name) values ('$P13', 'SLKG$S', 'A'), ('$P14', 'SLKG$S', 'B');
 update public.games set status = 'active' where id = 'SLKG$S';
 insert into public.scrabble_sessions (game_id, turn_order, phase) values ('SLKG$S', array['$P13'::uuid, '$P14'::uuid], 'playing');
 insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('SLKG$S', '$P13', '["A"]', 10, 0), ('SLKG$S', '$P14', '[]', 20, 1);
 SQL
-VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKG$S'")
+VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKG$S'") || fail "case $CASE: could not read the session version"
+[ -n "$VER" ] || fail "case $CASE: fixture setup left no session"
 start_gate
 # each statement is its own -c, so the status is PRINTED (the first line of the output) and judged after the worker is reaped
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -t -A -c "begin" -c "update public.scrabble_sessions set status_message = 'leaving' where game_id = 'SLKG$S' returning 'updated'" -c "select pg_advisory_xact_lock($GATE)" -c "commit" >"$TMPD/first_$CASE" 2>&1 &
@@ -331,14 +344,15 @@ reap "$W1" "case G first backend"
 
 # ---- Case E: Admin End racing a move -----------------------------------------------------------------------
 CASE=E
-psqlq <<SQL
+psqlq -1 -f - <<SQL || fail "case $CASE: fixture setup failed"
 insert into public.games (id, title, host_token, game_type, status) values ('SLKE$S', 'lock test E', 'tok-slke$S', 'scrabble', 'waiting');
 insert into public.players (id, game_id, name) values ('$P9', 'SLKE$S', 'A'), ('$P10', 'SLKE$S', 'B');
 update public.games set status = 'active' where id = 'SLKE$S';
 insert into public.scrabble_sessions (game_id, turn_order, phase) values ('SLKE$S', array['$P9'::uuid, '$P10'::uuid], 'playing');
 insert into public.scrabble_player_state (game_id, player_id, rack, score, player_order) values ('SLKE$S', '$P9', '["A"]', 10, 0), ('SLKE$S', '$P10', '[]', 20, 1);
 SQL
-VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKE$S'")
+VER=$(psqlq -c "select updated_at from public.scrabble_sessions where game_id = 'SLKE$S'") || fail "case $CASE: could not read the session version"
+[ -n "$VER" ] || fail "case $CASE: fixture setup left no session"
 start_gate
 # the first session ends the game (the games row lock held until the gate opens); the move claims the version read before
 PGAPPNAME=slk-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; update public.games set status = 'finished', finished_at = now() where id = 'SLKE$S'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
@@ -357,4 +371,4 @@ reap "$W1" "case E first backend"
 [ "$(cat "$OUT")" = "lost" ] || fail "case E: expected the move to be 'lost' on an ended game, got '$(cat "$OUT")'"
 [ "$(psqlq -c "select score from public.scrabble_player_state where game_id = 'SLKE$S' and player_id = '$P9'")" = "10" ] || fail "case E: a move was applied over the published result"
 
-echo "finish-scrabble-session-locks: ok"
+PASSED=1

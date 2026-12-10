@@ -604,8 +604,8 @@ do $$
 declare
   v_v timestamptz := pg_temp.mk('GJ1', 15);
 begin
-  perform pg_temp.assert_eq('13 bag as a string', pg_temp.move('GJ1', v_v, '{"bag":"ABC"}', '[]'), 'invalid');
-  perform pg_temp.assert_eq('13 bag as an object', pg_temp.move('GJ1', v_v, '{"bag":{}}', '[]'), 'invalid');
+  perform pg_temp.assert_eq('13 bag as a string', public.apply_scrabble_move('GJ1', v_v, '{"bag":"ABC"}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 bag as an object', public.apply_scrabble_move('GJ1', v_v, '{"bag":{}}', '[]')->>'reason', 'json_shape');
   -- The bag-element cases keep the tile COUNT: the bag holds two tiles, and the payload replaces them with two entries (one of the
   -- wrong type). Only the element-type check can reject them -- a payload that changed the count would also fail the tile
   -- conservation check and prove nothing about the element types.
@@ -618,13 +618,13 @@ begin
   perform pg_temp.assert_eq('13 finish: a numeric tile in the bag (same count)', public.finish_scrabble_session('GJ1', v_v, '{"bag":["P",1]}', '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 a reordered string bag of the same count is valid', pg_temp.move('GJ1', v_v, '{"bag":["Q","P"]}', '[]'), 'applied');
   v_v := (pg_temp.sess('GJ1')).updated_at;
-  perform pg_temp.assert_eq('13 board as a string', pg_temp.move('GJ1', v_v, '{"board":"x"}', '[]'), 'invalid');
-  perform pg_temp.assert_eq('13 an empty board', pg_temp.move('GJ1', v_v, '{"board":[]}', '[]'), 'invalid');
-  perform pg_temp.assert_eq('13 a ragged board', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0}', '[null]')), '[]'), 'invalid');
-  perform pg_temp.assert_eq('13 a numeric cell', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '5')), '[]'), 'invalid');
-  perform pg_temp.assert_eq('13 a cell without a string letter', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":1}')), '[]'), 'invalid');
-  perform pg_temp.assert_eq('13 a string isBlank', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":"false"}')), '[]'), 'invalid');
-  perform pg_temp.assert_eq('13 a missing isBlank', pg_temp.move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A"}')), '[]'), 'invalid');
+  perform pg_temp.assert_eq('13 board as a string', public.apply_scrabble_move('GJ1', v_v, '{"board":"x"}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 an empty board', public.apply_scrabble_move('GJ1', v_v, '{"board":[]}', '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a ragged board', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0}', '[null]')), '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a numeric cell', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '5')), '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a cell without a string letter', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":1,"isBlank":false}')), '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a string isBlank', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":"false"}')), '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a missing isBlank', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A"}')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 finish: a string isBlank', public.finish_scrabble_session('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":"false"}')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 last_move as a number', pg_temp.move('GJ1', v_v, '{"last_move":5}', '[]'), 'invalid');
   -- last_move is validated against ScrabbleLastMove (the board reads last_move.tiles): an object missing a field or with a mistyped one
@@ -739,6 +739,24 @@ begin
   perform pg_temp.assert_eq('16 version unchanged', (pg_temp.sess('GN1')).updated_at, v_v);
 end $$;
 
+-- 16b. A repair never publishes a payload that changes the round's tiles: an ACTIVE game with a finished session whose bag still holds
+--      tiles answers `invalid` (reason `tiles`) to a current-version `{"bag":[]}`, publishes nothing and leaves no bookkeeping marker; the
+--      bare repair still publishes.
+do $$
+declare
+  v_v timestamptz;
+begin
+  perform pg_temp.mk('GR16B', 44);
+  update public.scrabble_sessions set bag = '["P","Q"]'::jsonb, phase = 'finished' where game_id = 'GR16B';
+  v_v := (pg_temp.sess('GR16B')).updated_at;
+  perform pg_temp.assert_eq('16b tile-dropping repair is invalid', public.finish_scrabble_session('GR16B', v_v, '{"bag":[]}', '[]')->>'reason', 'tiles');
+  perform pg_temp.assert_eq('16b nothing published', (pg_temp.g('GR16B')).status, 'active');
+  perform pg_temp.assert_eq('16b no marker', (pg_temp.g('GR16B')).finish_bookkeeping is null, true);
+  perform pg_temp.assert_eq('16b bag untouched', jsonb_array_length((pg_temp.sess('GR16B')).bag), 2);
+  perform pg_temp.assert_eq('16b the bare repair publishes', pg_temp.finish('GR16B', v_v, '{}', '[]'), 'already_finished');
+  perform pg_temp.assert_eq('16b published', (pg_temp.g('GR16B')).status, 'finished');
+end $$;
+
 -- 17. Privileges: every new function is service_role only.
 do $$
 declare
@@ -748,6 +766,7 @@ begin
     'public.finish_scrabble_session(text, timestamptz, jsonb, jsonb, jsonb)',
     'public.apply_scrabble_move(text, timestamptz, jsonb, jsonb, boolean)',
     'public.scrabble_is_int4(text)',
+    'public.scrabble_last_move_ok(jsonb)',
     'public.scrabble_patch_nulls_required_column(jsonb)',
     'public.scrabble_patch_shapes_ok(jsonb)',
     'public.scrabble_state_write_malformed(jsonb)',

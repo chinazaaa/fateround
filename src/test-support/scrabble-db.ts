@@ -88,6 +88,24 @@ export function makeScrabbleDb(init: {
     }
   }
 
+  // mirrors scrabble_state_write_malformed: only known keys, and the right type for each field (a 32-bit integer score, a rack of
+  // tile strings, a nullable integer clock, a boolean flag, an object of stats)
+  const isInt4 = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= -2147483648 && v <= 2147483647
+  function stateWriteMalformed(w: Row): boolean {
+    if (
+      Object.keys(w).some(
+        (k) => !['player_id', 'score', 'rack', 'clock_ms_remaining', 'timed_out', 'stats'].includes(k)
+      )
+    )
+      return true
+    if ('score' in w && !isInt4(w.score)) return true
+    if ('rack' in w && !(Array.isArray(w.rack) && (w.rack as unknown[]).every((t) => typeof t === 'string')))
+      return true
+    if ('clock_ms_remaining' in w && w.clock_ms_remaining !== null && !isInt4(w.clock_ms_remaining)) return true
+    if ('timed_out' in w && typeof w.timed_out !== 'boolean') return true
+    return 'stats' in w && !(w.stats && typeof w.stats === 'object' && !Array.isArray(w.stats))
+  }
+
   // shape only (well-formed, no player twice); `validWrites` adds the target lookup against the current rows
   function wellFormedWrites(writes: unknown): Row[] | null {
     if (!Array.isArray(writes)) return null
@@ -98,8 +116,7 @@ export function makeScrabbleDb(init: {
       if (!UUID_RE.test(w.player_id) && !seatIds.has(w.player_id)) return null
       if (seen.has(w.player_id)) return null
       seen.add(w.player_id)
-      if ('rack' in w && !(Array.isArray(w.rack) && (w.rack as unknown[]).every((t) => typeof t === 'string')))
-        return null
+      if (stateWriteMalformed(w)) return null
     }
     return writes as Row[]
   }
@@ -139,6 +156,13 @@ export function makeScrabbleDb(init: {
     hooks.beforeRpc?.(name, args)
     if (hooks.rpcError) return { data: null, error: { message: hooks.rpcError, code: hooks.rpcErrorCode } }
     if (hooks.rpcResult) return { data: hooks.rpcResult, error: null }
+    // both functions upper-case the id and answer `invalid/game_missing` for a game that does not exist, before anything is read or written
+    if (String(args.p_game_id ?? '').toUpperCase() !== game.id)
+      return ok({
+        status: 'invalid',
+        reason: 'game_missing',
+        ...(name === 'finish_scrabble_session' ? { games_flipped: false } : {}),
+      })
     if (name === 'apply_scrabble_move') {
       if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)
         return ok({ status: 'lost' })
@@ -200,6 +224,9 @@ export function makeScrabbleDb(init: {
           JSON.stringify(repairPatch.turn_order) !== JSON.stringify(session.turn_order)
         )
           return ok({ status: 'invalid', reason: 'turn_order', games_flipped: false })
+        // a payload that changes the round's tiles is rejected exactly as for a live finish (a bare repair changes none)
+        if (!tilesConserved(repairPatch, wellFormed))
+          return ok({ status: 'invalid', reason: 'tiles', games_flipped: false })
         const flipped = game.status === 'active'
         if (flipped) flipGame()
         return ok({ status: 'already_finished', games_flipped: flipped })
@@ -265,12 +292,13 @@ export function makeScrabbleDb(init: {
       if (op !== 'select') directWrites.push(`${op} ${table}`)
       if (op === 'update' && table === 'games') {
         // a `.eq('status', ...)` compare-and-set only matches while the row still has that value
-        if (Object.entries(filters).some(([col, val]) => col !== 'id' && game[col] !== val))
-          return { data: [], error: null }
+        if (Object.entries(filters).some(([col, val]) => game[col] !== val)) return { data: [], error: null }
         Object.assign(game, payload as Row)
         return { data: [{ id: game.id }], error: null }
       }
       if (op === 'update' && table === 'scrabble_sessions') {
+        // every filter (the game id, the `updated_at` version of a compare-and-set) must match the row, else nothing is written
+        if (Object.entries(filters).some(([col, val]) => session[col] !== val)) return { data: [], error: null }
         Object.assign(session, payload as Row)
         // the database trigger advances the version on EVERY write, even when the write supplies the stored timestamp
         session.updated_at = bump()

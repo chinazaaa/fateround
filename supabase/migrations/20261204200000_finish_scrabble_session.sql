@@ -300,7 +300,7 @@ begin
   -- ---- structural validation of the payload (nothing is written until all of it passes) ----
   -- It runs BEFORE the already-finished repair below: a malformed request (an array instead of a patch object, an unknown column)
   -- must never flip the games row or leave a bookkeeping marker. A valid retry of a finish passes it unchanged and still takes the
-  -- repair path (its scores are not re-applied and its tile delta is not checked against the finished board).
+  -- repair path (its scores are not re-applied; its tile counts are compared with the finished board, which a faithful retry leaves unchanged).
   if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_state_writes) is distinct from 'array' then
     return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape', 'games_flipped', false);
   end if;
@@ -340,8 +340,8 @@ begin
 
   -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error. It is checked HERE,
   -- before the already-finished repair below publishes anything: an unconvertible patch must never flip the games row or leave a
-  -- bookkeeping marker. (The checks that depend on the current board, racks and rotation stay after the repair, so a valid retry of
-  -- a finish still repairs.)
+  -- bookkeeping marker. (The checks that depend on the current board, racks and rotation run inside the repair, before it publishes, so a valid
+  -- retry of a finish still repairs.)
   begin
     v_next := jsonb_populate_record(v_session, p_session_patch);
   exception when others then
@@ -408,6 +408,12 @@ begin
     -- pending leave stays `lost`): a supplied rotation that differs from the stored one is `invalid`, an omitted or unchanged one repairs.
     if p_session_patch ? 'turn_order' and v_next.turn_order is distinct from v_session.turn_order then
       return jsonb_build_object('status', 'invalid', 'reason', 'turn_order', 'games_flipped', false);
+    end if;
+    -- The tiles of the round are conserved here too: a current-version payload that creates or drops a tile (a bag emptied, a rack
+    -- changed) is `invalid` exactly as for a live finish, and must not publish a repair. A bare request (an empty patch, no writes)
+    -- changes nothing and always passes; a stale gameplay payload was answered `lost` above.
+    if not public.scrabble_tiles_conserved(v_id, v_session, v_next, p_state_writes) then
+      return jsonb_build_object('status', 'invalid', 'reason', 'tiles', 'games_flipped', false);
     end if;
     -- the instant the result is PUBLISHED (taken right before the games write, after every earlier lock wait)
     v_now := clock_timestamp();

@@ -1,3 +1,4 @@
+import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   GAME_CODE,
@@ -37,7 +38,7 @@ const admin = makeSupabaseStub({
 })
 const anon = makeSupabaseStub({})
 const canReplay = vi.hoisted(() =>
-  vi.fn(async (..._args: unknown[]) => ({ allowed: false }) as { allowed: boolean; round?: unknown })
+  vi.fn(async (..._args: unknown[]) => ({ allowed: false }) as { allowed: boolean; round?: unknown; error?: string })
 )
 const roundCurrent = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => true))
 
@@ -101,5 +102,22 @@ describe('POST /api/games/[code]/play-again — scrabble repair client', () => {
     expect(roundCurrent).not.toHaveBeenCalled()
     const eqs = gameWrites[0].filterCalls.filter((c) => c.method === 'eq').map((c) => c.args[0])
     expect(eqs).not.toContain('sessions_played')
+  })
+
+  it('a failed repair is answered as such (503 updating, 500 internal), never as "Game must be finished"', async () => {
+    canReplay.mockResolvedValue({ allowed: false, error: DB_UPDATING_MESSAGE })
+    const updating = await play()
+    expect(updating.status).toBe(503)
+    expect(await updating.json()).toEqual({ error: DB_UPDATING_MESSAGE })
+    canReplay.mockResolvedValue({ allowed: false, error: INTERNAL_ERROR_MESSAGE })
+    expect((await play()).status).toBe(500)
+    expect(gameWrites).toEqual([])
+  })
+
+  it('a genuinely ineligible replay stays the 400 validation answer', async () => {
+    canReplay.mockResolvedValue({ allowed: false })
+    const res = await play()
+    expect(res.status).toBe(400)
+    expect((await res.json()).error).toMatch(/must be finished/)
   })
 })

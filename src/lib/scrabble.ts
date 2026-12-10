@@ -509,9 +509,12 @@ async function persistSession(
   const status = outcome?.status
   if (status === 'applied') return { won: true }
   if (status === 'lost') return { won: false }
-  // the session that supplied the version no longer exists (Play Again cleared it), or Play Again reopened the lobby (`waiting`)
-  // under a session it left in place: either way the move lost its claim to a normal race, not a server error
-  if (status === 'invalid' && (outcome?.reason === 'session_missing' || outcome?.reason === 'game_waiting'))
+  // the game or session that supplied the version no longer exists (an admin delete cascades the session; Play Again cleared it), or
+  // Play Again reopened the lobby (`waiting`) under a session it left in place: the move lost its claim to a normal race, not a server error
+  if (
+    status === 'invalid' &&
+    (outcome?.reason === 'game_missing' || outcome?.reason === 'session_missing' || outcome?.reason === 'game_waiting')
+  )
     return { won: false }
   return {
     won: false,
@@ -1196,14 +1199,14 @@ export async function decideScrabblePlayAgain(
   supabase: SupabaseClient,
   gameId: string,
   gameStatus: string
-): Promise<{ allowed: boolean; round?: ScrabbleResetRound }> {
+): Promise<{ allowed: boolean; round?: ScrabbleResetRound; error?: string }> {
   if (gameStatus === 'waiting' || gameStatus === 'finished') return { allowed: true }
   if (gameStatus !== 'active') return { allowed: false }
 
   // The round this decision is about, observed BEFORE the session read: the repair below is bound to it, so a replay check that
   // pauses on round A's finished session can never publish a later round B (another Play Again + Start) when it resumes.
   const observed = await loadRoundIdentity(supabase, gameId)
-  if (observed.error) return { allowed: false }
+  if (observed.error) return { allowed: false, error: observed.error }
   const { data: session } = await supabase.from('scrabble_sessions').select('phase').eq('game_id', gameId).maybeSingle()
   if (session?.phase !== 'finished') return { allowed: false }
   // An ACTIVE game whose session is already finished is a round whose result is not published yet (a leave wrote the session and
@@ -1214,7 +1217,10 @@ export async function decideScrabblePlayAgain(
     sessionStartedAt: observed.startedAt,
     sessionsPlayed: observed.sessionsPlayed,
   })
-  if (repaired.error || repaired.skipped) return { allowed: false }
+  // a repair FAILURE (the function not installed yet = the retryable "updating" answer, a database error) is returned as `error` so the
+  // route answers it as such; only a repair that legitimately did not publish (skipped) is plain ineligibility
+  if (repaired.error) return { allowed: false, error: repaired.error }
+  if (repaired.skipped) return { allowed: false }
   return { allowed: true, round: { sessionsPlayed: observed.sessionsPlayed, startedAt: observed.startedAt } }
 }
 

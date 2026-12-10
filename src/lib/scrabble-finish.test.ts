@@ -135,7 +135,7 @@ describe('a non-finishing move is ONE apply_scrabble_move call', () => {
     expect(db.directWrites).toEqual([])
   })
 
-  it('a move that lost the compare-and-swap writes nothing and is reported as skipped (409), never as success or an error', async () => {
+  it('a move that lost the compare-and-swap writes nothing and is reported as skipped (the engine result), never as success or an error', async () => {
     const db = setup()
     // another action claims the version between this request's read and its write
     db.hooks.beforeRpc = () => {
@@ -505,7 +505,7 @@ describe('the turn expiry', () => {
     expect(db.rpcCalls).toEqual([])
   })
 
-  it('an expiry that lost its claim to a move is skipped (409), not reported as an expiry that happened', async () => {
+  it('an expiry that lost its claim to a move is skipped (the engine result), not reported as an expiry that happened', async () => {
     const db = setup({ session: { turn_deadline_at: new Date(Date.now() - 1000).toISOString() } })
     db.hooks.beforeRpc = () => {
       db.session.updated_at = 'a-play-moved-it'
@@ -889,5 +889,132 @@ describe('the fixture mirrors the database on version and rotation', () => {
     expect((await call(['B'])).data).toMatchObject({ status: 'invalid', reason: 'turn_order', games_flipped: false })
     expect(db.game.status).toBe('active')
     expect((await call(db.session.turn_order)).data).toMatchObject({ status: 'already_finished', games_flipped: true })
+  })
+})
+
+describe('a game deleted after the read is a lost claim, not an error', () => {
+  // an admin delete cascades the session; the function answers `invalid/game_missing` for it (the fixture, like the real one, compares the id)
+  const deleteAfterRead = (db: ReturnType<typeof setup>) => {
+    db.hooks.beforeRpc = () => {
+      db.game.id = 'DELETED'
+    }
+  }
+
+  it.each([
+    ['pass', (db: ReturnType<typeof setup>) => processScrabblePass(db.supabase, 'G', 'A')],
+    ['exchange', (db: ReturnType<typeof setup>) => processScrabbleExchange(db.supabase, 'G', 'A', [0])],
+  ])('a %s whose game was deleted meanwhile is skipped (no 500)', async (_name, run) => {
+    const db = setup({ session: { bag: ['X', 'Y', 'Z', 'Q', 'J', 'V', 'W', 'B'] } })
+    deleteAfterRead(db)
+    expect(await run(db)).toEqual({ skipped: true })
+  })
+
+  it('a host finish whose game was deleted meanwhile is skipped (the 409 case), not an internal error', async () => {
+    const db = setup()
+    deleteAfterRead(db)
+    expect(await finishScrabbleGameEarly(db.supabase, 'G')).toEqual({ error: null, skipped: true })
+  })
+})
+
+describe('Play Again surfaces a failed repair instead of reporting an ineligible replay', () => {
+  it('a repair whose function is not installed yet is the retryable "updating" error', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    db.hooks.rpcError = 'Could not find the function public.finish_scrabble_session'
+    db.hooks.rpcErrorCode = 'PGRST202'
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(await decideScrabblePlayAgain(db.supabase, 'G', 'active')).toEqual({
+      allowed: false,
+      error: DB_UPDATING_MESSAGE,
+    })
+    spy.mockRestore()
+  })
+
+  it('a database failure of the repair is the generic internal error', async () => {
+    const db = setup({ session: { phase: 'finished' } })
+    db.hooks.rpcError = 'connection reset'
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(await decideScrabblePlayAgain(db.supabase, 'G', 'active')).toEqual({
+      allowed: false,
+      error: INTERNAL_ERROR_MESSAGE,
+    })
+    spy.mockRestore()
+  })
+
+  it('genuine ineligibility carries no error (a live round, a repair that did not publish)', async () => {
+    expect(await decideScrabblePlayAgain(setup().supabase, 'G', 'active')).toEqual({ allowed: false })
+    const pending = setup({ session: { phase: 'finished', turn_order: ['A'] } })
+    expect(await decideScrabblePlayAgain(pending.supabase, 'G', 'active')).toEqual({ allowed: false })
+  })
+})
+
+describe('the in-memory database answers like the real functions', () => {
+  const finishCall = (db: ReturnType<typeof setup>, writes: Row[], patch: Row = {}, gameId = 'G') =>
+    db.supabase.rpc('finish_scrabble_session', {
+      p_game_id: gameId,
+      p_expected_updated_at: db.session.updated_at,
+      p_session_patch: patch,
+      p_state_writes: writes,
+      p_round: null,
+    })
+
+  it('a request naming another game is invalid/game_missing and writes nothing (move and finish)', async () => {
+    const db = setup()
+    const before = JSON.stringify([db.session, db.states, db.game])
+    const move = await db.supabase.rpc('apply_scrabble_move', {
+      p_game_id: 'NOPE',
+      p_expected_updated_at: db.session.updated_at,
+      p_session_patch: {},
+      p_state_writes: [],
+      p_start_turn_clock: false,
+    })
+    expect(move.data).toEqual({ status: 'invalid', reason: 'game_missing' })
+    expect((await finishCall(db, [], {}, 'NOPE')).data).toMatchObject({ status: 'invalid', reason: 'game_missing' })
+    expect(JSON.stringify([db.session, db.states, db.game])).toBe(before)
+    // the id is matched case-insensitively like the real functions
+    expect((await finishCall(db, [], {}, 'g')).data).toMatchObject({ status: 'finished' })
+  })
+
+  it('a malformed scalar in a state write is invalid and never publishes a repair', async () => {
+    for (const bad of [
+      { player_id: 'A', score: '9' },
+      { player_id: 'A', score: 1.5 },
+      { player_id: 'A', clock_ms_remaining: '5' },
+      { player_id: 'A', timed_out: 'no' },
+      { player_id: 'A', stats: [] },
+      { player_id: 'A', extra: 1 },
+    ]) {
+      const db = setup({ session: { phase: 'finished' } })
+      expect((await finishCall(db, [bad])).data).toMatchObject({ status: 'invalid', reason: 'state_write' })
+      expect(db.game.status).toBe('active')
+    }
+    const ok = setup({ session: { phase: 'finished' } })
+    expect((await finishCall(ok, [{ player_id: 'A', score: 9 }])).data).toMatchObject({ status: 'already_finished' })
+    expect(ok.states[0].score).toBe(10) // a valid score permits the repair without reapplying it
+  })
+
+  it('a repair payload that changes the tiles is invalid and publishes nothing; the bare repair still publishes', async () => {
+    const db = setup({ session: { phase: 'finished', bag: ['X', 'Y'] } })
+    expect((await finishCall(db, [], { bag: [] })).data).toMatchObject({ status: 'invalid', reason: 'tiles' })
+    expect(db.game.status).toBe('active')
+    expect(db.game.finish_bookkeeping).toBeNull()
+    expect((await finishCall(db, [])).data).toMatchObject({ status: 'already_finished', games_flipped: true })
+  })
+
+  it('a direct session update honors its version filter: a second update on the old version matches nothing', async () => {
+    const db = setup()
+    const update = (version: unknown) =>
+      db.supabase.from('scrabble_sessions').update({ status_message: 'x' }).eq('game_id', 'G').eq('updated_at', version)
+    expect((await update('u0')).data).toHaveLength(1)
+    const advanced = db.session.updated_at
+    expect(advanced).not.toBe('u0')
+    expect((await update('u0')).data).toEqual([])
+    expect(db.session.updated_at).toBe(advanced)
+    // filtered only by the right game id it still succeeds; another game id matches nothing
+    expect(
+      (await db.supabase.from('scrabble_sessions').update({ status_message: 'y' }).eq('game_id', 'G')).data
+    ).toHaveLength(1)
+    expect(
+      (await db.supabase.from('scrabble_sessions').update({ status_message: 'z' }).eq('game_id', 'OTHER')).data
+    ).toEqual([])
   })
 })
