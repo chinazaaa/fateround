@@ -1896,7 +1896,12 @@ export async function PATCH(req: NextRequest) {
 }
 
 /** What the removal tells the handler: the host handoff to settle, and the resume token that authorized a seat-owner leave. */
-type LeaveContext = { handoff: HostHandoff | null; resumeToken?: string | null }
+type LeaveContext = {
+  handoff: HostHandoff | null
+  resumeToken?: string | null
+  /** The removal's own error when its seat read-backs were unreadable (the answer was 'unknown'); a later successful read decides. */
+  unconfirmedRemovalError?: string
+}
 
 /**
  * DELETE is a removal followed by ONE database call that settles the host handoff.
@@ -1940,6 +1945,10 @@ export async function DELETE(req: NextRequest) {
       // A Codewords removal that finished the round while the last successor was leaving keeps the host seat and, if its reply was
       // lost, reports a retryable-sounding error: a repeat is refused up front (400 'This round has ended'), so say so.
       if (seatNow === 'present') {
+        // The removal's seat read-backs were unreadable (an answer of 'unknown'), but this later read confirms the seat was kept: the
+        // removal's own error is the true answer (the leave can be repeated), not the earlier uncertainty.
+        if (ctx.unconfirmedRemovalError)
+          return NextResponse.json({ error: ctx.unconfirmedRemovalError }, { status: 500 })
         const noRetry = await codewordsNoRetryResponse(ctx.handoff.gameId, ctx.handoff.gameType)
         if (noRetry) return noRetry
       }
@@ -2156,8 +2165,6 @@ async function settleHostLeave(
 ): Promise<'ok' | 'retained_clear_failed' | 'unresolved'> {
   const admin = getSupabaseAdmin()
   let outcome: SettleOutcome | null = null
-  // An RPC error can follow a commit, so a later attempt of this request can observe a finish that it committed itself.
-  let rpcFailed = false
   for (let attempt = 0; attempt < SETTLE_ATTEMPTS && !outcome; attempt++) {
     const { data, error } = await admin.rpc('settle_host_leave', {
       p_game_id: h.gameId,
@@ -2170,7 +2177,6 @@ async function settleHostLeave(
       p_track_bookkeeping: isWordRushGame(parseGameType(h.gameType)),
     })
     if (!error && data) outcome = data as SettleOutcome
-    else rpcFailed = true
   }
   if (!outcome) {
     console.error(`players: host handoff for ${h.gameId} is unresolved (settle_host_leave unreachable)`)
@@ -2220,9 +2226,9 @@ async function settleHostLeave(
     if (!foreign && (outcome.finished_now || outcome.result_reason === 'host_ended') && outcome.finished_at)
       await runHostLeftBookkeeping(admin, h, outcome.finished_at)
     // The session-bound cleanup belongs to the request that committed the finish (another leave that committed it cleans up after
-    // it): this one runs it for a finish it committed, or may have committed behind an error of its own, and for Two Truths, whose
-    // reveal is repeatable.
-    const ownFinish = outcome.finished_now || rpcFailed || isTwoTruthsGame(parseGameType(h.gameType))
+    // it): this one runs it for a finish it committed and for Two Truths, whose reveal is repeatable. settle_host_leave never commits a
+    // finish itself, so a failed earlier attempt of this request does not make an observed finish its own.
+    const ownFinish = outcome.finished_now || isTwoTruthsGame(parseGameType(h.gameType))
     const cleanup =
       foreign || !ownFinish
         ? { error: null }
@@ -2888,6 +2894,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     // Whether the seat still exists could not be confirmed (after an error, or after a refusal): neither retained nor gone,
     // so neither the removal error (which advises a retry) nor a retained answer is true.
     if (seat === 'unknown') {
+      if (removal.error) ctx.unconfirmedRemovalError = removal.error
       return NextResponse.json({ error: 'Could not confirm that you left the game' }, { status: 500 })
     }
     // Another device continued the retained seat: the removal error's retry advice cannot work with this request's credential.

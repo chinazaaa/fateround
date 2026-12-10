@@ -149,8 +149,10 @@ let failPlayerDelete = false
 let playerDeleteLosesResponse = false
 /** Reading the players table fails (the read-back after an ambiguous delete cannot tell what happened). */
 let failPlayersRead = false
+/** The next N reads of the players table fail, then reads work again. */
+let failPlayersReadCount = 0
 /** The guarded removal answers an error that deleted nothing; 'unreadable' also makes the seat read-back fail afterwards. */
-let removalRejected: 'present' | 'unreadable' | null = null
+let removalRejected: 'present' | 'unreadable' | 'flaky' | null = null
 /** The games read that captures the leaver's host state (before any removal) fails. */
 let failHostStateRead = false
 /** The games read that captures the Word Rush session identity before the roster change fails. */
@@ -256,6 +258,10 @@ function builder(table: string) {
       for (const r of rows) Object.assign(r, patch)
       if (table === 'games') gameUpdateLog.push({ patch, matched: rows.length })
       return { data: rows.map((r) => ({ ...r })), error: null }
+    }
+    if (table === 'players' && failPlayersReadCount > 0) {
+      failPlayersReadCount--
+      return { data: null, error: { message: 'read failed' } }
     }
     if (table === 'players' && failPlayersRead) return { data: null, error: { message: 'read failed' } }
     if (table === 'games' && failGamesReads && failGamesReads.count > 0 && selectedCols === failGamesReads.cols) {
@@ -524,6 +530,8 @@ async function rpc(name: string, args: Record<string, unknown>) {
     // The removal is rejected with an error that left the seat alone (and, for 'unreadable', later reads of the seat fail).
     if (removalRejected) {
       if (removalRejected === 'unreadable') failPlayersRead = true
+      // The three read-backs of the removal fail, later reads work.
+      if (removalRejected === 'flaky') failPlayersReadCount = 3
       return { data: null, error: { message: 'removal failed' } }
     }
     const g = tables.games.find((x) => x.id === a.p_game_id.toUpperCase())
@@ -786,6 +794,7 @@ beforeEach(() => {
   participantDeletes = []
   playerDeleteLosesResponse = false
   failPlayersRead = false
+  failPlayersReadCount = 0
   failHostStateRead = false
   removalRejected = null
   rummy.result = { error: null }
@@ -1323,7 +1332,7 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
     expect(tables.rounds.map((r) => r.status)).toEqual(['active'])
   })
 
-  it('...but one it may have committed itself (the settlement answer was lost, the retry observes the finish) is cleaned up', async () => {
+  it('...and a failed first settlement attempt does not make it own a finish it only observed (the settlement never commits one)', async () => {
     setup('trivia')
     answerWithHandoff = false
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
@@ -1338,28 +1347,6 @@ describe('DELETE /api/players: a finish observed by the settlement is cleaned up
     const res = await leave()
     expect(res.status).toBe(200)
     expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: false, replayed: false })
-    expect(tables.rounds.map((r) => r.status)).toEqual(['finished'])
-  })
-
-  it("a finish that is replaced between the settlement and the cleanup (Play Again, then another host-ended finish) is not this leave's to clean up", async () => {
-    setup('trivia')
-    answerWithHandoff = false
-    tables.rounds = [{ id: 'new', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
-    afterPlayerDelete = () =>
-      Object.assign(tables.games[0], {
-        status: 'finished',
-        result_reason: 'host_ended',
-        finished_at: FINISHED_AT,
-        session_started_at: 'S2',
-      })
-    // The settlement observed the finish at FINISHED_AT (after an error of its own, so it owns the cleanup); by the time the cleanup
-    // reads the row, a NEW session has finished.
-    settleFailBudget = 1
-    afterSettleAnswer = () => Object.assign(tables.games[0], { finished_at: '2026-05-05T06:06:06.000Z' })
-    const res = await leave()
-    expect(res.status).toBe(200)
-    expect(settleResults[0]).toMatchObject({ status: 'finished', finished_now: false, finished_at: FINISHED_AT })
-    // Neither the new session's rounds were closed nor its chat touched by the stale leave.
     expect(tables.rounds.map((r) => r.status)).toEqual(['active'])
   })
 
@@ -1765,6 +1752,17 @@ describe('DELETE /api/players: removal disposition is carried separately from th
     const res = await leave()
     expect(res.status).toBe(500)
     expect(((await res.json()) as { error: string }).error).not.toMatch(/may or may not/)
+    expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
+  })
+
+  it('a Trivia host whose removal fails and whose first three seat reads fail is answered by the final read: seat kept, the removal error stands', async () => {
+    setup('trivia')
+    removalRejected = 'flaky'
+    const res = await leave()
+    expect(res.status).toBe(500)
+    const msg = ((await res.json()) as { error: string }).error
+    expect(msg).toMatch(/try again/i)
+    expect(msg).not.toMatch(/Could not confirm/)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
   })
 
