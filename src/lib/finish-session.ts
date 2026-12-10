@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { DB_UPDATING_MESSAGE, internalErrorMessage, isMissingDbFunction } from '@/lib/api-errors'
-import { recoverFinishBookkeeping } from '@/lib/game-finish'
+import { recoverFinishBookkeeping as recoverFinishBookkeepingUnbounded } from '@/lib/game-finish'
 
 /**
  * Outcome of finishing a round through its transactional database function (`finish_uno_session`).
@@ -38,6 +38,33 @@ export function roundPayload(round?: FinishRound): Record<string, unknown> | nul
     ...(round.sessionStartedAt !== undefined ? { session_started_at: round.sessionStartedAt } : {}),
     ...(round.sessionsPlayed !== undefined ? { sessions_played: round.sessionsPlayed } : {}),
     ...(round.gameDurationSeconds !== undefined ? { game_duration_seconds: round.gameDurationSeconds } : {}),
+  }
+}
+
+/** How long a committed finish waits for its post-commit bookkeeping (the claim RPC included) before answering. */
+export const FINISH_BOOKKEEPING_WAIT_MS = 8000
+
+/**
+ * The post-commit bookkeeping attempt with a deadline, so a stalled `claim_finish_bookkeeping` (or a slow step) never holds
+ * the already-committed finish's response. On the deadline the run is NOT cancelled and nothing is released early: it keeps
+ * going detached (its errors are swallowed here), and if the process dies the durable `finish_bookkeeping` marker and its
+ * lease expiry leave it for the sweep, exactly as for any failed attempt. Reported as `retry` (the marker is kept).
+ * ACCEPTED LIMIT: after the deadline the detached run is not awaited by the request, so on a runtime that freezes the
+ * process once the response is sent it may only finish via the sweep; a lease-fenced, idempotent takeover (H2) covers it.
+ */
+async function recoverFinishBookkeeping(supabase: SupabaseClient, gameId: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const attempt = recoverFinishBookkeepingUnbounded(supabase, gameId).catch((e: unknown) => ({
+    state: 'error' as const,
+    error: e instanceof Error ? e.message : String(e),
+  }))
+  const deadline = new Promise<{ state: 'retry'; error?: undefined }>((resolve) => {
+    timer = setTimeout(() => resolve({ state: 'retry' }), FINISH_BOOKKEEPING_WAIT_MS)
+  })
+  try {
+    return await Promise.race([attempt, deadline])
+  } finally {
+    clearTimeout(timer)
   }
 }
 

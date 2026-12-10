@@ -233,8 +233,10 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     return { status: 'lost', reason: 'game_ended', games_flipped: false }
   const bad = protectedPatchColumn(args.p_session_patch)
   if (bad) return { status: 'invalid', reason: `patch_column: ${bad}`, games_flipped: false }
-  // every write target must exist for THIS game: the function rejects the whole call before changing anything
+  // every CARDS write target must exist for THIS game (the function rejects the whole call before changing anything); a stats-only
+  // credit whose hand a concurrent leave deleted updates zero rows and does not block the finish
   for (const w of args.p_hand_writes as Row[]) {
+    if (!('cards' in w)) continue
     if (!tables.uno_player_hands.some((r) => r.game_id === gameId && r.player_id === w.player_id))
       return { status: 'invalid', reason: 'hand_write', games_flipped: false }
   }
@@ -245,7 +247,7 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
   Object.assign(session, args.p_session_patch as Row, { phase: 'finished', turn_deadline_at: null })
   session.updated_at = `${String(args.p_expected_updated_at)}+finished`
   for (const w of args.p_hand_writes as Row[]) {
-    const row = tables.uno_player_hands.find((r) => r.player_id === w.player_id)
+    const row = tables.uno_player_hands.find((r) => r.game_id === gameId && r.player_id === w.player_id)
     if (row) Object.assign(row, { ...w, player_id: row.player_id })
   }
   const series = args.p_series as { winner_id: string; points: number } | null | undefined
@@ -850,6 +852,37 @@ describe('every Uno finish site is one finish_uno_session call', () => {
       ).toEqual({ error: INTERNAL_ERROR_MESSAGE })
       expect(failed.uno_sessions[0].eliminated_player_ids).toEqual([])
       expect(failed.uno_player_hands[0].cards).toHaveLength(24)
+    })
+  })
+
+  describe('the finish fake mirrors the RPC for a stats-only credit whose hand is gone', () => {
+    const finishArgs = (t: Tables, writes: Record<string, unknown>[]) => ({
+      p_game_id: 'G',
+      p_expected_updated_at: t.uno_sessions[0].updated_at,
+      p_session_patch: {},
+      p_hand_writes: writes,
+      p_series: null,
+      p_spectator_ids: null,
+      p_round: null,
+    })
+    it('a stats-only entry for a missing hand updates zero rows and the finish still commits; a cards entry stays invalid', async () => {
+      const t = going({ uno_series_scoring: false })
+      const hand = t.uno_player_hands.find((h) => h.player_id === 'D')!
+      const keep = t.uno_player_hands.filter((h) => h !== hand)
+      t.uno_player_hands = keep
+      const db = makeDb(t)
+      const bad = (await db.supabase.rpc('finish_uno_session', finishArgs(t, [{ player_id: 'D', cards: [] }]))) as {
+        data: { status: string; reason?: string }
+      }
+      expect(bad.data).toMatchObject({ status: 'invalid', reason: 'hand_write' })
+      const ok = (await db.supabase.rpc(
+        'finish_uno_session',
+        finishArgs(t, [{ player_id: 'D', stats: { x: 1 } }])
+      )) as {
+        data: { status: string }
+      }
+      expect(ok.data.status).toBe('finished')
+      expect(t.games[0].status).toBe('finished')
     })
   })
 

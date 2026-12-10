@@ -11,6 +11,7 @@ import {
   isWildCard,
   activeColor,
   unoNextTurnIndex,
+  activePlayerCount,
   hasPlayableCard,
   parseUnoRules,
   rotateActiveHands,
@@ -305,6 +306,14 @@ describe('unoNextTurnIndex', () => {
     const h = hands(['a', 'b', 'c'])
     h[1].cards = [] // b is out
     expect(unoNextTurnIndex(s, h, 0, 1, 1)).toBe(2)
+  })
+  it('the active-player count excludes a departed seat whose hand row is still visible (Reverse then acts as a Skip)', () => {
+    const three = session({ turn_order: ['a', 'b', 'c'], left_player_ids: ['c'] })
+    expect(activePlayerCount(three, hands(['a', 'b', 'c']))).toBe(2)
+    expect(activePlayerCount(session({ turn_order: ['a', 'b', 'c'] }), hands(['a', 'b', 'c']))).toBe(3)
+    expect(
+      activePlayerCount(session({ turn_order: ['a', 'b', 'c'], eliminated_player_ids: ['b'] }), hands(['a', 'b', 'c']))
+    ).toBe(2)
   })
   it('skips a departed Team-Up seat whose hand row is still visible', () => {
     const s = session({ turn_order: ['a', 'b', 'c', 'd'], left_player_ids: ['b'] })

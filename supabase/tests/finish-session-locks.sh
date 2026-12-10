@@ -166,11 +166,17 @@ cleanup() {
   # stop and reap every background client this run started (they may never have reached the server)
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$w" 2>/dev/null || true; done
-  [ -n "$TMPD" ] && rm -rf "$TMPD"
+  # a temp-file removal failure must not skip the database cleanup and the reservation release below (set -e would exit the trap
+  # here): note it, keep the earlier status, and carry on
+  if [ -n "$TMPD" ]; then
+    rm -rf "$TMPD" || { echo "cleanup: could not remove the temp directory $TMPD" >&2; [ "$rc" -ne 0 ] || rc=1; }
+  fi
   cleanup_fixtures || { [ "$rc" -ne 0 ] || rc=1; }
   # the namespace is released LAST: until the fixtures are gone no other run can draw this RUN
   [ -n "$NS_PID" ] && { kill "$NS_PID" 2>/dev/null || true; wait "$NS_PID" 2>/dev/null || true; }
-  [ -n "$NS_OUT" ] && rm -f "$NS_OUT"
+  if [ -n "$NS_OUT" ]; then
+    rm -f "$NS_OUT" || { echo "cleanup: could not remove $NS_OUT" >&2; [ "$rc" -ne 0 ] || rc=1; }
+  fi
   exit "$rc"
 }
 trap cleanup EXIT

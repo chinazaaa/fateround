@@ -539,6 +539,17 @@ export function isUnoPlayerOut(handCount: number, spectator?: boolean | null): b
  * -1 reversed), skipping players who are out of cards or knocked out by the
  * High Stakes 25-card limit.
  */
+/**
+ * Seats out of the rotation by id: knocked out (High Stakes / Mercy) OR departed. A Team-Up leaver publishes the departure marker
+ * before the hand row is deleted, so a seat in left_player_ids is out even while its hand is still visible (apply_uno_move refuses
+ * a turn on a departed seat). The turn traversal and the active-player count must both use this one set.
+ */
+function unoOutOfRotationIds(session: UnoSession): Set<string> {
+  const out = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
+  for (const id of unoLeftPlayerIds(session)) out.add(id)
+  return out
+}
+
 export function unoNextTurnIndex(
   session: UnoSession,
   hands: UnoPlayerHand[],
@@ -550,10 +561,7 @@ export function unoNextTurnIndex(
   const len = order.length
   if (len === 0) return 0
   const dir = direction < 0 ? -1 : 1
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
-  // A Team-Up leaver publishes the departure marker before the hand row is deleted: a seat in left_player_ids is out even while
-  // its hand is still visible (apply_uno_move refuses a turn on a departed seat).
-  for (const id of unoLeftPlayerIds(session)) eliminated.add(id)
+  const eliminated = unoOutOfRotationIds(session)
 
   let idx = fromIndex
   for (let s = 0; s < steps; s += 1) {
@@ -571,8 +579,9 @@ export function unoNextTurnIndex(
   return idx
 }
 
-function activePlayerCount(session: UnoSession, hands: UnoPlayerHand[]): number {
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
+/** Seats still in the rotation with cards: departed (even before their hand row is deleted) and knocked-out seats do not count. */
+export function activePlayerCount(session: UnoSession, hands: UnoPlayerHand[]): number {
+  const eliminated = unoOutOfRotationIds(session)
   return (session.turn_order ?? []).filter((id) => !eliminated.has(id) && unoHandCount(hands, id) > 0).length
 }
 
@@ -1205,7 +1214,7 @@ function playerOutPatch(
     }
   }
 
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
+  const eliminated = unoOutOfRotationIds(session)
   const remaining = (session.turn_order ?? []).filter(
     (id) => id !== playerId && !eliminated.has(id) && unoHandCount(hands, id) > 0
   )
@@ -1869,9 +1878,8 @@ export function rotateActiveHands(
   handMap: Map<string, UnoCard[]>,
   direction: number
 ): { playerId: string; cards: UnoCard[] }[] {
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
   // Departed Team-Up seats neither give nor receive a hand, even while their hand row is still visible (the delete follows the marker).
-  for (const id of unoLeftPlayerIds(session)) eliminated.add(id)
+  const eliminated = unoOutOfRotationIds(session)
   const seq = (session.turn_order ?? []).filter((id) => !eliminated.has(id) && (handMap.get(id)?.length ?? 0) > 0)
   const n = seq.length
   if (n < 2) return seq.map((id) => ({ playerId: id, cards: handMap.get(id) ?? [] }))

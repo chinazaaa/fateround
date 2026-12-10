@@ -5,7 +5,7 @@ const recover = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/game-finish', () => ({ recoverFinishBookkeeping: recover }))
 
 import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
-import { callFinishRpc, roundPayload } from './finish-session'
+import { callFinishRpc, roundPayload, FINISH_BOOKKEEPING_WAIT_MS } from './finish-session'
 
 const call = (rpcResult: { data?: unknown; error?: unknown }, gameRow?: { data?: unknown; error?: unknown }) =>
   callFinishRpc(
@@ -36,6 +36,26 @@ describe('callFinishRpc', () => {
   it('finished: won, and the bookkeeping owed by that flip runs', async () => {
     expect(await call({ data: { status: 'finished', games_flipped: true } })).toEqual({ won: true })
     expect(recover).toHaveBeenCalledTimes(1)
+  })
+
+  it('a stalled bookkeeping claim does not hold the committed finish: answers won after the deadline, marker left to the sweep', async () => {
+    vi.useFakeTimers()
+    try {
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+      recover.mockReturnValue(new Promise(() => {})) // never settles
+      const p = call({ data: { status: 'finished', games_flipped: true } })
+      await vi.advanceTimersByTimeAsync(FINISH_BOOKKEEPING_WAIT_MS + 1)
+      expect(await p).toEqual({ won: true })
+      expect(err).toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a rejecting bookkeeping attempt is logged, never thrown into the committed finish', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    recover.mockRejectedValue(new Error('boom'))
+    expect(await call({ data: { status: 'finished', games_flipped: true } })).toEqual({ won: true })
   })
 
   it('finished without a flip (game already ended otherwise): no bookkeeping run', async () => {

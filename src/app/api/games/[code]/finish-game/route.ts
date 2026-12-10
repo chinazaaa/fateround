@@ -131,10 +131,28 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   const lastSession = snapshotCountRes.data?.[0]?.session_number ?? 0
 
   // Resolve winners before the snapshot so per-session winner names survive play-again resets.
+  const isUno = isUnoGame(gameType) && !inLobby
   const resolveWinnerNames = async (): Promise<string[]> => {
     try {
       const winnerIds = await resolveWinners(admin, gameId, gameType)
       if (winnerIds && winnerIds.length > 0) {
+        // `resolveWinners` reads the CURRENT UNO session by game id, not by round. If round B finished while this request
+        // (which observed round A) was reading, the ids are B's: keep them only when the round generation is still the
+        // one this request observed after the read (generations only move forward, so an unchanged generation after
+        // the read means the read happened inside it).
+        if (isUno) {
+          const { data: gen } = await admin
+            .from('games')
+            .select('session_started_at, sessions_played')
+            .eq('id', gameId)
+            .maybeSingle()
+          if (
+            !gen ||
+            gen.session_started_at !== (game.session_started_at ?? null) ||
+            gen.sessions_played !== game.sessions_played
+          )
+            return []
+        }
         const { data: nameRows } = await admin.from('players').select('id, name').in('id', winnerIds)
         if (nameRows) return nameRows.map((r) => r.name as string)
       }
@@ -154,6 +172,9 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // run the existence select before either insert commits (the CAS winner racing a losing request that rereads the finished
   // round, or two such losers); both then insert and history lists that round twice. A unique index plus ON CONFLICT DO
   // NOTHING would close it and is left to a separate migration.
+  // A snapshot written here carries `snapshot_data.unoRound` (the generation key). Rows without it are legacy ordinal rows
+  // (`lastSession + 1`): the same number can later belong to a different round after Play Again, so only a row carrying
+  // this round's marker proves the round was saved.
   const unoRound = game.sessions_played ?? 1
   const saveSnapshot = async (idempotent = false) => {
     if (snapshotVotes.length === 0 && winnerNames.length === 0) return
@@ -163,6 +184,7 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
         .select('id')
         .eq('game_id', gameId)
         .eq('session_number', unoRound)
+        .eq('snapshot_data->>unoRound', String(unoRound))
         .limit(1)
       if (existingErr) console.error('Failed to check game snapshot:', existingErr.message)
       if (existing && existing.length > 0) return
@@ -175,13 +197,13 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
         participants: snapshotParticipants,
         gameType: game.game_type,
         winnerNames,
+        ...(idempotent ? { unoRound } : {}),
       },
     })
     if (snapErr) console.error('Failed to save game snapshot:', snapErr.message)
   }
   // An ACTIVE UNO round's snapshot is written only by the request that WINS the round-bound claim below (two host requests, or a
   // host request and a natural finish, would otherwise each insert the round's snapshot and profile history would list it twice).
-  const isUno = isUnoGame(gameType) && !inLobby
   if (!isUno) await saveSnapshot()
 
   // Word Rush's Play Again deletes the rows the post-finish bookkeeping reads, so the host's finish takes

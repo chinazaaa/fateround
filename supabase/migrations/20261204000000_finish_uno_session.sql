@@ -195,6 +195,14 @@ begin
     end if;
   end if;
 
+  -- A malformed payload is `invalid` and writes nothing, on EVERY path: this runs before the already-finished repair below (which
+  -- publishes the game and writes its bookkeeping marker), so a `[]` patch can never publish a repair. The repair itself stays
+  -- independent of old hand rows and of the patch's contents, so a valid retry can still publish a finished session.
+  if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_hand_writes) is distinct from 'array'
+     or (p_series is not null and jsonb_typeof(p_series) is distinct from 'object') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape', 'games_flipped', false);
+  end if;
+
   -- Already finished: never re-rank / re-award / rewrite.
   -- Only complete the flip of a game that is still ACTIVE (a replayed game is back to `waiting` and keeps this
   -- finished session row until it is re-dealt: a stale request must not finish it again).
@@ -230,9 +238,7 @@ begin
   end if;
 
   -- ---- validation (nothing is written until all of it passes) ----
-  if jsonb_typeof(p_session_patch) <> 'object' or jsonb_typeof(p_hand_writes) <> 'array' then
-    return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape', 'games_flipped', false);
-  end if;
+  -- (the top-level payload shape was checked above, before the already-finished repair)
 
   select string_agg(k, ',') into v_bad
     from jsonb_object_keys(p_session_patch) as k
@@ -262,6 +268,14 @@ begin
   if p_session_patch ? 'turn_order'
      and (array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).turn_order) > 1
           or array_lower((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).turn_order, 1) is distinct from 1) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end if;
+  -- the other array columns must be flat too: PostgreSQL stores a nested `{{x}}` literal in a text[] / uuid[] column, and the turn
+  -- logic builds a Set whose member is an array, so it never recognises the id (empty and flat lists stay valid)
+  if (p_session_patch ? 'eliminated_player_ids'
+      and array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).eliminated_player_ids) > 1)
+     or (p_session_patch ? 'finish_order'
+      and array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).finish_order) > 1) then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
   end if;
 
@@ -533,6 +547,15 @@ begin
   -- an array column must be one-dimensional (array_remove and the turn logic assume it)
   if p_session_patch ? 'turn_order'
      and array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).turn_order) > 1 then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
+  end if;
+  -- the other array columns must be flat too (a nested `{{x}}` literal is stored by PostgreSQL in a text[] / uuid[] column; the turn
+  -- logic builds a Set whose member is an array and never recognises the id). Judged on what the patch WRITES, so a stored row
+  -- is never what rejects an unrelated move; empty and flat lists stay valid.
+  if (p_session_patch ? 'eliminated_player_ids'
+      and array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).eliminated_player_ids) > 1)
+     or (p_session_patch ? 'finish_order'
+      and array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).finish_order) > 1) then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
   end if;
   -- the resulting rotation must still contain the seat on turn: an index that names no seat leaves a playing session nobody can act on

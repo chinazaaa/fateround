@@ -27,16 +27,22 @@ const snapshotInserts: unknown[] = []
 // session_numbers that already have a game_snapshots row; the select answers only for the round it filters on (a select
 // with no session_number filter matches any of them, as the database would)
 let existingRounds: number[] = []
+// legacy ordinal rows (written before snapshots carried the round marker `snapshot_data.unoRound`): they hold a session_number only
+let legacyRounds: number[] = []
+// the generation (session_started_at / sessions_played) as read AFTER the winner read; null answers the request's own round
+let afterWinnerRead: Record<string, unknown> | null = null
 let votes: unknown[] = [{ id: 'v1' }]
 // winner ids as resolved per call (the last entry repeats), and the players table name rows
 let winnerReads: (string[] | null)[] = [null]
 let winnerCalls = 0
 const supabase = makeSupabaseStub({
-  games: ({ op, payload }) => {
+  games: ({ op, payload, selects }) => {
     if (op === 'update') {
       resultReasonUpdates.push(payload)
       return { data: null, error: null }
     }
+    // the generation check that follows a UNO winner read is its own select (it must not consume the lost-CAS reread)
+    if (selects[0] === 'session_started_at, sessions_played') return { data: afterWinnerRead ?? game, error: null }
     gameSelects += 1
     return { data: gameSelects > 1 && reread ? reread : game, error: null }
   },
@@ -45,9 +51,17 @@ const supabase = makeSupabaseStub({
   players: () => ({ data: [{ id: 'p1', name: 'Ada' }], error: null }),
   game_snapshots: ({ op, payload, filters }) => {
     if (op === 'insert') snapshotInserts.push(payload)
+    const marker = filters['snapshot_data->>unoRound']
     const hit =
       op === 'select' &&
-      existingRounds.some((r) => filters.session_number === undefined || filters.session_number === r)
+      (existingRounds.some(
+        (r) =>
+          (filters.session_number === undefined || filters.session_number === r) &&
+          (marker === undefined || marker === String(r))
+      ) ||
+        legacyRounds.some(
+          (r) => (filters.session_number === undefined || filters.session_number === r) && marker === undefined
+        ))
     return { data: hit ? [{ id: 's1' }] : null, error: null }
   },
 })
@@ -73,6 +87,8 @@ beforeEach(() => {
   resultReasonUpdates.length = 0
   snapshotInserts.length = 0
   existingRounds = []
+  legacyRounds = []
+  afterWinnerRead = null
   votes = [{ id: 'v1' }]
   winnerReads = [null]
   winnerCalls = 0
@@ -166,6 +182,36 @@ describe('POST /api/games/[code]/finish-game — a lost UNO compare-and-set is n
     existingRounds = [2]
     await post()
     expect(snapshotInserts).toHaveLength(1)
+  })
+
+  it('a legacy ordinal row with the same number is not proof this round was saved: the round snapshot is still written', async () => {
+    // before this change a snapshot was keyed `lastSession + 1`, so round 2's number can belong to an earlier round's row
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    reread = { status: 'finished', ...round }
+    legacyRounds = [2]
+    await post()
+    expect(snapshotInserts).toHaveLength(1)
+    const saved = snapshotInserts[0] as { session_number: number; snapshot_data: { unoRound: number } }
+    expect(saved.session_number).toBe(2)
+    // generation-keyed rows carry the marker that makes them recognisable
+    expect(saved.snapshot_data.unoRound).toBe(2)
+  })
+
+  it("does not save another round's winner under this round's key (the generation moved during the winner read)", async () => {
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    reread = { status: 'waiting', ...round, sessions_played: 3 }
+    afterWinnerRead = { ...round, sessions_played: 3 }
+    votes = []
+    winnerReads = [['p1']]
+    expect((await post()).status).toBe(409)
+    expect(snapshotInserts).toEqual([])
+    // the recovery read is bound the same way
+    gameSelects = 0
+    reread = { status: 'finished', ...round }
+    winnerReads = [null, ['p1']]
+    winnerCalls = 0
+    expect((await post()).status).toBe(400)
+    expect(snapshotInserts).toEqual([])
   })
 
   it("an earlier round's snapshot does not stop this round's snapshot from saving", async () => {

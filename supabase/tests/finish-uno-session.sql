@@ -1267,4 +1267,35 @@ begin
   perform pg_temp.assert_eq('6by move: ... and flagged', (select spectator from public.players where id = pg_temp.pid(563)), true);
 end $$;
 
+-- 6bz: review fixes. (a) a malformed payload is `invalid` and writes nothing even when the session is ALREADY finished and the
+-- game still active (the repair path must not publish it), while a valid retry still publishes the repair; (b) a nested
+-- (multi-dimensional) eliminated_player_ids / finish_order is `invalid` on move and finish, flat and empty lists stay valid.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZB1', 57, false);
+  v_w timestamptz := pg_temp.mk('GZB2', 58, false);
+begin
+  update public.uno_sessions set phase = 'finished' where game_id = 'GZB1';
+  perform pg_temp.assert_eq('6bz repair: [] patch is invalid', public.finish_uno_session('GZB1', v_v, '[]'::jsonb, '[]'::jsonb)->>'reason', 'payload_shape');
+  perform pg_temp.assert_eq('6bz repair: non-array hand writes are invalid', public.finish_uno_session('GZB1', v_v, '{}'::jsonb, '{}'::jsonb)->>'reason', 'payload_shape');
+  perform pg_temp.assert_eq('6bz repair: scalar series is invalid', public.finish_uno_session('GZB1', v_v, '{}'::jsonb, '[]'::jsonb, '3'::jsonb)->>'reason', 'payload_shape');
+  perform pg_temp.assert_eq('6bz repair: nothing published by the refusals', ((pg_temp.g('GZB1')).status, (pg_temp.g('GZB1')).finish_bookkeeping is null)::text, '(active,t)');
+  perform pg_temp.assert_eq('6bz repair: a valid retry publishes it', public.finish_uno_session('GZB1', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'already_finished');
+  perform pg_temp.assert_eq('6bz repair: ... and the game is finished', (pg_temp.g('GZB1')).status, 'finished');
+
+  perform pg_temp.assert_eq('6bz finish: nested eliminated_player_ids', public.finish_uno_session('GZB2', v_w,
+    jsonb_build_object('eliminated_player_ids', '{{' || pg_temp.pid(582) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6bz finish: nested finish_order', public.finish_uno_session('GZB2', v_w,
+    jsonb_build_object('finish_order', '{{' || pg_temp.pid(582) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6bz move: nested eliminated_player_ids', public.apply_uno_move('GZB2', v_w,
+    jsonb_build_object('eliminated_player_ids', '{{' || pg_temp.pid(582) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6bz move: nested finish_order', public.apply_uno_move('GZB2', v_w,
+    jsonb_build_object('finish_order', '{{' || pg_temp.pid(582) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('6bz refusals wrote nothing', (pg_temp.sess('GZB2')).updated_at = v_w, true);
+  perform pg_temp.assert_eq('6bz move: a flat and an empty list are valid', public.apply_uno_move('GZB2', v_w,
+    jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(583)), 'finish_order', '[]'::jsonb), '[]'::jsonb)->>'status', 'applied');
+  perform pg_temp.assert_eq('6bz finish: a flat eliminated list is valid', public.finish_uno_session('GZB2', (pg_temp.sess('GZB2')).updated_at,
+    jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(583), pg_temp.pid(582))), '[]'::jsonb)->>'status', 'finished');
+end $$;
+
 rollback;
