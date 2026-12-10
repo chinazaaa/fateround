@@ -5,7 +5,6 @@ import { getSupabaseAdmin } from '@/lib/supabase-admin'
 import { assertPlayer } from '@/lib/game-admin'
 import type { Game } from '@/types'
 import { parseJsonBody } from '@/lib/parse-body'
-import { isMissingDbFunction } from '@/lib/api-errors'
 
 /**
  * Self sit-out during active play: the inverse of {@link ../promote/route}. A seated
@@ -61,44 +60,16 @@ export async function POST(req: NextRequest) {
     })
   }
 
-  // The flip runs in ONE transaction under the games lock the UNO moves take (spectate_player: games -> session -> players), so it is
-  // ordered against a move that hands the turn to this seat; a seat that holds the turn of a live round cannot walk away from it.
-  const { data: result, error: rpcError } = await supabase.rpc('spectate_player', {
-    p_game_id: gameId,
-    p_player_id: authPlayerId,
-  })
-  type SpectatedPlayer = { id: string; name: string; gender: string | null; identity_gender: string | null }
-  let updated: SpectatedPlayer
-  if (rpcError && isMissingDbFunction(rpcError, 'spectate_player')) {
-    // the image went live before the migration: the unlocked flip, as before
-    const { data: legacy, error: legacyError } = await supabase
-      .from('players')
-      .update({ spectator: true })
-      .eq('id', authPlayerId)
-      .eq('game_id', gameId)
-      .select()
-      .single()
-    if (legacyError || !legacy) {
-      return NextResponse.json({ error: legacyError?.message ?? 'Failed to update player' }, { status: 500 })
-    }
-    updated = legacy
-  } else {
-    if (rpcError) return NextResponse.json({ error: rpcError.message ?? 'Failed to update player' }, { status: 500 })
-    const outcome = result as { status?: string; player?: SpectatedPlayer } | null
-    if (outcome?.status === 'turn_holder') {
-      return NextResponse.json(
-        { error: "It's your turn. Play or draw first, then switch to watching." },
-        { status: 409 }
-      )
-    }
-    if (outcome?.status === 'game_inactive') {
-      return NextResponse.json({ error: 'Game is not in progress' }, { status: 400 })
-    }
-    if (outcome?.status === 'player_missing') return NextResponse.json({ error: 'Player not found' }, { status: 404 })
-    if ((outcome?.status !== 'applied' && outcome?.status !== 'already') || !outcome.player) {
-      return NextResponse.json({ error: 'Failed to update player' }, { status: 500 })
-    }
-    updated = outcome.player
+  const { data: updated, error: updateError } = await supabase
+    .from('players')
+    .update({ spectator: true })
+    .eq('id', authPlayerId)
+    .eq('game_id', gameId)
+    .select()
+    .single()
+
+  if (updateError || !updated) {
+    return NextResponse.json({ error: updateError?.message ?? 'Failed to update player' }, { status: 500 })
   }
 
   return NextResponse.json({

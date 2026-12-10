@@ -438,41 +438,6 @@ $$;
 revoke execute on function public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], jsonb) from public, anon, authenticated;
 grant execute on function public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], jsonb) to service_role;
 
--- ONE seat-eligibility predicate for every seat a UNO move targets (the turn handoff, a cards write). Answers why the seat cannot act:
---   'departed'   in left_player_ids (a Team-Up leaver whose hand row may still be visible),
---   'eliminated' in the elimination list of the RESULTING session,
---   'spectator'  a STORED spectator (switched to watching, or a Team-Up leave pause): reads players.spectator with the row locked
---                FOR SHARE, so the flag is judged under lock (lock order games -> session -> hands -> players);
--- or NULL when the seat may act. Whether the seat HOLDS cards is a separate check (it depends on the move's own hand writes).
-create or replace function public.uno_seat_block(p_game_id text, p_player_id uuid, p_left jsonb, p_eliminated text[])
-returns text
-language plpgsql
-security definer
-set search_path = public, pg_temp
-as $$
-declare
-  v_spectator boolean;
-begin
-  if p_player_id is null then
-    return null;
-  end if;
-  if coalesce(p_left, '[]'::jsonb) ? p_player_id::text then
-    return 'departed';
-  end if;
-  if p_player_id::text = any (coalesce(p_eliminated, array[]::text[])) then
-    return 'eliminated';
-  end if;
-  select p.spectator into v_spectator from public.players p where p.game_id = p_game_id and p.id = p_player_id for share;
-  if v_spectator is true then
-    return 'spectator';
-  end if;
-  return null;
-end;
-$$;
-
-revoke execute on function public.uno_seat_block(text, uuid, jsonb, text[]) from public, anon, authenticated;
-grant execute on function public.uno_seat_block(text, uuid, jsonb, text[]) to service_role;
-
 -- A NON-finishing UNO move in ONE transaction.
 --
 -- A move used to write the session row and then, in separate statements, the hand rows, the stats and the out-player's spectator flag,
@@ -510,7 +475,6 @@ declare
   v_bad text;
   v_cols text;
   v_elem jsonb;
-  v_block text;
 begin
   if p_game_id is null or p_expected_updated_at is null or p_session_patch is null or p_hand_writes is null then
     raise exception 'apply_uno_move: game id, expected version, session patch and hand writes are required';
@@ -653,8 +617,12 @@ begin
   -- cleanup would delete the cards just handed over), and a row that still exists (the rows are locked here, so a delete cannot slip
   -- in before the write: an UPDATE of zero rows would report success with only half of an exchange written). A stats-only write is
   -- unaffected: it never moves cards, and a departed penalty setter's counters are still credited.
-  -- (the departed / eliminated / spectator judgement of a cards write is the shared predicate uno_seat_block, applied below once the
-  -- hand rows are locked: lock order games -> session -> hands -> players)
+  if exists (
+    select 1 from jsonb_array_elements(p_hand_writes) e
+     where e ? 'cards' and coalesce(v_next.left_player_ids, '[]'::jsonb) ? (((e->>'player_id')::uuid)::text)
+  ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_departed');
+  end if;
   if (select count(*) from (
         select 1 from public.uno_player_hands h
          where h.game_id = v_id
@@ -664,18 +632,6 @@ begin
      <> (select count(*) from jsonb_array_elements(p_hand_writes) e where e ? 'cards') then
     return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_missing');
   end if;
-  -- ONE eligibility predicate for every seat a move targets (uno_seat_block: departed, eliminated in the RESULTING list, or a STORED
-  -- spectator read with the players row locked FOR SHARE, so the spectate transaction cannot flip the flag between this read and the
-  -- commit). A cards write: a departed seat never takes one (a Team-Up leave records the departure before it deletes the hand); an
-  -- eliminated or watching seat takes none either, except the EMPTY hand a knockout / going out writes. `hand_write_watching` is a
-  -- roster race (the seat switched to watching after the producer read it), the caller answers it as a lost claim.
-  for v_elem in select * from jsonb_array_elements(p_hand_writes) e where e ? 'cards' loop
-    v_block := public.uno_seat_block(v_id, (v_elem->>'player_id')::uuid, v_next.left_player_ids, v_next.eliminated_player_ids);
-    if v_block = 'departed' or (v_block is not null and jsonb_array_length(v_elem->'cards') > 0) then
-      return jsonb_build_object('status', 'invalid',
-        'reason', 'hand_write_' || case v_block when 'spectator' then 'watching' else v_block end);
-    end if;
-  end loop;
   if p_spectator_ids is not null
      and (array_ndims(p_spectator_ids) > 1
           or (select count(distinct sid) from unnest(p_spectator_ids) sid) <> cardinality(p_spectator_ids)
@@ -708,28 +664,27 @@ begin
   ) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_without_hand');
   end if;
-  -- ... and it must be an ELIGIBLE seat by the shared predicate (uno_seat_block), judged in the RESULTING state when the move changes
-  -- the turn, the phase or the elimination list (so the standalone UNO call, which keeps all three, stays valid during a Team-Up leave
-  -- pause that leaves the turn on a leaver's seat):
-  --   * not knocked out by the RESULTING elimination list (a patch that hands the turn to B and eliminates B in the same move passes
-  --     the hand check while B still holds cards, leaving a seat on turn that is watching);
-  --   * not DEPARTED (left_player_ids, which a move cannot change: a producer working from a snapshot that predates a leave);
-  --   * not a STORED spectator (switched to watching, or a Team-Up leave pause that keeps the hand), read with the players row locked
-  --     FOR SHARE: the spectate transaction takes the same games lock first, so a switch is ordered strictly before this check
-  --     (`turn_seat_watching`, a roster race the caller answers as a lost claim) or after the commit (where spectate_player refuses a
-  --     seat that holds the turn).
-  if v_next.current_turn_index is distinct from v_session.current_turn_index
-     or v_next.phase is distinct from v_session.phase
-     or v_next.eliminated_player_ids is distinct from v_session.eliminated_player_ids then
-    v_block := public.uno_seat_block(v_id, v_next.turn_order[v_next.current_turn_index + 1], v_next.left_player_ids, v_next.eliminated_player_ids);
-    if v_block is not null then
-      return jsonb_build_object('status', 'invalid',
-        'reason', 'turn_seat_' || case v_block when 'spectator' then 'watching' else v_block end);
-    end if;
+  -- ... and it must not be a seat the RESULTING elimination list knocked out: a patch that hands the turn to B and adds B to
+  -- `eliminated_player_ids` in the same move passes the hand check while B still holds cards, and would leave a playing round whose
+  -- seat on turn is watching (in an untimed round nobody can advance it). Judged when the move changes the turn, the phase or the
+  -- elimination list, so the standalone UNO call (which keeps all three) stays valid during a Team-Up leave pause.
+  if (v_next.current_turn_index is distinct from v_session.current_turn_index
+      or v_next.phase is distinct from v_session.phase
+      or v_next.eliminated_player_ids is distinct from v_session.eliminated_player_ids)
+     and v_next.turn_order[v_next.current_turn_index + 1]::text = any (coalesce(v_next.eliminated_player_ids, array[]::text[])) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_eliminated');
+  end if;
+  -- ... nor a seat that has DEPARTED (left_player_ids, which a move cannot change): a producer working from a snapshot that
+  -- predates a leave could hand the turn to a seat that can no longer act. Same judgement condition as above, minus the
+  -- elimination list (a departure list that changed was rejected earlier).
+  if (v_next.current_turn_index is distinct from v_session.current_turn_index
+      or v_next.phase is distinct from v_session.phase)
+     and coalesce(v_next.left_player_ids, '[]'::jsonb) ? (v_next.turn_order[v_next.current_turn_index + 1])::text then
+    return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_departed');
   end if;
   -- ... nor a seat this same move makes a SPECTATOR (p_spectator_ids): the spectator write would leave that seat on turn while it
   -- watches (an untimed round then has no seat that can act). Judged for EVERY move, a kept turn included: a move that keeps B on
-  -- turn must not list B either (the application's standalone UNO call sends no spectator ids at all). A producer error, not a race.
+  -- turn must not list B either (the application's standalone UNO call sends no spectator ids at all).
   if v_next.turn_order[v_next.current_turn_index + 1] = any (coalesce(p_spectator_ids, array[]::uuid[])) then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_seat_spectator');
   end if;
@@ -790,50 +745,3 @@ $$;
 
 revoke execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean) from public, anon, authenticated;
 grant execute on function public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean) to service_role;
-
--- Switch a seated player to SPECTATOR ("Leave game (keep hosting)") under the same locks a UNO move takes (games -> session -> players).
--- Without the games lock a move that hands the turn to B could read B as seated, and B's switch could land before the move commits
--- (or right after it): the committed round would sit on a watching seat and an untimed round would stall. Under the lock the switch is
--- ordered strictly against every move: a move that commits first leaves B on turn and the switch is REFUSED (`turn_holder`: finish
--- the turn first); a switch that commits first makes the move's seat check (uno_seat_block) refuse the handoff (`turn_seat_watching`).
--- Results (jsonb): { status: applied | already | game_inactive | player_missing | turn_holder, player? }.
-create or replace function public.spectate_player(p_game_id text, p_player_id uuid)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public, pg_temp
-as $$
-declare
-  v_id text;
-  v_status text;
-  v_session public.uno_sessions%rowtype;
-  v_player public.players%rowtype;
-begin
-  if p_game_id is null or p_player_id is null then
-    raise exception 'spectate_player: game id and player id are required';
-  end if;
-  v_id := upper(p_game_id);
-  select status into v_status from public.games where id = v_id for update;
-  if not found or v_status is distinct from 'active' then
-    return jsonb_build_object('status', 'game_inactive');
-  end if;
-  select * into v_session from public.uno_sessions where game_id = v_id for update;
-  select * into v_player from public.players where id = p_player_id and game_id = v_id for update;
-  if not found then
-    return jsonb_build_object('status', 'player_missing');
-  end if;
-  if v_player.spectator is true then
-    return jsonb_build_object('status', 'already', 'player', to_jsonb(v_player));
-  end if;
-  -- a seat that holds the turn of a LIVE round cannot walk away from it: nobody would be left to act in an untimed round
-  if v_session.game_id is not null and v_session.phase is distinct from 'finished'
-     and v_session.turn_order[v_session.current_turn_index + 1] = p_player_id then
-    return jsonb_build_object('status', 'turn_holder');
-  end if;
-  update public.players set spectator = true where id = p_player_id and game_id = v_id returning * into v_player;
-  return jsonb_build_object('status', 'applied', 'player', to_jsonb(v_player));
-end;
-$$;
-
-revoke execute on function public.spectate_player(text, uuid) from public, anon, authenticated;
-grant execute on function public.spectate_player(text, uuid) to service_role;

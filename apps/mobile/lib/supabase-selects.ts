@@ -168,28 +168,6 @@ export async function reconcileUnoHands<T>(
 }
 
 /**
- * A delayed re-read for a hands read that could not be reconciled (the recovery read failed): the view keeps the hand on screen and
- * nothing else would read again (active UNO has no reconciliation poll). `schedule` arms ONE timer (a second call while one is armed
- * is a no-op); when it fires it calls `reload`, whose own failure schedules the next attempt. `cancel` clears it (unmount).
- */
-export function createUnoHandsRetry(reload: () => void, delayMs: number): { schedule: () => void; cancel: () => void } {
-  let timer: ReturnType<typeof setTimeout> | null = null
-  return {
-    schedule: () => {
-      if (timer !== null) return
-      timer = setTimeout(() => {
-        timer = null
-        reload()
-      }, delayMs)
-    },
-    cancel: () => {
-      if (timer !== null) clearTimeout(timer)
-      timer = null
-    },
-  }
-}
-
-/**
  * True when `next` is an OLDER version of the session than `prev` (by `updated_at`), so applying it would regress the
  * view. A reload reads the session before its hands request resolves, so a realtime row that landed in between is
  * newer and schedules no reload of its own; every apply path uses this one ordering.

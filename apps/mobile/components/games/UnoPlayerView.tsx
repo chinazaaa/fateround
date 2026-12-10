@@ -74,7 +74,6 @@ import {
   isCompleteUnoSessionRow,
   isOlderUnoSession,
   reconcileUnoHands,
-  createUnoHandsRetry,
 } from '@/lib/supabase-selects'
 import { usePlayerSessionActions } from '@/lib/player-session'
 import { cardHandLeaderboard } from '@/lib/finish-leaderboards'
@@ -97,9 +96,6 @@ function ordinal(n: number): string {
   if (j === 3 && k !== 13) return `${n}rd`
   return `${n}th`
 }
-
-/** Delay before the hands are re-read after a recovery read failed. */
-const UNO_HANDS_RETRY_MS = 3000
 
 type Screen =
   | 'loading'
@@ -126,12 +122,6 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   sessionRef.current = session
   // Bumped by every realtime hand row (applyHandRow): a reload's hands read that began before a bump is not trusted (reconcileUnoHands).
   const handsGenRef = useRef(0)
-  // A hands read that could not be reconciled (the recovery read failed) keeps the displayed hand; nothing else would re-read it
-  // (active UNO has no reconciliation poll), so ONE delayed reload is scheduled and re-arms itself while the read keeps failing.
-  const reloadRef = useRef<(() => void) | null>(null)
-  const [handsRetry] = useState(() => createUnoHandsRetry(() => reloadRef.current?.(), UNO_HANDS_RETRY_MS))
-  const scheduleHandsRetry = handsRetry.schedule
-  useEffect(() => handsRetry.cancel, [handsRetry])
 
   const loadGameState = useCallback(
     async (_game: Game, _players: Player[]): Promise<{ state: UnoSession | null; ok: boolean }> => {
@@ -169,15 +159,12 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
         version: () => sessionRef.current?.updated_at,
         read: () => postUnoHands(code, { resumeToken }).catch(() => null),
       })
-      if (!reconciled) {
-        scheduleHandsRetry()
-        return { state: sessionRef.current ?? sessionData, ok: true }
-      }
+      if (!reconciled) return { state: sessionRef.current ?? sessionData, ok: true }
       const nextHands = reconciled.hands ?? []
       setHands(nextHands)
       return { state: sessionData, ok: true }
     },
-    [gameCode, scheduleHandsRetry]
+    [gameCode]
   )
 
   const computeScreen = useCallback((game: Game, playerId: string | null): Screen => {
@@ -205,10 +192,6 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   })
   const { onLeft, lobbyProps } = usePlayerSessionActions(bootstrap)
   myResumeTokenRef.current = bootstrap.myResumeToken
-  const bootstrapLoad = bootstrap.load
-  useEffect(() => {
-    reloadRef.current = () => void bootstrapLoad()
-  }, [bootstrapLoad])
 
   // The first hand fetch can run before the resume token is resolved, which the redaction route
   // answers with our own hand blanked. Re-fetch with the authoritative token once it lands.
@@ -266,9 +249,8 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
         })
           .then((res) => {
             if (res) setHands(res.hands ?? [])
-            else scheduleHandsRetry()
           })
-          .catch(() => scheduleHandsRetry())
+          .catch(() => {})
         return true
       }
       // Can the new count be derived from this payload? A redacted opponent row carries neither
@@ -292,7 +274,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // of the game, so "UNO!" would never show.
       return countable
     },
-    [gameCode, bootstrap.myPlayerId, bootstrap.game?.uno_team_mode, scheduleHandsRetry]
+    [gameCode, bootstrap.myPlayerId, bootstrap.game?.uno_team_mode]
   )
 
   useGameTableSync(
@@ -689,14 +671,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const drawReshuffles = drawDepleted && (session.discard_count ?? 0) > 0
 
   const swapTargets = orderedPlayers.filter(
-    (p) =>
-      p.id !== bootstrap.myPlayerId &&
-      (handCounts[p.id] ?? 0) > 0 &&
-      (session.turn_order ?? []).includes(p.id) &&
-      !(session.left_player_ids ?? []).includes(p.id) &&
-      !(session.eliminated_player_ids ?? []).includes(p.id) &&
-      // a stored spectator keeps its hand and slot but cannot act (processUnoSwap refuses it): not a target
-      (p as { spectator?: boolean | null }).spectator !== true
+    (p) => p.id !== bootstrap.myPlayerId && (handCounts[p.id] ?? 0) > 0 && (session.turn_order ?? []).includes(p.id)
   )
 
   return (

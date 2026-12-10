@@ -11,7 +11,6 @@ import {
   isWildCard,
   activeColor,
   unoNextTurnIndex,
-  unoSeatBlock,
   hasPlayableCard,
   parseUnoRules,
   rotateActiveHands,
@@ -306,13 +305,6 @@ describe('unoNextTurnIndex', () => {
     const h = hands(['a', 'b', 'c'])
     h[1].cards = [] // b is out
     expect(unoNextTurnIndex(s, h, 0, 1, 1)).toBe(2)
-  })
-  it('skips a STORED spectator that kept its hand and its slot (the spectate route does not clear them)', () => {
-    const s = session({ turn_order: ['a', 'b', 'c'], current_turn_index: 0 })
-    const h = hands(['a', 'b', 'c'])
-    h[1].spectator = true
-    expect(unoNextTurnIndex(s, h, 0, 1, 1)).toBe(2)
-    expect(unoNextTurnIndex(s, h, 2, 1, -1)).toBe(0)
   })
   it('skips a departed Team-Up seat whose hand row is still visible', () => {
     const s = session({ turn_order: ['a', 'b', 'c', 'd'], left_player_ids: ['b'] })
@@ -882,29 +874,6 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
         return invalid('turn_seat_departed')
       // a seat this move makes a spectator must not stay on turn: judged for EVERY move, a kept turn included, like the SQL
       if (((args.p_spectator_ids ?? []) as string[]).includes(mvSeat)) return invalid('turn_seat_spectator')
-      // ONE seat predicate (uno_seat_block): departed / eliminated (resulting list) / STORED spectator, for the seat handed the turn
-      // and for every non-empty CARDS write; a cards write also needs an existing hand row (stats-only writes are exempt)
-      const blockOf = (id: string): 'departed' | 'eliminated' | 'watching' | null => {
-        if (((sess.left_player_ids ?? []) as string[]).includes(id)) return 'departed'
-        if (((mvPatch.eliminated_player_ids ?? sess.eliminated_player_ids ?? []) as string[]).includes(id))
-          return 'eliminated'
-        return (tables.players ?? []).find((p) => p.id === id)?.spectator === true ? 'watching' : null
-      }
-      const turnChanged =
-        (mvPatch.current_turn_index !== undefined && mvPatch.current_turn_index !== sess.current_turn_index) ||
-        (mvPatch.phase !== undefined && mvPatch.phase !== sess.phase)
-      if (turnChanged && blockOf(mvSeat) === 'watching') return invalid('turn_seat_watching')
-      for (const w of mvWrites) {
-        if (!('cards' in w)) continue
-        const hasRow = (tables.uno_player_hands ?? []).some(
-          (r) => r.game_id === args.p_game_id && r.player_id === w.player_id
-        )
-        if (!hasRow) return invalid('hand_write_missing')
-        const block = blockOf(w.player_id as string)
-        if (block === 'departed' || (block && ((w.cards as unknown[]) ?? []).length > 0)) {
-          return invalid(`hand_write_${block}`)
-        }
-      }
       Object.assign(sess, args.p_session_patch as Row, { updated_at: `${String(sess.updated_at)}+m` })
       for (const w of args.p_hand_writes as Row[]) {
         const row = (tables.uno_player_hands ?? []).find(
@@ -1427,143 +1396,5 @@ describe('unoTeamModeEnabled (the one effective Team-Up rule)', () => {
     expect(unoTeamModeEnabled({ uno_team_mode: true, uno_mode: 'no_mercy' })).toBe(false)
     expect(unoTeamModeEnabled({ uno_team_mode: false, uno_mode: 'classic' })).toBe(false)
     expect(unoTeamModeEnabled(null)).toBe(false)
-  })
-})
-
-// ── ONE seat-eligibility concept (departed / eliminated / stored spectator / no cards) ───────────────────────────────
-describe('seat eligibility: the turn cycle, the 7 target and the 0 rotation agree on who can act', () => {
-  const num = (id: string, value: number) => card({ id, color: 'red', kind: 'number', value })
-  const hands = (order: string[]): UnoPlayerHand[] => order.map((id, i) => handRow(id, [num(`${id}x`, i + 1)], i))
-  function world(kind: 'reverse' | 'seven' | 'zero', spectators: string[], seats = ['A', 'B', 'C']) {
-    const hand = (id: string): UnoCard[] =>
-      id === 'A'
-        ? [
-            kind === 'reverse'
-              ? card({ id: 'play', color: 'red', kind: 'reverse' })
-              : num('play', kind === 'seven' ? 7 : 0),
-            num('keep', 5),
-          ]
-        : [num(`${id}1`, 1), num(`${id}2`, 2)]
-    const tables: Record<string, Row[]> = {
-      uno_sessions: [
-        {
-          ...session({
-            turn_order: seats,
-            current_turn_index: 0,
-            phase: 'playing',
-            draw_pile: Array.from({ length: 20 }, (_, i) => num(`d${i}`, 1)),
-            discard_pile: [],
-            top_card: num('top', 3),
-            updated_at: 't0',
-          }),
-        },
-      ],
-      uno_player_hands: seats.map((id, i) => handRow(id, hand(id), i)) as unknown as Row[],
-      games: [
-        {
-          id: 'G',
-          timer_seconds: 0,
-          game_duration_seconds: 0,
-          session_started_at: null,
-          uno_wd4_challenge: false,
-          uno_uno_penalty: 2,
-          uno_wd4_challenge_penalty: 6,
-          uno_zero_seven: kind !== 'reverse',
-          uno_stacking: false,
-          uno_multi_play_mode: 'off',
-          uno_team_mode: false,
-          uno_jump_in: false,
-          status: 'active',
-        },
-      ],
-      players: seats.map((id) => ({ id, game_id: 'G', name: id, spectator: spectators.includes(id) })),
-    }
-    return { tables, supabase: makeSupabase(tables) }
-  }
-
-  it('unoSeatBlock names why a seat cannot act, in one place', () => {
-    const s = session({ turn_order: ['a', 'b', 'c', 'd', 'e'], left_player_ids: ['b'], eliminated_player_ids: ['c'] })
-    const h = hands(['a', 'b', 'c', 'd', 'e'])
-    h[3].spectator = true
-    h[4].cards = []
-    expect(['a', 'b', 'c', 'd', 'e', 'z'].map((id) => unoSeatBlock(s, h, id))).toEqual([
-      null,
-      'departed',
-      'eliminated',
-      'spectator',
-      'no_hand',
-      'absent',
-    ])
-  })
-
-  it('Reverse with a watching third seat that holds cards counts the SAME two seats it traverses: the turn returns to the mover', async () => {
-    const { tables, supabase } = world('reverse', ['C'])
-    const res = await processUnoPlay(supabase, 'G', 'A', 'play')
-    expect(res.error).toBeUndefined()
-    // two eligible seats: Reverse acts as a skip (old code counted the spectator, applied the 3-player rule and handed B the turn)
-    expect(sess(tables).current_turn_index).toBe(0)
-    // ... and with all three still playing it is the normal three-player Reverse
-    const w3 = world('reverse', [])
-    await processUnoPlay(w3.supabase, 'G', 'A', 'play')
-    expect(sess(w3.tables).current_turn_index).toBe(2)
-  })
-
-  it('a 7 with every other seat watching plays as a number: no swap picker nobody can answer', async () => {
-    const { tables, supabase } = world('seven', ['B'], ['A', 'B'])
-    const res = await processUnoPlay(supabase, 'G', 'A', 'play')
-    expect(res.error).toBeUndefined()
-    expect(sess(tables).phase).toBe('playing')
-    // a 7 with a playing opponent still opens the picker
-    const w = world('seven', [], ['A', 'B'])
-    await processUnoPlay(w.supabase, 'G', 'A', 'play')
-    expect(sess(w.tables).phase).toBe('swap_target')
-  })
-
-  it('a 0 rotation neither gives to nor takes from a watching seat', () => {
-    const s = session({ turn_order: ['a', 'b', 'c', 'd'] })
-    const hs = hands(['a', 'b', 'c', 'd'])
-    hs[1].spectator = true
-    const map = new Map<string, UnoCard[]>(
-      hs.map((h, i) => [h.player_id, [card({ id: `${h.player_id}x`, color: 'red', kind: 'number', value: i + 1 })]])
-    )
-    const by = Object.fromEntries(rotateActiveHands(s, map, 1, hs).map((o) => [o.playerId, o.cards[0]!.id]))
-    expect(by).toEqual({ c: 'ax', d: 'cx', a: 'dx' })
-  })
-
-  it('a move whose next seat switched to watching before the commit is a lost claim (409), not an internal error', async () => {
-    const { tables, supabase } = world('reverse', [], ['A', 'B'])
-    for (const reason of ['turn_seat_watching', 'hand_write_watching']) {
-      const racing = {
-        ...supabase,
-        rpc: () => Promise.resolve({ data: { status: 'invalid', reason }, error: null }),
-      } as unknown as SupabaseClient
-      expect(await processUnoPlay(racing, 'G', 'A', 'play')).toMatchObject({ skipped: true })
-    }
-    // a producer that names a spectator itself stays an internal error
-    const bad = {
-      ...supabase,
-      rpc: () => Promise.resolve({ data: { status: 'invalid', reason: 'turn_seat_spectator' }, error: null }),
-    } as unknown as SupabaseClient
-    expect((await processUnoPlay(bad, 'G', 'A', 'play')).error).toBeTruthy()
-    expect(sess(tables).current_turn_index).toBe(0)
-  })
-
-  it('the RPC fake judges card-write targets like the SQL: a missing hand row, a departed seat and a watching seat reject the whole move', async () => {
-    const { tables, supabase } = world('reverse', ['C'])
-    const sessRow = sess(tables)
-    const call = (writes: Row[], patch: Row = {}) =>
-      (
-        supabase as unknown as { rpc: (n: string, a: Row) => Promise<{ data: { status: string; reason?: string } }> }
-      ).rpc('apply_uno_move', {
-        p_game_id: 'G',
-        p_expected_updated_at: sessRow.updated_at,
-        p_session_patch: patch,
-        p_hand_writes: writes,
-      })
-    const before = JSON.stringify(tables.uno_player_hands)
-    expect((await call([{ player_id: 'Z', cards: [num('q', 1)] }])).data.reason).toBe('hand_write_missing')
-    expect((await call([{ player_id: 'C', cards: [num('q', 1)] }])).data.reason).toBe('hand_write_watching')
-    expect((await call([{ player_id: 'C', cards: [] }])).data.status).toBe('applied') // emptying a watcher is the knockout shape
-    expect(JSON.stringify(tables.uno_player_hands)).not.toBe(before)
   })
 })

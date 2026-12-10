@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   MONOPOLY_BOARD_NOT_NULL_KEYS,
   MONOPOLY_BOARD_SELECT,
@@ -192,32 +192,6 @@ describe('isOlderUnoSession', () => {
     expect(
       isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.123400Z' }, { updated_at: '2026-01-01T00:00:01.1234+00:00' })
     ).toBe(false)
-  })
-})
-
-describe('createUnoHandsRetry', () => {
-  it('arms ONE delayed reload per failure, re-arms after it fires, and cancel clears it', async () => {
-    vi.useFakeTimers()
-    try {
-      const { createUnoHandsRetry } = await import('./supabase-selects')
-      const reload = vi.fn()
-      const retry = createUnoHandsRetry(reload, 3000)
-      retry.schedule()
-      retry.schedule() // armed already: no second timer
-      vi.advanceTimersByTime(2999)
-      expect(reload).not.toHaveBeenCalled()
-      vi.advanceTimersByTime(1)
-      expect(reload).toHaveBeenCalledTimes(1)
-      retry.schedule() // the reload failed again: a new attempt
-      vi.advanceTimersByTime(3000)
-      expect(reload).toHaveBeenCalledTimes(2)
-      retry.schedule()
-      retry.cancel()
-      vi.advanceTimersByTime(10_000)
-      expect(reload).toHaveBeenCalledTimes(2)
-    } finally {
-      vi.useRealTimers()
-    }
   })
 })
 

@@ -321,16 +321,9 @@ export function UnoPlaySurface({
 
   // 0-7 rule: candidates to swap hands with (other seated players still holding cards).
   const swapTargets = (session.turn_order ?? [])
-    .filter(
-      (id) =>
-        id !== myPlayerId &&
-        (handCounts[id] ?? 0) > 0 &&
-        !(session.left_player_ids ?? []).includes(id) &&
-        !(session.eliminated_player_ids ?? []).includes(id)
-    )
+    .filter((id) => id !== myPlayerId && (handCounts[id] ?? 0) > 0)
     .map((id) => byId.get(id))
-    // a stored spectator keeps its hand and slot but cannot act (processUnoSwap refuses it): not a target
-    .filter((p): p is Player => !!p && p.spectator !== true)
+    .filter((p): p is Player => !!p)
 
   const requiredColor = session.required_color
   const reversed = session.direction < 0

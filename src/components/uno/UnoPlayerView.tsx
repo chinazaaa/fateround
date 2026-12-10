@@ -27,7 +27,6 @@ import {
   isCompleteUnoSessionRow,
   isOlderUnoSession,
   reconcileUnoHands,
-  createUnoHandsRetry,
 } from '@/lib/supabase-selects'
 import { ReplayReadyRing } from '@/components/ReplayReadyRing'
 import { supabase } from '@/lib/supabase'
@@ -60,9 +59,6 @@ import { useUnoNotifications, playUnoActionSound } from '@/hooks/useUnoNotificat
 import { useUnoQuickChat } from '@/hooks/useUnoQuickChat'
 import { useGamePlacements, useGameStats } from '@/components/roster/RosterDrawerContext'
 
-/** Delay before the hands are re-read after a recovery read failed. */
-const UNO_HANDS_RETRY_MS = 3000
-
 type Screen =
   | 'loading'
   | 'join'
@@ -82,13 +78,6 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const [hands, setHands] = useState<UnoPlayerHand[]>([])
   // Bumped by every realtime hand row (applyHandRow): a reload's hands read that began before a bump is not trusted (reconcileUnoHands).
   const handsGenRef = useRef(0)
-  // A hands read that could not be reconciled (the recovery read failed) keeps the displayed hand; nothing else would re-read it
-  // (active UNO has no reconciliation poll while realtime is connected), so ONE delayed reload is scheduled and re-arms itself while
-  // the read keeps failing.
-  const reloadRef = useRef<(() => void) | null>(null)
-  const [handsRetry] = useState(() => createUnoHandsRetry(() => reloadRef.current?.(), UNO_HANDS_RETRY_MS))
-  const scheduleHandsRetry = handsRetry.schedule
-  useEffect(() => handsRetry.cancel, [handsRetry])
   // The authoritative resume token, mirrored to a ref so the hand fetch can use it without a
   // dependency cycle (loadGameState is defined before useGameViewBootstrap resolves the token).
   // It's the fallback when the localStorage session isn't populated yet — see the fetch below.
@@ -134,9 +123,8 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     // an empty hand is meaningful state here ("you are out"), so a transport blip must not
     // masquerade as one.
     if (handsNow) setHands(handsNow)
-    else if (handsData !== null) scheduleHandsRetry()
     return { state: sessionData, ok: supabasePollOk(sessionRes) && handsData !== null }
-  }, [gameCode, scheduleHandsRetry])
+  }, [gameCode])
 
   const computeScreen = useCallback((gameData: Game, playerId: string | null): Screen => {
     if (!playerId) {
@@ -173,9 +161,6 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     onJoinError: toastError,
   })
   myResumeTokenRef.current = myResumeToken
-  useEffect(() => {
-    reloadRef.current = () => void load()
-  }, [load])
 
   // The first hand fetch (in loadGameState) can run before the player — and thus the resume
   // token — is resolved, which the redaction route answers with our own hand blanked. Re-fetch
@@ -230,7 +215,6 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
           resumeToken: getPlayerSession(gameCode)?.resumeToken ?? myResumeTokenRef.current ?? undefined,
         }).then((hands) => {
           if (hands) setHands(hands)
-          else scheduleHandsRetry()
         })
         return true
       }
@@ -242,7 +226,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // is disabled while realtime is connected), so "UNO!" would never show.
       return pushedCardCount(next) !== null
     },
-    [gameCode, myPlayerId, teamModeEnabled, scheduleHandsRetry]
+    [gameCode, myPlayerId, teamModeEnabled]
   )
 
   const connected = useGameTableSync(
