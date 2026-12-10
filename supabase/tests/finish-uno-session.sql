@@ -34,8 +34,8 @@ begin
     values (gid, 'finish test', 'tok-' || gid, 'uno', 'waiting', series, 100);
   insert into public.players (id, game_id, name) values
     (pg_temp.pid(n * 10 + 1), gid, 'A'), (pg_temp.pid(n * 10 + 2), gid, 'B'), (pg_temp.pid(n * 10 + 3), gid, 'C');
-  -- Seats are inserted while the game is `waiting` and the game is activated AFTERWARDS: a seat insert into an ACTIVE uno round is
-  -- refused (error code UF409), it is NOT converted into a spectator (see 6m3, which tests both the refusal and an explicit spectator).
+  -- Seats are inserted while the game is `waiting` and the game is activated AFTERWARDS, the order a real room goes through (the lobby
+  -- is filled, then Start activates it); the fixture does not rely on how the join trigger treats a seat added to an active round.
   update public.games set status = 'active' where id = gid;
   insert into public.uno_sessions (game_id, turn_order, phase, draw_pile, status_message, updated_at)
     values (gid, array[pg_temp.pid(n * 10 + 1), pg_temp.pid(n * 10 + 2), pg_temp.pid(n * 10 + 3)], 'playing',
