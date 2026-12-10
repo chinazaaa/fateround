@@ -15,19 +15,20 @@
 --   * `p_round` (optional) names the round the caller decided about ({session_started_at, sessions_played, game_duration_seconds}); a
 --     mismatch with the games row under the lock -> `lost` with reason `round` (distinct from a stale version), so an expiry decided
 --     from a snapshot can never finish a LATER round after a rematch, or one whose time limit was extended.
---   * session already `finished` -> `already_finished`. Nothing is re-tallied or rewritten; only the games-row flip is completed, and
---     only for a game that is still `active` (a replayed game is back to `waiting`). This is the repair path for a finish whose games
---     flip failed.
---   * `updated_at` differs from the caller's expected value -> `lost` (the compare-and-swap, inside the function). A re-read tells the
---     caller "someone else finished it" (finished) from "a play moved the session and the round is still running".
+--   * session already `finished`, or `updated_at` differs from the caller's expected value -> `lost` (the compare-and-swap, inside the
+--     function). A finished round is never re-tallied or rewritten. A re-read tells the caller "someone else finished it" (finished and
+--     published) from "a play moved the session and the round is still running".
 --   * a `waiting` game has no live round -> `invalid` (`game_waiting`); a game that is no longer active (Admin End) accepts only the
 --     bare finalization of its session, a gameplay finish is `lost` (`game_ended`).
 --   * otherwise, atomically: the session patch AND the final phase (in the SAME update, so a realtime subscriber never sees the final
---     board as a running round), the player state writes (final scores, the mover's rack / clock), and the games-row flip (status
---     finished, finished_at, and the durable finish_bookkeeping marker owed by exactly this finish) -> `finished`.
---   * a malformed payload (a null, mistyped, duplicated or not-in-this-game player id, an unknown key, a rack that is not tile
---     strings, a patch that changes the rotation, a total tile count that changes, ...) -> `invalid` with a `reason`, nothing written.
--- jsonb outcome: { status: finished | already_finished | lost | invalid, games_flipped: bool, finished_at?, reason? }
+--     board as a running round), the player state writes (final scores, the mover's rack / clock), the completion of an interrupted
+--     departure (the state rows of seats outside the round's rotation are deleted: a leave that committed the shrunken rotation and
+--     stopped before deleting the seat can never block a finish retry), and the games-row flip (status finished, finished_at, and the
+--     durable finish_bookkeeping marker owed by exactly this finish) -> `finished`.
+--   * a malformed payload (a null, mistyped, duplicated or not-in-this-game player id, an unknown key, a rack or bag entry that is
+--     not a single tile symbol, a patch that changes the rotation or the clock mode, a total tile count that changes, ...) -> `invalid`
+--     with a `reason`, nothing written.
+-- jsonb outcome: { status: finished | lost | invalid, games_flipped: bool, finished_at?, reason? }
 --
 -- apply_scrabble_move() claims the session by version and applies the session patch (bag, board, turn, ...) AND the mover's state
 -- row (rack, score, clock) in ONE transaction. Without it a finish or another move could act on the new session version while the
@@ -51,6 +52,20 @@ $fn$;
 
 revoke execute on function public.scrabble_is_int4(text) from public, anon, authenticated;
 grant execute on function public.scrabble_is_int4(text) to service_role;
+
+-- A tile symbol is ONE visible character (a letter of any edition, or '?' for a blank): the empty string, a multi-character string and
+-- whitespace cannot be played, drawn or exchanged, so a rack or bag holding one is a malformed payload.
+create or replace function public.scrabble_is_tile(p_text text)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $fn$
+  select coalesce(p_text ~ '^\S$', false)
+$fn$;
+
+revoke execute on function public.scrabble_is_tile(text) from public, anon, authenticated;
+grant execute on function public.scrabble_is_tile(text) to service_role;
 
 -- A JSON null aimed at a NOT NULL column is a malformed payload: it converts fine, and the UPDATE would then RAISE (outside any
 -- handler) instead of answering `invalid`. The functions below reject it first, before writing.
@@ -114,9 +129,11 @@ immutable
 set search_path = public, pg_temp
 as $fn$
   select case when jsonb_typeof(p_payload) is distinct from 'object' then true else
-    -- the bag holds tile STRINGS (a null / number entry would reach a rack and make the move that draws it unplayable)
+    -- the bag holds tile SYMBOLS (a null / number / empty entry would reach a rack and make the move that draws it unplayable)
     (not (p_payload ? 'bag') or case when jsonb_typeof(p_payload->'bag') = 'array' then
-          not exists (select 1 from jsonb_array_elements(p_payload->'bag') t where jsonb_typeof(t) is distinct from 'string')
+          not exists (
+            select 1 from jsonb_array_elements(p_payload->'bag') t
+            where jsonb_typeof(t) is distinct from 'string' or not public.scrabble_is_tile(t #>> '{}'))
         else false end)
     -- a board is the full 15 x 15 grid (an empty or ragged one makes the next placement read a row / cell that is not there)
     and (not (p_payload ? 'board') or case when jsonb_typeof(p_payload->'board') = 'array' then
@@ -160,9 +177,11 @@ begin
   end if;
   return exists (select 1 from jsonb_object_keys(p_elem) k where k not in ('player_id', 'score', 'rack', 'clock_ms_remaining', 'timed_out', 'stats'))
     or (p_elem ? 'score' and (jsonb_typeof(p_elem->'score') is distinct from 'number' or not public.scrabble_is_int4(p_elem->>'score')))
-    -- every tile is a string ('A'..'Z', '?'): a null / number would stay in the rack and break the host tally
+    -- every tile is a tile symbol: a null / number / empty string would stay in the rack and no letter or blank could ever consume it
     or (p_elem ? 'rack' and case when jsonb_typeof(p_elem->'rack') = 'array'
-         then exists (select 1 from jsonb_array_elements(p_elem->'rack') r where jsonb_typeof(r) is distinct from 'string')
+         then exists (
+           select 1 from jsonb_array_elements(p_elem->'rack') r
+           where jsonb_typeof(r) is distinct from 'string' or not public.scrabble_is_tile(r #>> '{}'))
          else true end)
     or (p_elem ? 'clock_ms_remaining' and (
          jsonb_typeof(p_elem->'clock_ms_remaining') not in ('number', 'null')
@@ -298,17 +317,15 @@ begin
   end if;
 
   -- ---- structural validation of the payload (nothing is written until all of it passes) ----
-  -- It runs BEFORE the already-finished repair below: a malformed request (an array instead of a patch object, an unknown column)
-  -- must never flip the games row or leave a bookkeeping marker. A valid retry of a finish passes it unchanged and still takes the
-  -- repair path (its scores are not re-applied; its tile counts are compared with the finished board, which a faithful retry leaves unchanged).
   if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_state_writes) is distinct from 'array' then
     return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape', 'games_flipped', false);
   end if;
 
-  -- the phase and the turn timing are set by the finish itself; a patch may not name them (or any identity column)
+  -- the phase and the turn timing are set by the finish itself, and the clock mode is fixed when the round is dealt (changing it
+  -- mid-round leaves no time banks / turn start for the new mode); a patch may not name them (or any identity column)
   select string_agg(k, ',') into v_bad
     from jsonb_object_keys(p_session_patch) as k
-    where k in ('id', 'game_id', 'created_at', 'updated_at', 'phase', 'turn_deadline_at', 'turn_started_at')
+    where k in ('id', 'game_id', 'created_at', 'updated_at', 'phase', 'turn_deadline_at', 'turn_started_at', 'clock_mode')
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'scrabble_sessions' and c.column_name = k
@@ -323,10 +340,6 @@ begin
   if not public.scrabble_patch_shapes_ok(p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'json_shape', 'games_flipped', false);
   end if;
-  -- a clock mode the session constraint would reject is `invalid`, never a raised error
-  if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
-    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
-  end if;
   -- every state write is a well-formed object and no player appears twice (their existence in THIS game is checked below, against
   -- the locked rows)
   for v_elem in select * from jsonb_array_elements(p_state_writes) loop
@@ -338,10 +351,7 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'state_write_duplicate', 'games_flipped', false);
   end if;
 
-  -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error. It is checked HERE,
-  -- before the already-finished repair below publishes anything: an unconvertible patch must never flip the games row or leave a
-  -- bookkeeping marker. (The checks that depend on the current board, racks and rotation run inside the repair, before it publishes, so a valid
-  -- retry of a finish still repairs.)
+  -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
   begin
     v_next := jsonb_populate_record(v_session, p_session_patch);
   exception when others then
@@ -354,78 +364,30 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
   end if;
 
-  -- A finish that lost its claim is `lost` (a 409 the caller can retry), never `invalid`: for a round that is still live the version is
-  -- compared BEFORE the checks below that depend on the current rows (a player who left after the caller read the session has no
-  -- state row any more, so the same payload would otherwise fail its target check and surface as a server error). A finished session
-  -- skips this and takes the repair path, whose payload is validated in full first.
-  if v_session.phase is distinct from 'finished' and v_session.updated_at <> p_expected_updated_at then
+  -- A finish that lost its claim is `lost` (a 409 the caller can retry), never `invalid`: the version is compared BEFORE the checks
+  -- below that depend on the current rows (a player who left after the caller read the session has no state row any more, so the same
+  -- payload would otherwise fail its target check and surface as a server error). A round that is already finished is never
+  -- re-tallied, rewritten or published here: the writer that finished it published it in the same transaction.
+  if v_session.phase = 'finished' or v_session.updated_at <> p_expected_updated_at then
     return jsonb_build_object('status', 'lost', 'games_flipped', false);
   end if;
-  -- A finished session and a request built against an OLDER version that carries gameplay (a non-empty patch or any state write: a
-  -- pass / play whose claim was overtaken by the writer that finished the session) is `lost` BEFORE the repair: nothing is published
-  -- or bookkept on behalf of a stale gameplay payload, even when its seats all still exist. Only the bare request (an empty patch and
-  -- no state writes) is the repair and publishes a finished session whatever version it read.
-  if v_session.phase = 'finished' and v_session.updated_at <> p_expected_updated_at
-     and (p_session_patch <> '{}'::jsonb or jsonb_array_length(p_state_writes) > 0) then
-    return jsonb_build_object('status', 'lost', 'games_flipped', false);
-  end if;
-  -- Every state write must name a player with a state row in THIS game (the rows are the locked ones). Checked HERE, before the
-  -- already-finished repair below writes anything: a write naming a player of another game (or nobody) is `invalid` for a finished
-  -- session exactly as for a playing one, and never flips the games row or leaves a bookkeeping marker. Empty writes and a valid
-  -- retry pass; the repair still never reapplies a score.
+  -- Every state write must name a player with a state row in THIS game (the rows are the locked ones): a write naming a player of
+  -- another game (or nobody) is `invalid`.
   for v_elem in select * from jsonb_array_elements(p_state_writes) loop
     if not exists (
          select 1 from public.scrabble_player_state st
          where st.game_id = v_id and st.player_id = (v_elem->>'player_id')::uuid
        ) then
-      -- (A finished session and a payload built against an older version never gets here: it was answered `lost` above, so the
-      -- leaver's missing seat is a lost claim, not `invalid`. A current-version call keeps the `invalid`.)
+      -- (A payload built against an older version never gets here: it was answered `lost` above, so a leaver's missing seat is a lost
+      -- claim, not `invalid`. A current-version call keeps the `invalid`.)
       return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
     end if;
   end loop;
 
-  -- Checked HERE too, before the already-finished repair publishes anything: a winner is a player of THIS game (a foreign or unknown id would raise a foreign-key violation at the write instead of `invalid`)
+  -- a winner is a player of THIS game (a foreign or unknown id would raise a foreign-key violation at the write instead of `invalid`)
   if p_session_patch ? 'winner_player_id' and v_next.winner_player_id is not null
      and not exists (select 1 from public.players p where p.id = v_next.winner_player_id and p.game_id = v_id) then
     return jsonb_build_object('status', 'invalid', 'reason', 'winner', 'games_flipped', false);
-  end if;
-
-  -- Already finished: never re-tally / rewrite. Only complete the flip of a game that is still ACTIVE (a replayed game is back to
-  -- `waiting` and keeps this finished session row until it is re-dealt: a stale request must not finish it again).
-  if v_session.phase = 'finished' then
-    -- A leave writes the finished session (its rotation already without the leaver) BEFORE it deletes the leaver's state row. Until
-    -- that row is gone the round's scoring inputs are not ready: publishing now would start the bookkeeping (the knockout scorer reads
-    -- every state row) with the departing seat's old score, and deleting the row afterwards cannot correct a room already marked
-    -- finished. A state row outside the finished rotation on a still ACTIVE game is therefore `lost` (retryable, nothing published);
-    -- once the leave has deleted the row (published or not) the repair publishes as before.
-    if v_game.status = 'active' and exists (
-         select 1 from public.scrabble_player_state st
-         where st.game_id = v_id and not (st.player_id = any (coalesce(v_session.turn_order, '{}'::uuid[])))
-       ) then
-      return jsonb_build_object('status', 'lost', 'reason', 'leave_pending', 'games_flipped', false);
-    end if;
-    -- A finish never changes the rotation (same rule as the live path below, checked after the leave wait so a stale finish during a
-    -- pending leave stays `lost`): a supplied rotation that differs from the stored one is `invalid`, an omitted or unchanged one repairs.
-    if p_session_patch ? 'turn_order' and v_next.turn_order is distinct from v_session.turn_order then
-      return jsonb_build_object('status', 'invalid', 'reason', 'turn_order', 'games_flipped', false);
-    end if;
-    -- The tiles of the round are conserved here too: a current-version payload that creates or drops a tile (a bag emptied, a rack
-    -- changed) is `invalid` exactly as for a live finish, and must not publish a repair. A bare request (an empty patch, no writes)
-    -- changes nothing and always passes; a stale gameplay payload was answered `lost` above.
-    if not public.scrabble_tiles_conserved(v_id, v_session, v_next, p_state_writes) then
-      return jsonb_build_object('status', 'invalid', 'reason', 'tiles', 'games_flipped', false);
-    end if;
-    -- the instant the result is PUBLISHED (taken right before the games write, after every earlier lock wait)
-    v_now := clock_timestamp();
-    update public.games
-      set status = 'finished',
-          finished_at = v_now,
-          finish_bookkeeping = jsonb_build_object('finished_at', v_now, 'attempts', 0)
-      where id = v_id and status = 'active';
-    v_flipped := found;
-    -- a game this call did not flip (a leave or another finish already published it) keeps the finished_at it was published with
-    return jsonb_build_object('status', 'already_finished', 'games_flipped', v_flipped,
-      'finished_at', case when v_flipped then v_now else (select g.finished_at from public.games g where g.id = v_id) end);
   end if;
 
   -- A round that has not been published as started cannot be finished: a `waiting` game has no live round, so a finish here would
@@ -438,18 +400,6 @@ begin
   if v_game.status is distinct from 'active'
      and (p_session_patch is distinct from '{}'::jsonb or p_state_writes is distinct from '[]'::jsonb) then
     return jsonb_build_object('status', 'lost', 'reason', 'game_ended', 'games_flipped', false);
-  end if;
-
-  -- The same departing-seat wait as the repair above, for a LIVE finish: a three-player knockout leave writes the still-playing session
-  -- (rotation without the leaver) BEFORE it deletes the leaver's state row. A finish that read that session in the gap would publish
-  -- with the departing seat's row still there, and the knockout scorer (which never recomputes a finished room) would store its old
-  -- score. A state row outside the rotation of an ACTIVE game is `lost` (retryable, nothing written or published); once the leave
-  -- deletes the row the same finish publishes. (The rotation cannot change below: a patch naming another one is `invalid`.)
-  if v_game.status = 'active' and exists (
-       select 1 from public.scrabble_player_state st
-       where st.game_id = v_id and not (st.player_id = any (coalesce(v_session.turn_order, '{}'::uuid[])))
-     ) then
-    return jsonb_build_object('status', 'lost', 'reason', 'leave_pending', 'games_flipped', false);
   end if;
 
   -- ---- validation continues (nothing is written until all of it passes; the patch's type conversion already ran above) ----
@@ -484,6 +434,13 @@ begin
           stats = coalesce(v_elem->'stats', stats)
       where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
   end loop;
+
+  -- Completing an interrupted departure: a leave commits the shrunken rotation first and deletes the leaver's state row afterwards. A
+  -- seat outside the rotation is not part of the finished round (the caller ranks only the seated players), so its row is deleted
+  -- here, in the same transaction. A leave that stopped between its two steps therefore never blocks a finish retry, and the
+  -- departing seat's old score is never read by the bookkeeping. (The leave's own later delete finds nothing to delete.)
+  delete from public.scrabble_player_state st
+    where st.game_id = v_id and not (st.player_id = any (coalesce(v_session.turn_order, '{}'::uuid[])));
 
   -- the instant the result is PUBLISHED: taken after the final row writes (scores), right before the games write
   v_now := clock_timestamp();
@@ -561,10 +518,10 @@ begin
   if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_state_writes) is distinct from 'array' then
     return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape');
   end if;
-  -- the turn timing is stamped by this function (p_start_turn_clock), never supplied by the patch
+  -- the turn timing is stamped by this function (p_start_turn_clock), never supplied by the patch; the clock mode is fixed at deal time
   select string_agg(k, ',') into v_bad
     from jsonb_object_keys(p_session_patch) as k
-    where k in ('id', 'game_id', 'created_at', 'updated_at', 'phase', 'turn_deadline_at', 'turn_started_at')
+    where k in ('id', 'game_id', 'created_at', 'updated_at', 'phase', 'turn_deadline_at', 'turn_started_at', 'clock_mode')
        or not exists (
          select 1 from information_schema.columns c
          where c.table_schema = 'public' and c.table_name = 'scrabble_sessions' and c.column_name = k
@@ -578,10 +535,6 @@ begin
   end if;
   if not public.scrabble_patch_shapes_ok(p_session_patch) then
     return jsonb_build_object('status', 'invalid', 'reason', 'json_shape');
-  end if;
-  -- a clock mode the session constraint would reject is `invalid`, never a raised error
-  if p_session_patch ? 'clock_mode' and (p_session_patch->>'clock_mode') not in ('standard', 'chess') then
-    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
   end if;
   -- A value that cannot be converted to its column type (a malformed uuid, ...) is `invalid`, never a raised error.
   begin

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { actionErrorStatus, internalErrorMessage } from '@/lib/api-errors'
+import { internalErrorMessage } from '@/lib/api-errors'
 import { getSupabaseAnon } from '@/lib/supabase-anon'
 import { withGameNotification } from '@/lib/push-route'
 import { playAgainSchema } from '@/lib/validation'
@@ -47,7 +47,7 @@ import { clearCheckersSessionData, canCheckersPlayAgain } from '@/lib/checkers'
 import { clearDraughts10SessionData, canDraughts10PlayAgain } from '@/lib/draughts10'
 import { clearAyoSessionData, canAyoPlayAgain } from '@/lib/ayo'
 import { clearDescribeItSessionData, canDescribeItPlayAgain } from '@/lib/describe-it'
-import { clearScrabbleSessionData, decideScrabblePlayAgain, isScrabbleResetRoundCurrent } from '@/lib/scrabble'
+import { clearScrabbleSessionData, canScrabblePlayAgain } from '@/lib/scrabble'
 import { clearNpatSessionData } from '@/lib/npat'
 import { clearLandmineSessionData } from '@/lib/landmine'
 import { clearSudokuSessionData } from '@/lib/sudoku'
@@ -136,8 +136,6 @@ type ClearableSessionGameType = Extract<
   | 'gofish'
 >
 
-const SCRABBLE_ROUND_CHANGED = 'The game moved on to another round. Try again.'
-
 /**
  * Per-game session-data clearers run on Play Again — only the entry matching the
  * game's type runs (replaces a 15-branch if-chain; exactly one clearer per request).
@@ -225,17 +223,7 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     ? await canDescribeItPlayAgain(supabase, gameId, game.status)
     : false
   const wordRushCanReplay = isWordRushGame(gameType) ? canWordRushPlayAgain(game) : false
-  // Service-role client (host already authorized above): the repair path calls `finish_scrabble_session`, which is revoked
-  // from anon/authenticated.
-  const scrabbleDecision: Awaited<ReturnType<typeof decideScrabblePlayAgain>> = isScrabbleGame(gameType)
-    ? await decideScrabblePlayAgain(getSupabaseAdmin(), gameId, game.status)
-    : { allowed: false }
-  // a failed repair (the retryable "updating" 503, a database error) is answered as such, not as "Game must be finished"
-  if (scrabbleDecision.error)
-    return NextResponse.json({ error: scrabbleDecision.error }, { status: actionErrorStatus(scrabbleDecision.error) })
-  const scrabbleCanReplay = scrabbleDecision.allowed
-  // The round a repair published for this request: the reset below applies only while the game still names it.
-  const scrabbleRound = scrabbleDecision.round
+  const scrabbleCanReplay = isScrabbleGame(gameType) ? await canScrabblePlayAgain(supabase, gameId, game.status) : false
   const mahjongCanReplay = isMahjongGame(gameType) ? await canMahjongPlayAgain(supabase, gameId, game.status) : false
   const canReturnToLobby =
     game.status === 'waiting' ||
@@ -489,11 +477,6 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     }
   }
 
-  // The repair's bookkeeping awaited above can outlast another Play Again that replayed the round and started the next one: do not
-  // reset that round's players. (The games write below is bound to the same round again.)
-  if (scrabbleRound && !(await isScrabbleResetRoundCurrent(getSupabaseAdmin(), gameId, scrabbleRound)))
-    return NextResponse.json({ error: SCRABBLE_ROUND_CHANGED }, { status: 409 })
-
   // Service role: `players` is RLS read-only for anon (core-gameplay lockdown), so the
   // anon client silently updates 0 rows here — leaving everyone auto-ready. Use admin.
   const { error: spectatorResetError } = await resetSpectatorsForLobby(
@@ -503,23 +486,13 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   )
   if (spectatorResetError) return NextResponse.json({ error: spectatorResetError }, { status: 500 })
 
-  let gameQuery = getSupabaseAdmin().from('games').update(gameUpdate).eq('id', gameId)
-  if (scrabbleRound) {
-    gameQuery = gameQuery.eq('status', 'finished')
-    gameQuery =
-      scrabbleRound.sessionsPlayed === null
-        ? gameQuery.is('sessions_played', null)
-        : gameQuery.eq('sessions_played', scrabbleRound.sessionsPlayed)
-    gameQuery =
-      scrabbleRound.startedAt === null
-        ? gameQuery.is('session_started_at', null)
-        : gameQuery.eq('session_started_at', scrabbleRound.startedAt)
-  }
-  const { data: updated, error: gameError } = await gameQuery.select().single()
+  const { data: updated, error: gameError } = await getSupabaseAdmin()
+    .from('games')
+    .update(gameUpdate)
+    .eq('id', gameId)
+    .select()
+    .single()
 
-  // PGRST116: the bound update matched no row (the round changed since the repair): the next round stays as it is
-  if (scrabbleRound && gameError?.code === 'PGRST116')
-    return NextResponse.json({ error: SCRABBLE_ROUND_CHANGED }, { status: 409 })
   if (gameError)
     return NextResponse.json({ error: internalErrorMessage('games/code/play-again', gameError) }, { status: 500 })
 

@@ -3,9 +3,9 @@
  *
  * Its two RPCs mirror the CONTRACT of the real functions (supabase/migrations/20261204200000_finish_scrabble_session.sql, tested
  * against the migrated schema in supabase/tests/finish-scrabble-session.sql): version compare-and-swap, an `active` game only, a
- * finished session accepts nothing, a round identity mismatch is `lost` (reason `round`), the turn timing is stamped by the
- * function, the tiles of the round are conserved, and a finish writes the patch, the final phase, the scores and the games flip
- * together. Every direct write to the session / state tables is RECORDED (`directWrites`): an engine that moves or finishes a round
+ * finished session accepts nothing (`lost`), a round identity mismatch is `lost` (reason `round`), the turn timing is stamped by the
+ * function, the clock mode is fixed, the tiles of the round are conserved and every tile / board cell is well-formed, and a finish
+ * writes the patch, the final phase, the scores, the completion of an interrupted departure and the games flip together. Every direct write to the session / state tables is RECORDED (`directWrites`): an engine that moves or finishes a round
  * must go through the two functions only.
  */
 
@@ -23,7 +23,30 @@ const FORBIDDEN_PATCH_KEYS = [
   'phase',
   'turn_deadline_at',
   'turn_started_at',
+  'clock_mode',
 ]
+
+// one tile symbol: a single visible character (a letter of any edition, or '?')
+const isTile = (t: unknown) => typeof t === 'string' && /^\S$/u.test(t)
+
+// mirrors scrabble_patch_shapes_ok: the bag holds tile symbols; a board is the full 15 x 15 grid whose cells are null or a tile object
+// with a string letter and a boolean isBlank
+function shapeProblem(patch: Row): boolean {
+  if ('bag' in patch && !(Array.isArray(patch.bag) && (patch.bag as unknown[]).every(isTile))) return true
+  if ('board' in patch) {
+    const board = patch.board
+    if (!Array.isArray(board) || board.length !== 15) return true
+    for (const row of board) {
+      if (!Array.isArray(row) || row.length !== 15) return true
+      for (const cell of row) {
+        if (cell === null) continue
+        const c = cell as Row
+        if (typeof cell !== 'object' || typeof c.letter !== 'string' || typeof c.isBlank !== 'boolean') return true
+      }
+    }
+  }
+  return false
+}
 
 function boardTiles(board: unknown): number {
   if (!Array.isArray(board)) return 0
@@ -66,10 +89,8 @@ export function makeScrabbleDb(init: {
   const directWrites: string[] = []
   const hooks: {
     beforeRpc?: (name: string, args: Row) => void
-    /** Runs after a direct write to the session row (the leave path's own update), before its next statement. */
-    afterSessionWrite?: () => void
-    /** Runs after a direct delete of a player-state row (the leave path's seat removal), before its next statement. */
-    afterStateDelete?: () => void
+    /** Runs after the function has answered, before the engine sees the answer (a write that lands between the two). */
+    afterRpc?: (name: string, args: Row) => void
     rpcError?: string
     rpcErrorCode?: string
     rpcResult?: Row
@@ -99,8 +120,7 @@ export function makeScrabbleDb(init: {
     )
       return true
     if ('score' in w && !isInt4(w.score)) return true
-    if ('rack' in w && !(Array.isArray(w.rack) && (w.rack as unknown[]).every((t) => typeof t === 'string')))
-      return true
+    if ('rack' in w && !(Array.isArray(w.rack) && (w.rack as unknown[]).every(isTile))) return true
     if ('clock_ms_remaining' in w && w.clock_ms_remaining !== null && !isInt4(w.clock_ms_remaining)) return true
     if ('timed_out' in w && typeof w.timed_out !== 'boolean') return true
     return 'stats' in w && !(w.stats && typeof w.stats === 'object' && !Array.isArray(w.stats))
@@ -135,12 +155,11 @@ export function makeScrabbleDb(init: {
     return totalTiles(session, states) === totalTiles(after, afterStates)
   }
 
-  /** A state row outside the session's rotation on an ACTIVE game: a leave wrote the session and has not deleted the seat yet. */
-  function leavePending(): boolean {
-    return (
-      game.status === 'active' &&
-      states.some((st) => !((session.turn_order as string[] | undefined) ?? []).includes(st.player_id as string))
-    )
+  /** The completion of an interrupted departure: a leave wrote the shrunken rotation and stopped before deleting the seat's state row. */
+  function deleteDepartedSeats() {
+    const rotation = (session.turn_order as string[] | undefined) ?? []
+    const keep = states.filter((st) => rotation.includes(st.player_id as string))
+    states.splice(0, states.length, ...keep)
   }
 
   function patchProblem(patch: unknown): string | null {
@@ -148,12 +167,19 @@ export function makeScrabbleDb(init: {
     for (const k of Object.keys(patch as Row)) {
       if (FORBIDDEN_PATCH_KEYS.includes(k) || !(k in session)) return `patch_column: ${k}`
     }
+    if (shapeProblem(patch as Row)) return 'json_shape'
     return null
   }
 
   function rpc(name: string, args: Row): { data: unknown; error: { message: string; code?: string } | null } {
     rpcCalls.push({ name, args })
     hooks.beforeRpc?.(name, args)
+    const answer = rpcAnswer(name, args)
+    hooks.afterRpc?.(name, args)
+    return answer
+  }
+
+  function rpcAnswer(name: string, args: Row): { data: unknown; error: { message: string; code?: string } | null } {
     if (hooks.rpcError) return { data: null, error: { message: hooks.rpcError, code: hooks.rpcErrorCode } }
     if (hooks.rpcResult) return { data: hooks.rpcResult, error: null }
     // both functions upper-case the id and answer `invalid/game_missing` for a game that does not exist, before anything is read or written
@@ -201,37 +227,12 @@ export function makeScrabbleDb(init: {
         )
           return ok({ status: 'lost', reason: 'round', games_flipped: false })
       }
-      if (session.phase === 'finished') {
-        // the real RPC validates the payload BEFORE the repair publishes anything: a malformed request never flips the game
-        const repairProblem = patchProblem(args.p_session_patch)
-        if (repairProblem) return ok({ status: 'invalid', reason: repairProblem, games_flipped: false })
-        const wellFormed = wellFormedWrites(args.p_state_writes)
-        if (!wellFormed) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
-        // a stale GAMEPLAY payload (a non-empty patch or any state write) on a finished session is a lost claim: nothing is published for
-        // it (the leaver's missing seat included); only the bare request is the repair
-        if (
-          session.updated_at !== args.p_expected_updated_at &&
-          (Object.keys((args.p_session_patch ?? {}) as Row).length > 0 || wellFormed.length > 0)
-        )
-          return ok({ status: 'lost', games_flipped: false })
-        if (!validWrites(wellFormed)) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
-        // the real RPC waits for the departing seat: publishing now would start the bookkeeping with its old score
-        if (leavePending()) return ok({ status: 'lost', reason: 'leave_pending', games_flipped: false })
-        // the repair applies the live finish's rotation rule
-        const repairPatch = (args.p_session_patch ?? {}) as Row
-        if (
-          'turn_order' in repairPatch &&
-          JSON.stringify(repairPatch.turn_order) !== JSON.stringify(session.turn_order)
-        )
-          return ok({ status: 'invalid', reason: 'turn_order', games_flipped: false })
-        // a payload that changes the round's tiles is rejected exactly as for a live finish (a bare repair changes none)
-        if (!tilesConserved(repairPatch, wellFormed))
-          return ok({ status: 'invalid', reason: 'tiles', games_flipped: false })
-        const flipped = game.status === 'active'
-        if (flipped) flipGame()
-        return ok({ status: 'already_finished', games_flipped: flipped })
-      }
-      if (session.updated_at !== args.p_expected_updated_at) return ok({ status: 'lost', games_flipped: false })
+      // a finished round is never re-tallied or published again; a stale version lost its claim (both checked before the payload)
+      const malformed =
+        patchProblem(args.p_session_patch) ?? (wellFormedWrites(args.p_state_writes) ? null : 'state_write')
+      if (malformed) return ok({ status: 'invalid', reason: malformed, games_flipped: false })
+      if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)
+        return ok({ status: 'lost', games_flipped: false })
       if (game.status === 'waiting') return ok({ status: 'invalid', reason: 'game_waiting', games_flipped: false })
       const patch = args.p_session_patch as Row
       const writes = validWrites(args.p_state_writes)
@@ -240,14 +241,13 @@ export function makeScrabbleDb(init: {
       const problem = patchProblem(patch)
       if (problem) return ok({ status: 'invalid', reason: problem, games_flipped: false })
       if (!writes) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
-      // the same departing-seat wait for a live finish (a knockout leave writes the playing session before it deletes the seat)
-      if (leavePending()) return ok({ status: 'lost', reason: 'leave_pending', games_flipped: false })
       if ('turn_order' in patch && JSON.stringify(patch.turn_order) !== JSON.stringify(session.turn_order))
         return ok({ status: 'invalid', reason: 'turn_order', games_flipped: false })
       if (!tilesConserved(patch, writes)) return ok({ status: 'invalid', reason: 'tiles', games_flipped: false })
       Object.assign(session, patch, { phase: 'finished', turn_deadline_at: null, turn_started_at: null })
       session.updated_at = bump()
       applyStateWrites(writes)
+      deleteDepartedSeats()
       const flipped = game.status === 'active'
       if (flipped) flipGame()
       return ok({ status: 'finished', games_flipped: flipped })
@@ -281,8 +281,18 @@ export function makeScrabbleDb(init: {
       then: (res: (v: Row) => unknown, rej?: (e: unknown) => unknown) => Promise.resolve(many()).then(res, rej),
     }
     function single(): Row {
-      if (table === 'scrabble_sessions') return { data: { ...session }, error: null }
-      if (table === 'games') return { data: { ...game }, error: null }
+      // the requested row only: a session exists while its game does (an admin delete cascades it), and a filter that names another
+      // game matches nothing
+      if (table === 'scrabble_sessions')
+        return {
+          data:
+            session.game_id === game.id && (filters.game_id === undefined || filters.game_id === session.game_id)
+              ? { ...session }
+              : null,
+          error: null,
+        }
+      if (table === 'games')
+        return { data: filters.id === undefined || filters.id === game.id ? { ...game } : null, error: null }
       return { data: null, error: null }
     }
     function many(): Row {
@@ -302,14 +312,7 @@ export function makeScrabbleDb(init: {
         Object.assign(session, payload as Row)
         // the database trigger advances the version on EVERY write, even when the write supplies the stored timestamp
         session.updated_at = bump()
-        hooks.afterSessionWrite?.()
         return { data: [{ id: session.id }], error: null }
-      }
-      if (op === 'delete' && table === 'scrabble_player_state') {
-        const keep = states.filter((st) => st.player_id !== filters.player_id)
-        states.splice(0, states.length, ...keep)
-        hooks.afterStateDelete?.()
-        return { data: [], error: null }
       }
       return { data: [], error: null }
     }

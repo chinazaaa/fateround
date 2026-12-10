@@ -111,8 +111,10 @@ async function finalizeScrabbleSession(
 
   let finished: FinishResult
   if (session.phase === 'finished') {
-    // Already finished: the function never re-tallies, it only completes the games-row flip (repair path).
-    finished = await finishScrabbleRound(supabase, gameId, session, { patch: {}, round })
+    // Already finished: nothing is tallied or written here (a round whose session a leave finished but whose games row is not
+    // published yet stays that way: the dev behavior, deferred to the leave transaction of S2). Only whether the round's RESULT is
+    // published is decided below, from the rereads.
+    finished = { won: false }
   } else {
     const { data: statesRaw, error: statesError } = await supabase
       .from('scrabble_player_state')
@@ -131,9 +133,7 @@ async function finalizeScrabbleSession(
       if (afterError) return { error: afterError }
       // the round the caller's DECISION was made about (`round`) must still be the live one: claimedRound was read just now, so
       // it alone would compare a replaced round with itself
-      const authorizedRound =
-        (round?.sessionsPlayed === undefined || round.sessionsPlayed === nowRound.sessionsPlayed) &&
-        (round?.sessionStartedAt === undefined || round.sessionStartedAt === nowRound.startedAt)
+      const authorizedRound = roundStillAuthorized(round, nowRound)
       const sameRound =
         authorizedRound &&
         nowRound.sessionsPlayed === claimedRound.sessionsPlayed &&
@@ -162,24 +162,23 @@ async function finalizeScrabbleSession(
   }
   if (finished.error) return { error: finished.error }
   if (finished.won) return { error: null }
-  // This request repaired the finished session and PUBLISHED it (its own games flip, same round: the function compared the round
-  // identity first): the host's finish happened, whatever Play Again does next. (Not a successful play / pass / exchange: those read `won`.)
-  if (finished.already && finished.published) return { error: null }
   // The finish was decided about another round (a rematch happened): never read the retained finished session of
   // the earlier round as "someone finished it".
   if (finished.roundMismatch) return { error: null, skipped: true }
   // Not this call's own finish (lost claim, or the session was already finished). Success is only reported for a round whose RESULT
-  // is published: the session of the SAME round is finished AND its games row is finished (same round identity, same finished_at).
-  // A session that is finished while the games row is still active (a leave wrote the session and has not published the game yet,
-  // or its publication failed) is not a finished game: skipped (the route answers 409), nothing is claimed. If the round is still
-  // running, a play / pass moved the session first; if the round differs (a rematch was started, even finished, meanwhile) or cannot
-  // be confirmed, this request did not end its round: skipped.
+  // is published: the session of the SAME round is finished AND its games row is finished (same round identity, same finished_at),
+  // and the time limit an expiry was decided with still holds (a host extension in the gap means the expiry is not why the game
+  // ended). A session that is finished while the games row is still active (a leave wrote the session and has not published the
+  // game yet, or its publication failed) is not a finished game: skipped (the route answers 409), nothing is claimed. If the round
+  // is still running, a play / pass moved the session first; if the round differs (a rematch was started, even finished,
+  // meanwhile) or cannot be confirmed, this request did not end its round: skipped.
   const { session: after, error: rereadError } = await loadSession(supabase, gameId)
   if (rereadError) return { error: rereadError }
   if (after?.phase !== 'finished') return { error: null, skipped: true }
   const nowRound = await loadRoundIdentity(supabase, gameId)
   if (nowRound.error) return { error: nowRound.error }
   const same =
+    roundStillAuthorized(round, nowRound) &&
     nowRound.sessionsPlayed === claimedRound.sessionsPlayed &&
     nowRound.startedAt === claimedRound.startedAt &&
     nowRound.status === 'finished' &&
@@ -199,10 +198,11 @@ async function loadRoundIdentity(
   startedAt: string | null
   status: string | null
   finishedAt: string | null
+  gameDurationSeconds: number | null
 }> {
   const { data, error } = await supabase
     .from('games')
-    .select('sessions_played, session_started_at, status, finished_at')
+    .select('sessions_played, session_started_at, status, finished_at, game_duration_seconds')
     .eq('id', gameId)
     .maybeSingle()
   return {
@@ -211,7 +211,20 @@ async function loadRoundIdentity(
     startedAt: (data?.session_started_at as string | null | undefined) ?? null,
     status: (data?.status as string | null | undefined) ?? null,
     finishedAt: (data?.finished_at as string | null | undefined) ?? null,
+    gameDurationSeconds: (data?.game_duration_seconds as number | null | undefined) ?? null,
   }
+}
+
+/** Whether the round a caller DECIDED about (`round`: only the keys it knows) is still the one the games row names, under the same time limit. */
+function roundStillAuthorized(
+  round: FinishRound | undefined,
+  now: { sessionsPlayed: number | null; startedAt: string | null; gameDurationSeconds: number | null }
+): boolean {
+  return (
+    (round?.sessionsPlayed === undefined || round.sessionsPlayed === now.sessionsPlayed) &&
+    (round?.sessionStartedAt === undefined || round.sessionStartedAt === now.startedAt) &&
+    (round?.gameDurationSeconds === undefined || round.gameDurationSeconds === now.gameDurationSeconds)
+  )
 }
 
 /** End the game now because the session clock ran out. */
@@ -1187,65 +1200,17 @@ async function processScrabbleChessTimeout(
 // Play again
 // ---------------------------------------------------------------------------
 
-/**
- * The round a Play Again reset is bound to: the one whose finished session passed the repair. The route applies its reset only
- * while the games row still names this round (`finished`, same `sessions_played` / `session_started_at`), so a request that waited
- * on the repair's bookkeeping while another Play Again replayed and started the next round cannot reset that round.
- */
-export type ScrabbleResetRound = { sessionsPlayed: number | null; startedAt: string | null }
-
-/** Whether the host can reset the room for another round and, when a repair published the round, the round the reset must stay bound to. */
-export async function decideScrabblePlayAgain(
-  supabase: SupabaseClient,
-  gameId: string,
-  gameStatus: string
-): Promise<{ allowed: boolean; round?: ScrabbleResetRound; error?: string }> {
-  if (gameStatus === 'waiting' || gameStatus === 'finished') return { allowed: true }
-  if (gameStatus !== 'active') return { allowed: false }
-
-  // The round this decision is about, observed BEFORE the session read: the repair below is bound to it, so a replay check that
-  // pauses on round A's finished session can never publish a later round B (another Play Again + Start) when it resumes.
-  const observed = await loadRoundIdentity(supabase, gameId)
-  if (observed.error) return { allowed: false, error: observed.error }
-  const { data: session } = await supabase.from('scrabble_sessions').select('phase').eq('game_id', gameId).maybeSingle()
-  if (session?.phase !== 'finished') return { allowed: false }
-  // An ACTIVE game whose session is already finished is a round whose result is not published yet (a leave wrote the session and
-  // has not flipped the games row). Replaying now would reset the game and skip the publication (and its bookkeeping). Publish it
-  // first through the finish function's repair path; a repair that does not publish (error, leave still pending, round changed)
-  // refuses the replay, and the host retries. A live (`playing`) session is never touched here.
-  const repaired = await finalizeScrabbleSession(supabase, gameId, 'Game over', {
-    sessionStartedAt: observed.startedAt,
-    sessionsPlayed: observed.sessionsPlayed,
-  })
-  // a repair FAILURE (the function not installed yet = the retryable "updating" answer, a database error) is returned as `error` so the
-  // route answers it as such; only a repair that legitimately did not publish (skipped) is plain ineligibility
-  if (repaired.error) return { allowed: false, error: repaired.error }
-  if (repaired.skipped) return { allowed: false }
-  return { allowed: true, round: { sessionsPlayed: observed.sessionsPlayed, startedAt: observed.startedAt } }
-}
-
 /** True when the host can reset the room for another round. */
 export async function canScrabblePlayAgain(
   supabase: SupabaseClient,
   gameId: string,
   gameStatus: string
 ): Promise<boolean> {
-  return (await decideScrabblePlayAgain(supabase, gameId, gameStatus)).allowed
-}
+  if (gameStatus === 'waiting' || gameStatus === 'finished') return true
+  if (gameStatus !== 'active') return false
 
-/** True while the games row still names the round a Play Again reset was bound to (it is finished and nobody replayed it). */
-export async function isScrabbleResetRoundCurrent(
-  supabase: SupabaseClient,
-  gameId: string,
-  round: ScrabbleResetRound
-): Promise<boolean> {
-  const now = await loadRoundIdentity(supabase, gameId)
-  return (
-    !now.error &&
-    now.status === 'finished' &&
-    now.sessionsPlayed === round.sessionsPlayed &&
-    now.startedAt === round.startedAt
-  )
+  const { data: session } = await supabase.from('scrabble_sessions').select('phase').eq('game_id', gameId).maybeSingle()
+  return session?.phase === 'finished'
 }
 
 /** Play again — keep the finished session so initialize can re-deal on rematch. */
@@ -1343,25 +1308,11 @@ export async function removeScrabblePlayer(
       update.turn_deadline_at = computeDeadline(timerSeconds, Date.now())
     }
 
-    // The round this leave ends, captured BEFORE the session write: the publication below is bound to it, so a host / timer finish that
-    // repairs and publishes this round and a Play Again that starts the next one in the gap cannot have the leave finish that new round.
-    let roundStartedAt: string | null | undefined
-    if (finishing) {
-      const round = await loadRoundIdentity(supabase, gameId)
-      if (round.error) return { error: round.error }
-      roundStartedAt = round.startedAt
-    }
-
     const { error: sessionError } = await supabase.from('scrabble_sessions').update(update).eq('game_id', gameId)
     if (sessionError) return { error: internalErrorMessage('scrabble', sessionError) }
 
     await supabase.from('scrabble_player_state').delete().eq('game_id', gameId).eq('player_id', playerId)
-    // The leave's finish is a compare-and-set: a host / timer finish that repaired the (now finished) session and published the game
-    // in the gap since the session write above has already stamped `finished_at` and owns the bookkeeping; this must not publish the
-    // same round a second time.
-    if (finishing) {
-      await markGameFinished(supabase, gameId, undefined, { onlyIfActive: true, onlySessionStartedAt: roundStartedAt })
-    }
+    if (finishing) await markGameFinished(supabase, gameId)
     const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
     return { error: error?.message ?? null }
   }

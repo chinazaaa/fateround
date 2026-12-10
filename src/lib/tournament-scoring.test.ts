@@ -57,10 +57,14 @@ describe('applyTournamentLifeLoss', () => {
 })
 
 describe('resolveKnockoutGroupRoom', () => {
-  type Rows = Record<string, { data: unknown; error?: unknown }>
+  type Answer = { data: unknown; error?: unknown }
+  // a table answers its canned value to every query, or (an array) its answers in query order, the last one repeating
+  type Rows = Record<string, Answer | Answer[]>
   // Minimal table-keyed stand-in: every builder is chainable and resolves to the table's canned answer; writes are recorded.
   function makeDb(rows: Rows) {
     const updates: Array<{ table: string; payload: Record<string, unknown> }> = []
+    const queues: Record<string, Answer[]> = {}
+    for (const [t, r] of Object.entries(rows)) if (Array.isArray(r)) queues[t] = [...r]
     const from = (table: string) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const b: any = {}
@@ -69,8 +73,9 @@ describe('resolveKnockoutGroupRoom', () => {
         updates.push({ table, payload })
         return b
       }
+      const queue = queues[table] ?? null
       const answer = () => {
-        const r = rows[table] ?? { data: null }
+        const r = (queue ? (queue.length > 1 ? queue.shift() : queue[0]) : (rows[table] as Answer)) ?? { data: null }
         return { data: r.data, error: r.error ?? null }
       }
       b.maybeSingle = async () => answer()
@@ -120,6 +125,91 @@ describe('resolveKnockoutGroupRoom', () => {
     expect(await resolveKnockoutGroupRoom(db, 'G')).toBe('incomplete')
     spy.mockRestore()
     expect(updates).toEqual([])
+  })
+
+  it('a failed room or tournament read is incomplete, never a done no-op that clears the retry marker', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const failedRoom = makeDb(roomRows({ tournament_games: { data: null, error: { message: 'boom' } } }))
+    expect(await resolveKnockoutGroupRoom(failedRoom.db, 'G')).toBe('incomplete')
+    expect(failedRoom.updates).toEqual([])
+    const failedTournament = makeDb(roomRows({ tournaments: { data: null, error: { message: 'boom' } } }))
+    expect(await resolveKnockoutGroupRoom(failedTournament.db, 'G')).toBe('incomplete')
+    expect(failedTournament.updates).toEqual([])
+    spy.mockRestore()
+  })
+
+  describe('the round-wide cut after the room is claimed', () => {
+    const finishedRoom = { id: 'TG1', placements: { t1: 30 }, status: 'finished', is_bye: false }
+    const claimed = { data: [{ id: 'TG' }] }
+    const base = roomRows()
+    const withCut = (over: Rows) =>
+      makeDb({
+        ...base,
+        tournament_games: [base.tournament_games as Answer, claimed, { data: [finishedRoom] }],
+        tournaments: [base.tournaments as Answer, { data: [{ id: 'T' }] }, { data: [{ id: 'T' }] }],
+        tournament_players: [
+          base.tournament_players as Answer,
+          { data: [{ id: 't1' }, { id: 't2' }, { id: 't3' }, { id: 't4' }] },
+          { data: [] },
+        ],
+        ...over,
+      })
+
+    it('a full cut is done', async () => {
+      const { db, updates } = withCut({})
+      expect(await resolveKnockoutGroupRoom(db, 'G')).toBe('done')
+      expect(updates.some((u) => u.table === 'tournament_players' && u.payload.is_eliminated === true)).toBe(true)
+    })
+
+    it.each([
+      [
+        'the barrier read',
+        { tournament_games: [roomRows().tournament_games as Answer, claimed, { data: null, error: { message: 'x' } }] },
+      ],
+      [
+        'the single-execution guard',
+        { tournaments: [roomRows().tournaments as Answer, { data: null, error: { message: 'x' } }] },
+      ],
+      [
+        'the field read',
+        {
+          tournament_players: [roomRows().tournament_players as Answer, { data: null, error: { message: 'x' } }],
+        },
+      ],
+      [
+        'the elimination',
+        {
+          tournament_players: [
+            roomRows().tournament_players as Answer,
+            { data: [{ id: 't1' }, { id: 't2' }, { id: 't3' }, { id: 't4' }] },
+            { data: null, error: { message: 'x' } },
+          ],
+        },
+      ],
+    ] as [string, Rows][])('a failed %s is incomplete, not done', async (_name, over) => {
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      expect(await resolveKnockoutGroupRoom(withCut(over).db, 'G')).toBe('incomplete')
+      spy.mockRestore()
+    })
+
+    it('an already scored room whose cut is still owed retries the cut; a repeated cut is a guarded no-op', async () => {
+      const scored = { data: { ...((base.tournament_games as Answer).data as object), status: 'finished' } }
+      const owed = makeDb({
+        ...base,
+        tournament_games: [scored, { data: [finishedRoom] }],
+        tournaments: [{ data: [{ id: 'T' }] }],
+        tournament_players: [{ data: [{ id: 't1' }, { id: 't2' }, { id: 't3' }, { id: 't4' }] }, { data: [] }],
+      })
+      expect(await resolveKnockoutGroupRoom(owed.db, 'G')).toBe('done')
+      expect(owed.updates.some((u) => u.table === 'tournament_players')).toBe(true)
+      const repeated = makeDb({
+        ...base,
+        tournament_games: [scored, { data: [finishedRoom] }],
+        tournaments: [{ data: [] }],
+      })
+      expect(await resolveKnockoutGroupRoom(repeated.db, 'G')).toBe('done')
+      expect(repeated.updates.some((u) => u.table === 'tournament_players')).toBe(false)
+    })
   })
 
   it('legitimate no-ops (an already finished room, a bye room, another game) stay done', async () => {

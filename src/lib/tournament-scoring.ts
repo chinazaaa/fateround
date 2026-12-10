@@ -197,18 +197,24 @@ export async function resolveKnockoutGroupRoom(
   supabase: SupabaseClient,
   gameId: string
 ): Promise<'done' | 'incomplete'> {
-  const { data: room } = await supabase
+  const { data: room, error: roomError } = await supabase
     .from('tournament_games')
     .select('id, tournament_id, round_number, member_ids, status, is_bye')
     .eq('game_id', gameId)
     .maybeSingle()
-  if (!room || room.is_bye || room.status === 'finished') return 'done'
+  // a failed read is NOT "nothing to score": `done` would clear the caller's retry marker for a room that stays unscored
+  if (roomError) return 'incomplete'
+  if (!room || room.is_bye) return 'done'
+  // Scored earlier: only the round-wide cut may still be owed (a failed cut attempt is retried here; the cut itself is guarded, so a
+  // repeat is a no-op once it ran).
+  if (room.status === 'finished') return applyKnockoutGroupCut(supabase, room.tournament_id, room.round_number)
 
-  const { data: tournament } = await supabase
+  const { data: tournament, error: tournamentError } = await supabase
     .from('tournaments')
     .select('format, status, game_type, game_config')
     .eq('id', room.tournament_id)
     .maybeSingle()
+  if (tournamentError) return 'incomplete'
   if (!tournament || tournament.format !== 'knockout' || tournament.status === 'finished') return 'done'
   // Only the room-based (Scrabble) knockout resolves here; trivia knockout is a
   // single game scored through awardTournamentPlacements.
@@ -261,8 +267,7 @@ export async function resolveKnockoutGroupRoom(
   if (claimError) return 'incomplete'
   if (!claimed?.length) return 'done'
 
-  await applyKnockoutGroupCut(supabase, room.tournament_id, room.round_number)
-  return 'done'
+  return applyKnockoutGroupCut(supabase, room.tournament_id, room.round_number)
 }
 
 /**
@@ -283,26 +288,29 @@ export async function applyKnockoutGroupCut(
   supabase: SupabaseClient,
   tournamentId: string,
   roundNumber: number | null
-): Promise<void> {
-  if (roundNumber == null) return
+): Promise<'done' | 'incomplete'> {
+  if (roundNumber == null) return 'done'
 
-  const { data: roundRooms } = await supabase
+  const { data: roundRooms, error: roundError } = await supabase
     .from('tournament_games')
     .select('placements, status, is_bye')
     .eq('tournament_id', tournamentId)
     .eq('round_number', roundNumber)
+  // `incomplete` (a failed read or write below): the cut may still be owed, so a tracked caller keeps its retry marker
+  if (roundError) return 'incomplete'
   // Barrier: wait until no room in the round is still pending/active.
-  if (!roundRooms?.length || roundRooms.some((r) => r.status !== 'finished')) return
+  if (!roundRooms?.length || roundRooms.some((r) => r.status !== 'finished')) return 'done'
 
   // Single-execution guard: only the caller that advances last_knockout_cut_round to
   // this round proceeds. A concurrent/duplicate call updates zero rows and bails.
-  const { data: guard } = await supabase
+  const { data: guard, error: guardError } = await supabase
     .from('tournaments')
     .update({ last_knockout_cut_round: roundNumber })
     .eq('id', tournamentId)
     .or(`last_knockout_cut_round.is.null,last_knockout_cut_round.lt.${roundNumber}`)
     .select('id')
-  if (!guard?.length) return
+  if (guardError) return 'incomplete'
+  if (!guard?.length) return 'done'
 
   // Merge every room's scores into one field-wide map (tp_id → score).
   const scoreByTp = new Map<string, number>()
@@ -316,29 +324,36 @@ export async function applyKnockoutGroupCut(
   // an explicit order the DB could return equal-scored players in any order across
   // retries/query plans, eliminating a different player each time; rankKnockoutScores
   // keeps this order on ties, so seniority decides who advances.
-  const { data: field } = await supabase
+  const { data: field, error: fieldError } = await supabase
     .from('tournament_players')
     .select('id')
     .eq('tournament_id', tournamentId)
     .eq('is_eliminated', false)
     .order('joined_at', { ascending: true })
     .order('id', { ascending: true })
+  if (fieldError) return 'incomplete'
   const ids = (field ?? []).map((p) => p.id as string)
-  if (ids.length <= 1) return
+  if (ids.length <= 1) return 'done'
 
   // Rank the surviving field best-first (a score-less advancer — bye/walkover — sits
   // at the top), then cut the bottom half.
   const { eliminated } = splitKnockoutField(rankKnockoutScores(ids, scoreByTp))
   if (eliminated.length > 0) {
-    await supabase
+    const { error: eliminateError } = await supabase
       .from('tournament_players')
       .update({ is_eliminated: true, eliminated_at: new Date().toISOString() })
       .in('id', eliminated)
+    if (eliminateError) return 'incomplete'
   }
 
   if (ids.length - eliminated.length <= 1) {
-    await supabase.from('tournaments').update({ status: 'finished' }).eq('id', tournamentId)
+    const { error: finishError } = await supabase
+      .from('tournaments')
+      .update({ status: 'finished' })
+      .eq('id', tournamentId)
+    if (finishError) return 'incomplete'
   }
+  return 'done'
 }
 
 /**

@@ -6,18 +6,14 @@ import { recoverFinishBookkeeping } from '@/lib/game-finish'
  * Outcome of finishing a round through its transactional database function (`finish_uno_session` / `finish_scrabble_session`).
  *
  * - `won`      this call finished the round (session, hands, series points and the games row, atomically).
- * - `already`  the round was already finished by someone else; the function only completed the games-row flip
- *              (it never re-ranks, re-awards or rewrites). Callers treat it as "the round is over".
- * - neither    the compare-and-swap lost: the session changed since the caller read it and the round is NOT known
- *              to be over (the caller reports `skipped`, which the routes answer with 409). `roundMismatch` marks a
- *              finish decided about ANOTHER round: it must never be read as "someone finished it".
+ * - neither    the compare-and-swap lost: the session changed (or was finished by someone else) since the caller read it
+ *              (the caller rereads and reports `skipped`, which the routes answer with 409, unless the round is published as
+ *              finished). `roundMismatch` marks a finish decided about ANOTHER round: it must never be read as "someone
+ *              finished it".
  * - `error`    the function failed (or rejected the payload): the generic internal error (500).
  */
 export type FinishResult = {
   won: boolean
-  already?: boolean
-  /** With `already`: THIS call completed the games-row flip (it published the round and owes the bookkeeping it just ran). */
-  published?: boolean
   error?: string
   roundMismatch?: boolean
 }
@@ -77,7 +73,7 @@ export async function callFinishRpc(
     (outcome.reason === 'game_missing' || outcome.reason === 'session_missing' || outcome.reason === 'game_waiting')
   )
     return { won: false }
-  if (outcome.status !== 'finished' && outcome.status !== 'already_finished') {
+  if (outcome.status !== 'finished') {
     return {
       won: false,
       error: internalErrorMessage(context, `${rpc} rejected the call: ${outcome.reason ?? outcome.status}`),
@@ -90,7 +86,5 @@ export async function callFinishRpc(
     if (bookkeeping.error)
       internalErrorMessage(context, `finish bookkeeping for game ${gameId} failed: ${bookkeeping.error}`)
   }
-  return outcome.status === 'finished'
-    ? { won: true }
-    : { won: false, already: true, ...(outcome.games_flipped ? { published: true } : {}) }
+  return { won: true }
 }
