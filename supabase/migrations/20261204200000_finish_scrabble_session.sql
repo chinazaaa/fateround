@@ -145,14 +145,16 @@ as $fn$
           and not exists (
             select 1 from jsonb_array_elements(p_payload->'board') r
             where case when jsonb_typeof(r) = 'array' then jsonb_array_length(r) <> 15 else true end)
-          -- a cell is empty (null) or a tile object with a STRING letter (the next word read upper-cases it) and a BOOLEAN isBlank (a
-          -- string "false" is truthy to the client and would draw a normal tile as a blank)
+          -- a cell is empty (null) or a tile object with ONE visible letter (the next word read upper-cases it; an occupied square
+          -- with an empty or multi-character letter contributes no / the wrong letter to a word) and a BOOLEAN isBlank (a string
+          -- "false" is truthy to the client and would draw a normal tile as a blank)
           and not exists (
             select 1
             from jsonb_array_elements(p_payload->'board') r,
               lateral jsonb_array_elements(case when jsonb_typeof(r) = 'array' then r else '[]'::jsonb end) cell
             where jsonb_typeof(cell) is distinct from 'null'
               and (jsonb_typeof(cell) is distinct from 'object' or jsonb_typeof(cell->'letter') is distinct from 'string'
+                   or not public.scrabble_is_tile(cell->>'letter')
                    or jsonb_typeof(cell->'isBlank') is distinct from 'boolean'))
         else false end)
     -- omitted and an explicit null are valid; an object must carry every field the clients read
@@ -389,8 +391,11 @@ begin
   end loop;
 
   -- a winner is a player of THIS game (a foreign or unknown id would raise a foreign-key violation at the write instead of `invalid`)
+  -- AND a seat of the LOCKED rotation: a leave commits the shrunken rotation before it deletes the leaver's players row, and the
+  -- engine ranks only seated players, so a departed seat can never be published as the winner (null, a tie, stays valid)
   if p_session_patch ? 'winner_player_id' and v_next.winner_player_id is not null
-     and not exists (select 1 from public.players p where p.id = v_next.winner_player_id and p.game_id = v_id) then
+     and (not (v_next.winner_player_id = any (coalesce(v_session.turn_order, '{}'::uuid[])))
+          or not exists (select 1 from public.players p where p.id = v_next.winner_player_id and p.game_id = v_id)) then
     return jsonb_build_object('status', 'invalid', 'reason', 'winner', 'games_flipped', false);
   end if;
 
@@ -443,6 +448,9 @@ begin
   -- seat outside the rotation is not part of the finished round (the caller ranks only the seated players), so its row is deleted
   -- here, in the same transaction. A leave that stopped between its two steps therefore never blocks a finish retry, and the
   -- departing seat's old score is never read by the bookkeeping. (The leave's own later delete finds nothing to delete.)
+  -- Accepted limit: the knockout scorer (tournament-scoring.ts, dev's) reads the room when the finish is bookkept; a departing seat
+  -- whose players row still exists then scores 0, one whose row is already gone is omitted. That treatment follows dev's own leave
+  -- (its finishing leave scores the leaver 0 before deleting the row; a later finish omits them); S2 makes the leave one function.
   delete from public.scrabble_player_state st
     where st.game_id = v_id and not (st.player_id = any (coalesce(v_session.turn_order, '{}'::uuid[])));
 
@@ -564,7 +572,8 @@ begin
 
   -- a winner is a player of THIS game (a foreign or unknown id would raise a foreign-key violation at the write instead of `invalid`)
   if p_session_patch ? 'winner_player_id' and v_next.winner_player_id is not null
-     and not exists (select 1 from public.players p where p.id = v_next.winner_player_id and p.game_id = v_id) then
+     and (not (v_next.winner_player_id = any (coalesce(v_session.turn_order, '{}'::uuid[])))
+          or not exists (select 1 from public.players p where p.id = v_next.winner_player_id and p.game_id = v_id)) then
     return jsonb_build_object('status', 'invalid', 'reason', 'winner');
   end if;
 

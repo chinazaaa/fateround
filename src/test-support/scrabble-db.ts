@@ -47,7 +47,19 @@ function lastMoveOk(m: unknown): boolean {
 }
 
 // mirrors scrabble_patch_shapes_ok: the bag holds tile symbols; a board is the full 15 x 15 grid whose cells are null or a tile object
-// with a string letter and a boolean isBlank
+// with one visible letter and a boolean isBlank
+// the NOT NULL columns of scrabble_sessions a patch may name (mirrors scrabble_patch_nulls_required_column; the identity / phase /
+// clock columns are protected and rejected earlier)
+const REQUIRED_SESSION_COLUMNS = ['turn_order', 'current_turn_index', 'board', 'bag', 'consecutive_passes', 'is_tie']
+
+const nullsRequiredColumn = (patch: Row) => REQUIRED_SESSION_COLUMNS.some((k) => k in patch && patch[k] === null)
+
+// a winner is a seat of the locked rotation (mirrors the RPC's winner check; null, a tie, stays valid)
+const winnerOutsideRotation = (session: Row, patch: Row) =>
+  'winner_player_id' in patch &&
+  patch.winner_player_id !== null &&
+  !((session.turn_order as unknown[] | undefined) ?? []).includes(patch.winner_player_id)
+
 function shapeProblem(patch: Row): boolean {
   // `last_move`: omitted and an explicit null are valid; an object carries every field the clients read (scrabble_last_move_ok)
   if ('last_move' in patch && patch.last_move !== null && !lastMoveOk(patch.last_move)) return true
@@ -60,7 +72,8 @@ function shapeProblem(patch: Row): boolean {
       for (const cell of row) {
         if (cell === null) continue
         const c = cell as Row
-        if (typeof cell !== 'object' || typeof c.letter !== 'string' || typeof c.isBlank !== 'boolean') return true
+        // an occupied square carries ONE visible letter (an empty or multi-character letter adds no / the wrong letter to a word)
+        if (typeof cell !== 'object' || !isTile(c.letter) || typeof c.isBlank !== 'boolean') return true
       }
     }
   }
@@ -185,7 +198,9 @@ export function makeScrabbleDb(init: {
     for (const k of Object.keys(patch as Row)) {
       if (FORBIDDEN_PATCH_KEYS.includes(k) || !(k in session)) return `patch_column: ${k}`
     }
+    if (nullsRequiredColumn(patch as Row)) return 'null_required_column'
     if (shapeProblem(patch as Row)) return 'json_shape'
+    if (winnerOutsideRotation(session, patch as Row)) return 'winner'
     return null
   }
 

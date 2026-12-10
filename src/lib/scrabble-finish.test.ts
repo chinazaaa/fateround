@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import {
   finishExpiredScrabbleGame,
   finishScrabbleGameEarly,
@@ -66,6 +66,11 @@ const tile = (row: number, col: number, letter: string) => ({ row, col, letter, 
 beforeEach(() => {
   bookkeeping.calls = 0
   bookkeeping.error = undefined
+})
+
+// every spy (console.error, Math.random) is restored even when an assertion threw before its explicit mockRestore()
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 describe('a non-finishing move is ONE apply_scrabble_move call', () => {
@@ -798,6 +803,9 @@ describe('the in-memory database answers like the real functions', () => {
       ['a ragged row', { board: [fullBoard()[0].slice(1), ...fullBoard().slice(1)] }],
       ['a cell that is not a tile object', { board: fullBoard('A') }],
       ['a tile without a boolean isBlank', { board: fullBoard({ letter: 'A', isBlank: 'false' }) }],
+      // an occupied square needs one visible letter (the tile total of these boards is checked after the shape, so the reason is the shape)
+      ['a tile with an empty letter', { board: fullBoard({ letter: '', isBlank: false }) }],
+      ['a tile with a multi-character letter', { board: fullBoard({ letter: 'AB', isBlank: false }) }],
       // five entries like the fixture's bag: the count is unchanged, so only the shape guard (not tile conservation) can reject these
       ['an empty bag entry', { bag: ['X', 'Y', 'Z', 'Q', ''] }],
       ['a multi-character bag entry', { bag: ['X', 'Y', 'Z', 'Q', 'XY'] }],
@@ -815,6 +823,46 @@ describe('the in-memory database answers like the real functions', () => {
       const before = JSON.stringify([b.session, b.states])
       expect((await move(b, patch)).data).toMatchObject({ status: 'invalid', reason: 'json_shape' })
       expect(JSON.stringify([b.session, b.states])).toBe(before)
+    })
+
+    it.each([['consecutive_passes'], ['current_turn_index'], ['is_tie'], ['bag'], ['board']])(
+      'a null %s is invalid/null_required_column and writes nothing (move and finish)',
+      async (column) => {
+        const a = setup()
+        expect((await finishCall(a, [], { [column]: null })).data).toMatchObject({
+          status: 'invalid',
+          reason: 'null_required_column',
+        })
+        expect(a.game.status).toBe('active')
+        const b = setup()
+        const before = JSON.stringify([b.session, b.states])
+        expect((await move(b, { [column]: null })).data).toMatchObject({
+          status: 'invalid',
+          reason: 'null_required_column',
+        })
+        expect(JSON.stringify([b.session, b.states])).toBe(before)
+      }
+    )
+
+    it('a zero counter and an omitted counter are accepted (only a null is rejected)', async () => {
+      const db = setup()
+      expect((await move(db, { consecutive_passes: 0 })).data).toMatchObject({ status: 'applied' })
+      expect((await move(db, { status_message: 'x' })).data).toMatchObject({ status: 'applied' })
+    })
+
+    it('a winner outside the locked rotation is invalid; a seated winner and a tie (null) are accepted', async () => {
+      const db = setup()
+      // C left the rotation but still has a players row (the leave has not deleted it yet)
+      db.session.turn_order = ['A', 'B']
+      expect((await finishCall(db, [], { winner_player_id: 'C' })).data).toMatchObject({
+        status: 'invalid',
+        reason: 'winner',
+      })
+      expect(db.game.status).toBe('active')
+      expect((await move(db, { winner_player_id: 'C' })).data).toMatchObject({ status: 'invalid', reason: 'winner' })
+      expect((await finishCall(db, [], { winner_player_id: null, is_tie: true })).data).toMatchObject({
+        status: 'finished',
+      })
     })
 
     it('a clock mode change is a protected column, not a shape problem', async () => {

@@ -213,14 +213,21 @@ begin
   perform pg_temp.assert_eq('3j a stale version is lost', pg_temp.finish('GS3J', v_v - interval '1 microsecond', '{}', '[]'), 'lost');
   perform pg_temp.assert_eq('3j a changed rotation is invalid', pg_temp.finish('GS3J', v_v, jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(411), pg_temp.pid(412), pg_temp.pid(413))), '[]'), 'invalid');
   perform pg_temp.assert_eq('3j a malformed payload is invalid', pg_temp.finish('GS3J', v_v, '{"bag":"x"}', '[]'), 'invalid');
+  -- a winner must be a seat of the LOCKED rotation: C left the rotation but still has a players row (the leave has not deleted it yet)
+  v_out := public.finish_scrabble_session('GS3J', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(413)), '[]'::jsonb);
+  perform pg_temp.assert_eq('3j a winner outside the rotation is invalid', v_out->>'status' || ',' || (v_out->>'reason'), 'invalid,winner');
+  v_out := public.apply_scrabble_move('GS3J', v_v, jsonb_build_object('winner_player_id', pg_temp.pid(413)), '[]'::jsonb);
+  perform pg_temp.assert_eq('3j a move naming a winner outside the rotation is invalid', v_out->>'status' || ',' || (v_out->>'reason'), 'invalid,winner');
+  perform pg_temp.assert_eq('3j a winner outside the rotation changed nothing', (pg_temp.sess('GS3J')).updated_at, v_v);
   perform pg_temp.assert_eq('3j the departing row is still there', (select count(*) from public.scrabble_player_state where game_id = 'GS3J'), 3::bigint);
   perform pg_temp.assert_eq('3j nothing was published', (pg_temp.g('GS3J')).status, 'active');
-  v_out := public.finish_scrabble_session('GS3J', v_v, '{"status_message":"done"}'::jsonb,
+  v_out := public.finish_scrabble_session('GS3J', v_v, jsonb_build_object('status_message', 'done', 'winner_player_id', pg_temp.pid(412)),
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(411), 'score', 11), jsonb_build_object('player_id', pg_temp.pid(412), 'score', 22)));
   perform pg_temp.assert_eq('3j the finish publishes', v_out->>'status' || ',' || (v_out->>'games_flipped'), 'finished,true');
   perform pg_temp.assert_eq('3j the departing row was deleted', (select count(*) from public.scrabble_player_state where game_id = 'GS3J' and player_id = pg_temp.pid(413)), 0::bigint);
   perform pg_temp.assert_eq('3j the seated rows were written', ((pg_temp.st('GS3J', 41, 1)).score, (pg_temp.st('GS3J', 41, 2)).score)::text, '(11,22)');
   perform pg_temp.assert_eq('3j the game is published with its marker', (pg_temp.g('GS3J')).status || ',' || ((pg_temp.g('GS3J')).finish_bookkeeping is not null), 'finished,true');
+  perform pg_temp.assert_eq('3j a winner inside the rotation is published', (pg_temp.sess('GS3J')).winner_player_id, pg_temp.pid(412));
   perform pg_temp.assert_eq('3j the rotation is unchanged', (pg_temp.sess('GS3J')).turn_order, array[pg_temp.pid(411), pg_temp.pid(412)]);
 end $$;
 
@@ -513,6 +520,11 @@ begin
   perform pg_temp.assert_eq('13 a ragged board', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0}', '[null]')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 a numeric cell', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '5')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 a cell without a string letter', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":1,"isBlank":false}')), '[]')->>'reason', 'json_shape');
+  -- an occupied square carries ONE visible letter (the shape check runs before the tile count, so the reason proves it is the cell check)
+  perform pg_temp.assert_eq('13 a cell with an empty letter', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"","isBlank":false}')), '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a cell with a multi-character letter', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"AB","isBlank":false}')), '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 a cell with a whitespace letter', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":" ","isBlank":false}')), '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 finish: a cell with an empty letter', public.finish_scrabble_session('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"","isBlank":false}')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 a string isBlank', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":"false"}')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 a missing isBlank', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A"}')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 finish: a string isBlank', public.finish_scrabble_session('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":"false"}')), '[]')->>'reason', 'json_shape');

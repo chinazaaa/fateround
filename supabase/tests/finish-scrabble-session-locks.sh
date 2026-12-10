@@ -62,14 +62,24 @@ cleanup() {
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$w" 2>/dev/null || true; done
   [ -n "$TMPD" ] && rm -rf "$TMPD"
-  # a failed termination is only REPORTED; a failed fixture delete is RETURNED (the committed fixtures would stay on the database)
-  psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || echo "cleanup: could not terminate the run's sessions" >&2
-  psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" >/dev/null 2>&1 || { echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2; return 1; }
-  return 0
+  # The run's backends must be GONE (not merely signalled) before the reservation can be released: a termination that failed, or a
+  # backend that is still listed after it, is RETURNED just like a failed fixture delete (the reservation then stays and the run
+  # exits nonzero), whatever the fixture delete did. The termination is retried inside the bounded check.
+  local gone=0 left
+  for _ in $(seq 1 50); do
+    psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
+    if left="$(psqlq -c "select count(*) from pg_stat_activity where datname = current_database() and application_name like 'slk-$RUN-%' and pid <> pg_backend_pid()" 2>/dev/null)" && [ "$left" = "0" ]; then gone=1; break; fi
+    sleep 0.1
+  done
+  local rc=0
+  [ "$gone" -eq 1 ] || { echo "cleanup: the run's sessions did not exit (slk-$RUN-*)" >&2; rc=1; }
+  # a failed fixture delete is RETURNED too (the committed fixtures would stay on the database)
+  psqlq -c "delete from public.games where id in ('SLKA$S', 'SLKB$S', 'SLKC$S', 'SLKD$S', 'SLKE$S', 'SLKF$S', 'SLKG$S')" >/dev/null 2>&1 || { echo "cleanup: could not delete the run's fixtures (SLK*$S)" >&2; rc=1; }
+  return "$rc"
 }
 # The reservation is held for the WHOLE run (startup cleanup must not delete it: another run drawing the same suffix could then reserve
 # it, terminate this run's workers and delete its fixtures). It is released only on exit, after the workers are stopped and the
-# fixtures are removed. When the fixtures could not be removed the reservation STAYS (it marks the run as still owning them) and the run
+# fixtures are removed AND the run's backends are confirmed gone. When either could not be done the reservation STAYS (it marks the run as still owning them) and the run
 # exits nonzero; a failure that already happened keeps its own status. `ok` is printed only once the cleanup succeeded.
 PASSED=0
 exit_cleanup() {
