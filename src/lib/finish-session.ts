@@ -45,27 +45,35 @@ export function roundPayload(round?: FinishRound): Record<string, unknown> | nul
 export const FINISH_BOOKKEEPING_WAIT_MS = 8000
 
 /**
- * The post-commit bookkeeping attempt with a deadline, so a stalled `claim_finish_bookkeeping` (or a slow step) never holds
- * the already-committed finish's response. On the deadline the run is NOT cancelled and nothing is released early: it keeps
- * going detached (its errors are swallowed here), and if the process dies the durable `finish_bookkeeping` marker and its
- * lease expiry leave it for the sweep, exactly as for any failed attempt. Reported as `retry` (the marker is kept).
+ * Starts ONE deadline for everything a committed finish does before answering (the finish identity reread and the
+ * post-commit bookkeeping attempt, the claim RPC included), so a stalled step never holds the already-committed finish's
+ * response. On the deadline nothing is cancelled and nothing is released early: a bookkeeping run keeps going detached (its
+ * errors are swallowed), and if the process dies the durable `finish_bookkeeping` marker and its lease expiry leave it for
+ * the sweep, exactly as for any failed attempt.
  * ACCEPTED LIMIT: after the deadline the detached run is not awaited by the request, so on a runtime that freezes the
  * process once the response is sent it may only finish via the sweep; a lease-fenced, idempotent takeover (H2) covers it.
  */
-async function recoverFinishBookkeeping(supabase: SupabaseClient, gameId: string) {
+function startBudget() {
   let timer: ReturnType<typeof setTimeout> | undefined
-  const attempt = recoverFinishBookkeepingUnbounded(supabase, gameId).catch((e: unknown) => ({
-    state: 'error' as const,
+  const expired = new Promise<'expired'>((resolve) => {
+    timer = setTimeout(() => resolve('expired'), FINISH_BOOKKEEPING_WAIT_MS)
+  })
+  return { expired, stop: () => clearTimeout(timer) }
+}
+
+type Bookkeeping = { state: string; error?: string }
+
+async function recoverFinishBookkeeping(
+  supabase: SupabaseClient,
+  gameId: string,
+  expired: Promise<'expired'>
+): Promise<Bookkeeping> {
+  const attempt: Promise<Bookkeeping> = recoverFinishBookkeepingUnbounded(supabase, gameId).catch((e: unknown) => ({
+    state: 'error',
     error: e instanceof Error ? e.message : String(e),
   }))
-  const deadline = new Promise<{ state: 'retry'; error?: undefined }>((resolve) => {
-    timer = setTimeout(() => resolve({ state: 'retry' }), FINISH_BOOKKEEPING_WAIT_MS)
-  })
-  try {
-    return await Promise.race([attempt, deadline])
-  } finally {
-    clearTimeout(timer)
-  }
+  const r = await Promise.race([attempt, expired])
+  return r === 'expired' ? { state: 'retry' } : r
 }
 
 type FinishRpcOutcome = { status?: string; games_flipped?: boolean; reason?: string; finished_at?: string }
@@ -76,17 +84,23 @@ function sameInstant(a: string, b: string): boolean {
 }
 
 /**
- * False only when the game is provably no longer the finished round this call committed (a rematch reopened or
- * re-finished it): a delayed retry must not read the NEW round's live rows and write them under the old round's
- * `finished_at`; the newer round owns its own bookkeeping. Fail-safe: no finish instant to compare, or a failed
- * read, keeps the run (dev behaviour). Residual window: a replay landing between this check and the fenced write is
- * an accepted limit, closed by the H2 lease / F1 round-generation slices.
+ * Whether the game is still the finished round this call committed: `yes` (the reread confirms the finish instant), `no`
+ * (a rematch reopened or re-finished it: a delayed retry must not read the NEW round's live rows and write them under the
+ * old round's `finished_at`) or `unknown` (the reread failed or found nothing). Only `yes` runs the bookkeeping inline;
+ * `no` and `unknown` leave it to the durable marker's sweep (the marker was written in the finish's own transaction and
+ * the claim's lease/marker are untouched here, so nothing is stranded). No finish instant to compare keeps the run.
+ * Residual window: a replay landing between this check and the fenced write is an accepted limit, closed by the H2 lease /
+ * F1 round-generation slices.
  */
-async function stillFinishedAt(supabase: SupabaseClient, gameId: string, finishedAt?: string): Promise<boolean> {
-  if (!finishedAt) return true
+async function stillFinishedAt(
+  supabase: SupabaseClient,
+  gameId: string,
+  finishedAt: string | undefined
+): Promise<'yes' | 'no' | 'unknown'> {
+  if (!finishedAt) return 'yes'
   const { data, error } = await supabase.from('games').select('status, finished_at').eq('id', gameId).maybeSingle()
-  if (error || !data) return true
-  return data.status === 'finished' && !!data.finished_at && sameInstant(finishedAt, data.finished_at)
+  if (error || !data) return 'unknown'
+  return data.status === 'finished' && !!data.finished_at && sameInstant(finishedAt, data.finished_at) ? 'yes' : 'no'
 }
 
 /**
@@ -123,18 +137,36 @@ export async function callFinishRpc(
       error: internalErrorMessage(context, `${rpc} rejected the call: ${outcome.reason ?? outcome.status}`),
     }
   }
-  if (outcome.games_flipped && (await stillFinishedAt(supabase, gameId, outcome.finished_at))) {
-    const bookkeeping = await recoverFinishBookkeeping(supabase, gameId)
-    // internalErrorMessage LOGS (console.error) and returns the generic line; the finish itself stays a success and the retained
-    // marker is retried by the sweep, so the log is the only trace of a failed attempt: name the game in it.
-    if (bookkeeping.error)
-      internalErrorMessage(context, `finish bookkeeping for game ${gameId} failed: ${bookkeeping.error}`)
-    // a lease-renewal error releases the lease and returns `retry` WITHOUT an error: log that deferral too (the marker stays for the sweep)
-    else if (bookkeeping.state === 'retry')
-      internalErrorMessage(
-        context,
-        `finish bookkeeping for game ${gameId} deferred (lease renewal failed or a step needs a retry); the marker is kept for the sweep`
-      )
+  if (outcome.games_flipped) {
+    const budget = startBudget()
+    try {
+      // one budget covers the identity reread AND the bookkeeping; a reread that stalls, fails or finds nothing means the
+      // round cannot be confirmed: acknowledge the committed finish and leave the marker for the sweep
+      const confirmed = await Promise.race([
+        stillFinishedAt(supabase, gameId, outcome.finished_at).catch(() => 'unknown' as const),
+        budget.expired,
+      ])
+      if (confirmed === 'yes') {
+        const bookkeeping = await recoverFinishBookkeeping(supabase, gameId, budget.expired)
+        // internalErrorMessage LOGS (console.error) and returns the generic line; the finish itself stays a success and the retained
+        // marker is retried by the sweep, so the log is the only trace of a failed attempt: name the game in it.
+        if (bookkeeping.error)
+          internalErrorMessage(context, `finish bookkeeping for game ${gameId} failed: ${bookkeeping.error}`)
+        // a lease-renewal error releases the lease and returns `retry` WITHOUT an error: log that deferral too (the marker stays for the sweep)
+        else if (bookkeeping.state === 'retry')
+          internalErrorMessage(
+            context,
+            `finish bookkeeping for game ${gameId} deferred (lease renewal failed or a step needs a retry); the marker is kept for the sweep`
+          )
+      } else if (confirmed !== 'no') {
+        internalErrorMessage(
+          context,
+          `finish bookkeeping for game ${gameId} deferred (the finished round could not be confirmed); the marker is kept for the sweep`
+        )
+      }
+    } finally {
+      budget.stop()
+    }
   }
   return outcome.status === 'finished' ? { won: true } : { won: false, already: true }
 }

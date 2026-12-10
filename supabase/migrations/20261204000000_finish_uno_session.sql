@@ -196,50 +196,16 @@ begin
   end if;
 
   -- A malformed payload is `invalid` and writes nothing, on EVERY path: this runs before the already-finished repair below (which
-  -- publishes the game and writes its bookkeeping marker), so a `[]` patch can never publish a repair. The repair itself stays
-  -- independent of old hand rows and of the patch's contents, so a valid retry can still publish a finished session.
+  -- publishes the game and writes its bookkeeping marker), so a `[]` patch can never publish a repair. The repair stays
+  -- independent of old hand rows (the contents checks below read none), so a valid retry can still publish a finished session.
   if jsonb_typeof(p_session_patch) is distinct from 'object' or jsonb_typeof(p_hand_writes) is distinct from 'array'
      or (p_series is not null and jsonb_typeof(p_series) is distinct from 'object') then
     return jsonb_build_object('status', 'invalid', 'reason', 'payload_shape', 'games_flipped', false);
   end if;
 
-  -- Already finished: never re-rank / re-award / rewrite.
-  -- Only complete the flip of a game that is still ACTIVE (a replayed game is back to `waiting` and keeps this
-  -- finished session row until it is re-dealt: a stale request must not finish it again).
-  if v_session.phase = 'finished' then
-    -- the instant the result is PUBLISHED (taken right before the games write, after every earlier lock wait)
-    v_now := clock_timestamp();
-    update public.games
-      set status = 'finished',
-          finished_at = v_now,
-          finish_bookkeeping = jsonb_build_object('finished_at', v_now, 'attempts', 0)
-      where id = v_id and status = 'active';
-    v_flipped := found;
-    return jsonb_build_object('status', 'already_finished', 'games_flipped', v_flipped,
-      'finished_at', case when v_flipped then v_now else null end);
-  end if;
-
-  if v_session.updated_at <> p_expected_updated_at then
-    return jsonb_build_object('status', 'lost', 'games_flipped', false);
-  end if;
-
-  -- A round that has not been published as started cannot be finished: a `waiting` game has no live round (the start
-  -- deals and activates in one transaction), so a finish here would publish a winner before the game began.
-  if v_game.status = 'waiting' then
-    return jsonb_build_object('status', 'invalid', 'reason', 'game_waiting', 'games_flipped', false);
-  end if;
-  -- A game that is no longer ACTIVE (ended otherwise by Admin End) has published its result: a GAMEPLAY finish (one that carries a
-  -- patch, hand writes, series points or spectator flags) must not write a new one over it. Only the bare finalization of the
-  -- session (nothing but the phase) still lands, without flipping the game.
-  if v_game.status is distinct from 'active'
-     and (p_session_patch is distinct from '{}'::jsonb or p_hand_writes is distinct from '[]'::jsonb
-          or p_series is not null or p_spectator_ids is not null) then
-    return jsonb_build_object('status', 'lost', 'reason', 'game_ended', 'games_flipped', false);
-  end if;
-
-  -- ---- validation (nothing is written until all of it passes) ----
-  -- (the top-level payload shape was checked above, before the already-finished repair)
-
+  -- The CONTENTS of the payload (patch keys, value shapes, hand-write entries) are validated before the already-finished repair too:
+  -- the repair publishes the game and writes its bookkeeping marker, so a payload that a live session would reject as `invalid`
+  -- (an unknown column, a malformed entry) must not publish one. Nothing here reads a hand row.
   select string_agg(k, ',') into v_bad
     from jsonb_object_keys(p_session_patch) as k
     where k in ('id', 'game_id', 'created_at', 'updated_at', 'phase')
@@ -279,8 +245,9 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
   end if;
 
-  -- Every hand write: an object, a non-null uuid-shaped player_id that holds a hand row in THIS game, only known keys,
-  -- and no player twice.
+  -- Every hand write is checked for SHAPE here, before the repair below can publish anything: an object, a non-null uuid-shaped
+  -- player_id, only known keys, well-formed cards / stats, and no player twice. These checks read no table, so a repair stays
+  -- independent of whether old hand rows still exist.
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no
     -- guaranteed evaluation order, and jsonb_object_keys / ::uuid raise instead of answering `invalid`)
@@ -293,30 +260,12 @@ begin
     if exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats'))
        or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
        or (v_elem ? 'cards' and public.uno_cards_malformed(v_elem->'cards'))
-       or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object')
-       -- only a CARDS write needs its hand row to exist (locked and re-counted below): a stats-only credit (e.g. a Colour Roulette
-       -- caster's) whose hand a concurrent leave already deleted updates zero rows, as it did before this RPC, and must not block a terminal reveal
-       or (v_elem ? 'cards' and not exists (
-         select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = (v_elem->>'player_id')::uuid
-       )) then
+       or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object') then
       return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
     end if;
   end loop;
   if (select count(distinct (e->>'player_id')::uuid) from jsonb_array_elements(p_hand_writes) e) <> jsonb_array_length(p_hand_writes) then
     return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_duplicate', 'games_flipped', false);
-  end if;
-  -- The CARDS writes land on rows that are LOCKED here, as apply_uno_move locks them (order: games -> session -> hands): a draw that
-  -- spends the last cards on a missed-UNO penalty writes the penalised seat's hand, and a leave that deletes that hand (without moving
-  -- the session version) must not slip in between this check and the write, where the UPDATE would hit zero rows and the result would
-  -- still be published. A row that is already gone is `invalid`; one that exists stays locked until the write below commits.
-  if (select count(*) from (
-        select 1 from public.uno_player_hands h
-         where h.game_id = v_id
-           and h.player_id in (select (e->>'player_id')::uuid from jsonb_array_elements(p_hand_writes) e where e ? 'cards')
-         for update
-      ) locked)
-     <> (select count(*) from jsonb_array_elements(p_hand_writes) e where e ? 'cards') then
-    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
   end if;
 
   if p_series is not null then
@@ -335,7 +284,82 @@ begin
     exception when others then
       return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
     end;
-    if not exists (select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = v_winner_uuid) then
+  end if;
+  -- Already finished: never re-rank / re-award / rewrite.
+  -- Only complete the flip of a game that is still ACTIVE (a replayed game is back to `waiting` and keeps this
+  -- finished session row until it is re-dealt: a stale request must not finish it again).
+  if v_session.phase = 'finished' then
+    -- the instant the result is PUBLISHED (taken right before the games write, after every earlier lock wait)
+    v_now := clock_timestamp();
+    update public.games
+      set status = 'finished',
+          finished_at = v_now,
+          finish_bookkeeping = jsonb_build_object('finished_at', v_now, 'attempts', 0)
+      where id = v_id and status = 'active';
+    v_flipped := found;
+    return jsonb_build_object('status', 'already_finished', 'games_flipped', v_flipped,
+      'finished_at', case when v_flipped then v_now else null end);
+  end if;
+
+  if v_session.updated_at <> p_expected_updated_at then
+    return jsonb_build_object('status', 'lost', 'games_flipped', false);
+  end if;
+
+  -- A round that has not been published as started cannot be finished: a `waiting` game has no live round (the start
+  -- deals and activates in one transaction), so a finish here would publish a winner before the game began.
+  if v_game.status = 'waiting' then
+    return jsonb_build_object('status', 'invalid', 'reason', 'game_waiting', 'games_flipped', false);
+  end if;
+  -- A game that is no longer ACTIVE (ended otherwise by Admin End) has published its result: a GAMEPLAY finish (one that carries a
+  -- patch, hand writes, series points or spectator flags) must not write a new one over it. Only the bare finalization of the
+  -- session (nothing but the phase) still lands, without flipping the game.
+  if v_game.status is distinct from 'active'
+     and (p_session_patch is distinct from '{}'::jsonb or p_hand_writes is distinct from '[]'::jsonb
+          or p_series is not null or p_spectator_ids is not null) then
+    return jsonb_build_object('status', 'lost', 'reason', 'game_ended', 'games_flipped', false);
+  end if;
+
+  -- ---- validation (nothing is written until all of it passes) ----
+  -- (the top-level payload shape was checked above, before the already-finished repair)
+
+  -- only a CARDS write needs its hand row to exist (locked and re-counted below): a stats-only credit (e.g. a Colour Roulette
+  -- caster's) whose hand a concurrent leave already deleted updates zero rows, as it did before this RPC, and must not block a terminal reveal
+  if exists (
+    select 1 from jsonb_array_elements(p_hand_writes) e
+     where e ? 'cards' and not exists (
+       select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = (e->>'player_id')::uuid
+     )
+  ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
+  end if;
+  -- The CARDS writes land on rows that are LOCKED here, as apply_uno_move locks them (order: games -> session -> hands): a draw that
+  -- spends the last cards on a missed-UNO penalty writes the penalised seat's hand, and a leave that deletes that hand (without moving
+  -- the session version) must not slip in between this check and the write, where the UPDATE would hit zero rows and the result would
+  -- still be published. A row that is already gone is `invalid`; one that exists stays locked until the write below commits.
+  if (select count(*) from (
+        select 1 from public.uno_player_hands h
+         where h.game_id = v_id
+           and h.player_id in (select (e->>'player_id')::uuid from jsonb_array_elements(p_hand_writes) e where e ? 'cards')
+         for update
+      ) locked)
+     <> (select count(*) from jsonb_array_elements(p_hand_writes) e where e ? 'cards') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'hand_write', 'games_flipped', false);
+  end if;
+
+  if p_series is not null then
+    -- The awarded seat must still hold a hand row only when the award WILL be applied below (scoring on, no series winner yet): a
+    -- finish with scoring off, or after the series is decided, never reads the recipient, so a leave that deleted an unused award's
+    -- hand must not reject it. For an applied award the ranking is stale (the recipient left after the caller read the hands): a lost
+    -- claim, so the caller ranks again, not a malformed payload.
+    if v_game.uno_series_scoring = true and v_game.uno_series_winner_id is null
+       and not exists (select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = v_winner_uuid) then
+      -- a recipient that belongs to THIS round (still a player of the game, or in the stored rotation / finish order) lost its hand
+      -- after the ranking was read: stale. Anyone else (another game's player, a made-up id) is a malformed payload.
+      if exists (select 1 from public.players p where p.id = v_winner_uuid and p.game_id = v_id)
+         or v_winner_uuid = any (coalesce(v_session.turn_order, array[]::uuid[]))
+         or v_winner_uuid = any (coalesce(v_session.finish_order, array[]::uuid[])) then
+        return jsonb_build_object('status', 'lost', 'reason', 'award_recipient', 'games_flipped', false);
+      end if;
       return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
     end if;
     -- The award follows the published round winner: a patch that EXPLICITLY sets winner_player_id must name the awarded seat (or a
@@ -684,6 +708,19 @@ begin
   -- patch that keeps the turn index and phase and writes no cards for the seat on turn (the standalone UNO call, which keeps
   -- the deadline) must still work while a Team-Up leave pause leaves the turn on a leaver's seat whose hand is gone. Every
   -- move that changes the turn, leaves the playing phase or rewrites that seat's hand is still judged.
+  if v_next.current_turn_index is distinct from v_session.current_turn_index
+     or v_next.phase is distinct from v_session.phase
+     or exists (
+       select 1 from jsonb_array_elements(p_hand_writes) e
+        where e ? 'cards' and (e->>'player_id')::uuid = v_next.turn_order[v_next.current_turn_index + 1]) then
+    -- LOCK the seat on turn's hand row for the judgement (order: games -> session -> hands, after the writes' own locks): a pass
+    -- sends no hand write, so nothing above locked it, and a leave that deletes that hand without moving the session version could
+    -- otherwise commit between this read and the publish, leaving a turn on a seat with no hand. A row that is already gone is not
+    -- found by the check below, so the handoff is rejected; a present one stays locked until this move commits.
+    perform 1 from public.uno_player_hands h
+     where h.game_id = v_id and h.player_id = v_next.turn_order[v_next.current_turn_index + 1]
+     for update;
+  end if;
   if (v_next.current_turn_index is distinct from v_session.current_turn_index
       or v_next.phase is distinct from v_session.phase
       or exists (
@@ -738,9 +775,19 @@ begin
       -- version claim, so they cannot be stale, but a failure of the counter write itself must never undo the call it rides on.
       -- Any other stats-only write (a Wild colour choice) is not: its failure rolls the whole move back so the caller can retry it.
       begin
-        update public.uno_player_hands
-          set stats = coalesce(v_elem->'stats', stats)
-          where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+        -- The row is locked with SKIP LOCKED first, so a busy row (a concurrent leave or writer) is skipped, never waited for: a wait
+        -- that reaches statement_timeout raises query_canceled, which no handler here catches and which would abort the whole call
+        -- before it records `uno_called`. Only this optional lock skips; every required lock above and every ordinary stats write waits.
+        perform 1 from public.uno_player_hands h
+         where h.game_id = v_id and h.player_id = (v_elem->>'player_id')::uuid
+         for update skip locked;
+        if found then
+          update public.uno_player_hands
+            set stats = coalesce(v_elem->'stats', stats)
+            where game_id = v_id and player_id = (v_elem->>'player_id')::uuid;
+        else
+          raise warning 'apply_uno_move: stats write for % skipped (row busy or gone)', v_elem->>'player_id';
+        end if;
       exception when others then
         raise warning 'apply_uno_move: stats write for % skipped: %', v_elem->>'player_id', sqlerrm;
       end;

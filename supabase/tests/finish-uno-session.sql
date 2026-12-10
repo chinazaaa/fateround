@@ -1189,6 +1189,8 @@ begin
   perform pg_temp.assert_eq('6bn departed: nothing written', (pg_temp.sess('GXT1')).updated_at = v_v, true);
   -- the departed seat's hand row is gone (the leave's delete landed): an absent player, distinct from another game's player
   delete from public.uno_player_hands where game_id = 'GXT1' and player_id = pg_temp.pid(253);
+  -- ... and the player row itself (the leave removed the player): a stats-only credit must not depend on the seat still existing
+  delete from public.players where game_id = 'GXT1' and id = pg_temp.pid(253);
   v_out := public.apply_uno_move('GXT1', v_v, '{}'::jsonb, jsonb_build_array(
     jsonb_build_object('player_id', pg_temp.pid(251), 'cards', '[{"id":"c1"}]'::jsonb),
     jsonb_build_object('player_id', pg_temp.pid(253), 'cards', '[{"id":"a1"}]'::jsonb)));
@@ -1296,6 +1298,35 @@ begin
     jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(583)), 'finish_order', '[]'::jsonb), '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6bz finish: a flat eliminated list is valid', public.finish_uno_session('GZB2', (pg_temp.sess('GZB2')).updated_at,
     jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(583), pg_temp.pid(582))), '[]'::jsonb)->>'status', 'finished');
+end $$;
+
+-- 6ca: review fixes. (a) the CONTENTS of a payload are validated before an already-finished repair publishes anything (an unknown
+-- patch column, a malformed hand-write entry or a malformed series is `invalid` on a finished session too, and nothing is published);
+-- (b) an award whose recipient lost its hand row rejects a finish only when the award would be applied: with series scoring off the
+-- finish lands, with scoring on the ranking is stale (`lost`, so the caller ranks again) while a foreign recipient stays `invalid`.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZC1', 35, false);
+  v_s timestamptz := pg_temp.mk('GZC2', 36, false);
+  v_t timestamptz := pg_temp.mk('GZC3', 37, true);
+  v_out jsonb;
+begin
+  update public.uno_sessions set phase = 'finished' where game_id = 'GZC1';
+  perform pg_temp.assert_eq('6ca repair: unknown patch column', public.finish_uno_session('GZC1', v_v, '{"no_such_column":1}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6ca repair: malformed hand-write entry', public.finish_uno_session('GZC1', v_v, '{}'::jsonb, '[5]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6ca repair: malformed series', public.finish_uno_session('GZC1', v_v, '{}'::jsonb, '[]'::jsonb, '{"points":1}'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6ca repair: nothing published by the refusals', ((pg_temp.g('GZC1')).status, (pg_temp.g('GZC1')).finish_bookkeeping is null)::text, '(active,t)');
+  perform pg_temp.assert_eq('6ca repair: a valid retry still publishes it', public.finish_uno_session('GZC1', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'already_finished');
+
+  -- scoring off: the award is unused, the recipient's missing hand row does not matter
+  delete from public.uno_player_hands where game_id = 'GZC2' and player_id = pg_temp.pid(362);
+  v_out := public.finish_uno_session('GZC2', v_s, '{}'::jsonb, '[]'::jsonb, jsonb_build_object('winner_id', pg_temp.pid(362)::text, 'points', 5));
+  perform pg_temp.assert_eq('6ca scoring off: an unused award with no hand row still finishes', v_out->>'status', 'finished');
+  -- scoring on: the recipient left after the ranking was read: stale, not malformed
+  delete from public.uno_player_hands where game_id = 'GZC3' and player_id = pg_temp.pid(372);
+  v_out := public.finish_uno_session('GZC3', v_t, '{}'::jsonb, '[]'::jsonb, jsonb_build_object('winner_id', pg_temp.pid(372)::text, 'points', 5));
+  perform pg_temp.assert_eq('6ca scoring on: an applied award whose recipient lost its hand is a lost claim', v_out->>'status', 'lost');
+  perform pg_temp.assert_eq('6ca ... and nothing is published', ((pg_temp.g('GZC3')).status, (pg_temp.sess('GZC3')).phase)::text, '(active,playing)');
 end $$;
 
 rollback;

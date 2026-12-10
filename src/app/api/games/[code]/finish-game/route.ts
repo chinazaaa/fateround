@@ -176,16 +176,24 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // (`lastSession + 1`): the same number can later belong to a different round after Play Again, so only a row carrying
   // this round's marker proves the round was saved.
   const unoRound = game.sessions_played ?? 1
+  // `sessions_played` alone is not a round identity: Start gives every round a new `session_started_at` without advancing it,
+  // and delayed Play Again writes can reuse the counter. The marker therefore also carries the start instant this request
+  // observed, and the existence predicate matches both, so only a duplicate finish of the SAME observed round is suppressed.
+  const unoStartedAt = game.session_started_at ?? null
   const saveSnapshot = async (idempotent = false) => {
     if (snapshotVotes.length === 0 && winnerNames.length === 0) return
     if (idempotent) {
-      const { data: existing, error: existingErr } = await admin
+      const existingQuery = admin
         .from('game_snapshots')
         .select('id')
         .eq('game_id', gameId)
         .eq('session_number', unoRound)
         .eq('snapshot_data->>unoRound', String(unoRound))
-        .limit(1)
+      const { data: existing, error: existingErr } = await (
+        unoStartedAt === null
+          ? existingQuery.is('snapshot_data->>unoStartedAt', null)
+          : existingQuery.eq('snapshot_data->>unoStartedAt', unoStartedAt)
+      ).limit(1)
       if (existingErr) console.error('Failed to check game snapshot:', existingErr.message)
       if (existing && existing.length > 0) return
     }
@@ -197,7 +205,7 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
         participants: snapshotParticipants,
         gameType: game.game_type,
         winnerNames,
-        ...(idempotent ? { unoRound } : {}),
+        ...(idempotent ? { unoRound, unoStartedAt } : {}),
       },
     })
     if (snapErr) console.error('Failed to save game snapshot:', snapErr.message)

@@ -7,13 +7,16 @@ vi.mock('@/lib/game-finish', () => ({ recoverFinishBookkeeping: recover }))
 import { DB_UPDATING_MESSAGE, INTERNAL_ERROR_MESSAGE } from '@/lib/api-errors'
 import { callFinishRpc, roundPayload, FINISH_BOOKKEEPING_WAIT_MS } from './finish-session'
 
-const call = (rpcResult: { data?: unknown; error?: unknown }, gameRow?: { data?: unknown; error?: unknown }) =>
+const call = (
+  rpcResult: { data?: unknown; error?: unknown },
+  gameRow?: { data?: unknown; error?: unknown } | Promise<{ data?: unknown; error?: unknown }>
+) =>
   callFinishRpc(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     {
       rpc: async () => rpcResult,
       from: () => ({
-        select: () => ({ eq: () => ({ maybeSingle: async () => gameRow ?? { data: null, error: null } }) }),
+        select: () => ({ eq: () => ({ maybeSingle: async () => (await gameRow) ?? { data: null, error: null } }) }),
       }),
     } as any,
     'finish_uno_session',
@@ -53,9 +56,10 @@ describe('callFinishRpc', () => {
   })
 
   it('a rejecting bookkeeping attempt is logged, never thrown into the committed finish', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
     recover.mockRejectedValue(new Error('boom'))
     expect(await call({ data: { status: 'finished', games_flipped: true } })).toEqual({ won: true })
+    expect(logged).toHaveBeenCalledWith('[uno]', expect.stringContaining('finish bookkeeping for game G failed: boom'))
   })
 
   it('finished without a flip (game already ended otherwise): no bookkeeping run', async () => {
@@ -145,11 +149,51 @@ describe('callFinishRpc', () => {
       expect(recover).not.toHaveBeenCalled()
     })
 
-    it('fails safe: a failed or empty re-read, or no finish instant to compare, keeps the run', async () => {
-      await call(finished, { error: { message: 'x' } })
-      await call(finished, { data: null })
+    it('a failed or empty re-read cannot confirm the round: no inline bookkeeping (marker left to the sweep), finish still won, deferral logged', async () => {
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+      expect(await call(finished, { error: { message: 'x' } })).toEqual({ won: true })
+      expect(await call(finished, { data: null })).toEqual({ won: true })
+      expect(recover).not.toHaveBeenCalled()
+      expect(logged).toHaveBeenCalledWith(
+        '[uno]',
+        expect.stringContaining('game G deferred (the finished round could not be confirmed)')
+      )
+    })
+
+    it('no finish instant to compare keeps the run', async () => {
       await call({ data: { status: 'finished', games_flipped: true } }, game({ status: 'waiting' }))
-      expect(recover).toHaveBeenCalledTimes(3)
+      expect(recover).toHaveBeenCalledTimes(1)
+    })
+
+    it('a stalled re-read shares the eight-second budget: the finish answers, no bookkeeping starts', async () => {
+      vi.useFakeTimers()
+      try {
+        vi.spyOn(console, 'error').mockImplementation(() => {})
+        const p = call(finished, new Promise(() => {}))
+        await vi.advanceTimersByTimeAsync(FINISH_BOOKKEEPING_WAIT_MS + 1)
+        expect(await p).toEqual({ won: true })
+        expect(recover).not.toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('a slow re-read leaves only the remaining budget to the bookkeeping (one deadline, not two)', async () => {
+      vi.useFakeTimers()
+      try {
+        vi.spyOn(console, 'error').mockImplementation(() => {})
+        recover.mockReturnValue(new Promise(() => {}))
+        let release!: (v: unknown) => void
+        const slow = new Promise((r) => (release = r))
+        const p = call(finished, slow as Promise<{ data?: unknown }>)
+        await vi.advanceTimersByTimeAsync(FINISH_BOOKKEEPING_WAIT_MS - 1000)
+        release(game({}))
+        await vi.advanceTimersByTimeAsync(1001)
+        expect(await p).toEqual({ won: true })
+        expect(recover).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+      }
     })
   })
 

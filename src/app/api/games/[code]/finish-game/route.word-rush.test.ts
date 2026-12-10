@@ -27,6 +27,8 @@ const snapshotInserts: unknown[] = []
 // session_numbers that already have a game_snapshots row; the select answers only for the round it filters on (a select
 // with no session_number filter matches any of them, as the database would)
 let existingRounds: number[] = []
+// the session_started_at the existing marked rows were written for (a select filtering on another start does not match them)
+let existingStartedAt: string | undefined
 // legacy ordinal rows (written before snapshots carried the round marker `snapshot_data.unoRound`): they hold a session_number only
 let legacyRounds: number[] = []
 // the generation (session_started_at / sessions_played) as read AFTER the winner read; null answers the request's own round
@@ -57,7 +59,9 @@ const supabase = makeSupabaseStub({
       (existingRounds.some(
         (r) =>
           (filters.session_number === undefined || filters.session_number === r) &&
-          (marker === undefined || marker === String(r))
+          (marker === undefined || marker === String(r)) &&
+          (filters['snapshot_data->>unoStartedAt'] === undefined ||
+            filters['snapshot_data->>unoStartedAt'] === existingStartedAt)
       ) ||
         legacyRounds.some(
           (r) => (filters.session_number === undefined || filters.session_number === r) && marker === undefined
@@ -87,6 +91,7 @@ beforeEach(() => {
   resultReasonUpdates.length = 0
   snapshotInserts.length = 0
   existingRounds = []
+  existingStartedAt = undefined
   legacyRounds = []
   afterWinnerRead = null
   votes = [{ id: 'v1' }]
@@ -180,8 +185,21 @@ describe('POST /api/games/[code]/finish-game — a lost UNO compare-and-set is n
     // idempotent: a row already present for THIS round is not duplicated
     gameSelects = 0
     existingRounds = [2]
+    existingStartedAt = round.session_started_at
     await post()
     expect(snapshotInserts).toHaveLength(1)
+  })
+
+  it("a later round that reuses the same sessions_played (new session_started_at) is not suppressed by the earlier round's row", async () => {
+    game = gameRow({ status: 'active', game_type: 'uno', ...round })
+    reread = { status: 'finished', ...round }
+    existingRounds = [2]
+    existingStartedAt = '2026-05-31T09:00:00.000Z' // round B's marked row, same counter, other start
+    await post()
+    expect(snapshotInserts).toHaveLength(1)
+    expect((snapshotInserts[0] as { snapshot_data: { unoStartedAt: string } }).snapshot_data.unoStartedAt).toBe(
+      round.session_started_at
+    )
   })
 
   it('a legacy ordinal row with the same number is not proof this round was saved: the round snapshot is still written', async () => {
