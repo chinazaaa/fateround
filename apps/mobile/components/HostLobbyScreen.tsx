@@ -39,7 +39,7 @@ import { useGamePlayerLimits } from '@/hooks/useGamePlayerLimits'
 import { isLobbyLimitGameType } from '@fateround/shared/lobby-limits'
 import { resolveLobbyMaxPlayers } from '@fateround/shared/game-limits-lite'
 import { WORD_RUSH_MIN_PLAYERS_INDIVIDUAL } from '@fateround/shared/word-rush'
-import { codewordsRandomizeTeams, lobbyReadyForCodewords } from '@fateround/shared/codewords'
+import { codewordsRandomizeTeams, lobbyReadyForCodewords, teamRepairNotice } from '@fateround/shared/codewords'
 import { CODEWORDS_PLAYER_ROLE_SELECT } from '@/lib/supabase-selects'
 import { uniqueTopic } from '@/lib/realtime'
 import { centeredContent } from '@/constants/layout'
@@ -207,7 +207,13 @@ export function HostLobbyScreen({ gameCode, hostToken }: Props) {
             setRemovingId(player.id)
             setError(null)
             void removePlayerAsHost(gameCode, player.id, hostToken)
-              .then(() => load())
+              .then(async (res) => {
+                await load()
+                // The removal stands, but a Codewords kick whose team could not be checked says so ('lobby': a waiting lobby has no
+                // board to reload, so the host reviews the team assignments).
+                const notice = teamRepairNotice(res?.teamRepair)
+                if (notice) setError(notice)
+              })
               .catch((e) => setError(e instanceof Error ? e.message : 'Could not remove player'))
               .finally(() => setRemovingId(null))
           },

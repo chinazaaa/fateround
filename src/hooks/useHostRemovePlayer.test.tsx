@@ -60,4 +60,14 @@ describe('useHostRemovePlayer', () => {
     expect(info).toHaveBeenCalledWith(expect.stringMatching(/Review the team assignments/), expect.any(Number))
     expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/Reload/), expect.anything())
   })
+
+  it('gives neutral advice when the room state could not be read', async () => {
+    respond({ success: true, left: true, teamRepair: 'unknown' })
+    const { result } = renderHook(() => useHostRemovePlayer('ABCD', 'tok'))
+    await act(async () => {
+      await result.current.removePlayer('p1', 'Pat')
+    })
+    expect(info).toHaveBeenCalledWith(expect.stringMatching(/Check the team assignments/), expect.any(Number))
+    expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/Reload/), expect.anything())
+  })
 })

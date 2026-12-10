@@ -210,14 +210,16 @@ export async function revealFinishedTtlRounds(
   supabase: SupabaseClient,
   gameId: string,
   /**
-   * Only reveal the rounds that were closed at exactly this instant (a finish that closed its rounds in its own
-   * database statement stamps them with its `finished_at`). Play Again reuses the game id, so a reveal that straddles a
-   * replay must not touch the replay's rounds, whose `ended_at` is a different instant.
+   * Only reveal rounds that ended at or before this instant (a finish that closed its rounds in its own database statement stamps
+   * them with its `finished_at`). Play Again reuses the game id, so a reveal that straddles a replay must not touch the replay's
+   * rounds, which end AFTER the finish. A round an earlier administrator end closed (whose reveal failed, leaving the game active)
+   * ended before the finish and is still the session's to repair, so this is an upper bound, not an equality: revealing is
+   * idempotent and only fills in what a finished round is missing.
    */
-  onlyEndedAt?: string
+  onlyEndedAtOrBefore?: string
 ): Promise<boolean> {
   let roundsQuery = supabase.from('rounds').select('id, ttl_metadata').eq('game_id', gameId).eq('status', 'finished')
-  if (onlyEndedAt) roundsQuery = roundsQuery.eq('ended_at', onlyEndedAt)
+  if (onlyEndedAtOrBefore) roundsQuery = roundsQuery.lte('ended_at', onlyEndedAtOrBefore)
   const { data: rounds, error: roundsError } = await roundsQuery
 
   // A failed select yields no rows, which is indistinguishable from "nothing to reveal" once it

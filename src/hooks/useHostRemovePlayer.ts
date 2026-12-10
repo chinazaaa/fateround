@@ -39,6 +39,9 @@ export function useHostRemovePlayer(
         // lobby has no board to reload, so its host is asked to review the team assignments.
         if (data.teamRepair === 'lobby') {
           info('Player removed, but their team could not be checked. Review the team assignments.', 8000)
+        } else if (data.teamRepair === 'unknown') {
+          // The room's current state could not be read: neutral guidance, neither a board reload nor a lobby review is claimed to apply.
+          info('Player removed, but their team could not be checked. Check the team assignments.', 8000)
         } else if (data.teamRepair === 'pending') {
           info('Player removed, but their team could not be checked. Reload the board to check it.', 8000)
         } else {

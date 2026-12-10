@@ -99,7 +99,9 @@ two_session_case() { # label game a_name b_name seed_name expected_code
   gate_start
 
   # A: join, then park on the gate with the transaction (and the game lock the trigger took) still open.
-  PGAPPNAME=pj_A psqlq >/dev/null <<SQL &
+  # A direct psql job (NOT the psqlq function: a backgrounded shell function is a subshell, so $! would name the wrapper and killing
+  # it would leave the psql client running into the fixture delete).
+  PGAPPNAME=pj_A psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A >/dev/null <<SQL &
 begin;
 $(join_sql "$game" "$a_name")
 select pg_advisory_xact_lock($GATE_KEY);

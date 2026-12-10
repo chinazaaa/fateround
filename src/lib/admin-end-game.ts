@@ -81,9 +81,9 @@ async function finishGameRounds(
 
 /**
  * The ONE cleanup of a finished host-left session's leftovers: the Two Truths reveal of the rounds the finish closed (the
- * finishing database statement closes the rounds themselves, so this never closes any), and the per-feature
+ * finishing database statement closes the rounds themselves, so this never closes any; it also repairs a round an earlier administrator end closed whose reveal failed), and the per-feature
  * session data that is deleted rather than kept (Codewords chat; Anonymous Messages messages and bans, which the
- * Secret Message Board shares). `finishedAt` is the `finished_at` the finish wrote, which is also the `ended_at` of the rounds it closed (one clock value in one statement; never compared with a `started_at`, two different clocks, see `finishGameRounds`). The chat, messages and
+ * Secret Message Board shares). `finishedAt` is the `finished_at` the finish wrote, which is also the `ended_at` of the rounds it closed (one clock value in one statement; never compared with a `started_at`, two different clocks, see `finishGameRounds`); the reveal reads the rounds that ended at or before it, so an earlier-ended round of the session is repaired and a replay's rounds (which end later) are not touched. The chat, messages and
  * bans are wiped whole, as the finish paths on dev do: those tables carry no session column and their writers stamp the
  * application clock, so a time bound would either keep a late write or compare two clocks. A cleanup that straddles a Play Again
  * can therefore reach the replay's rows (accepted limit, fence PR F1). Idempotent. Runs every step and reports the first failure
@@ -98,7 +98,7 @@ export async function cleanupFinishedSession(
   // The rounds are NOT closed here: the finishing database statement already closed them in the finish's own transaction,
   // and a second close from the application would run after the finish was published, so a Play Again + Start in between
   // would have the replay's first round closed with the old finish time (the game id is reused, so `game_id` does not
-  // fence it). What remains is the Two Truths reveal, fenced to the rounds that finish closed (`ended_at = finished_at`).
+  // fence it). What remains is the Two Truths reveal, fenced to rounds that ended at or before that finish (`ended_at <= finished_at`).
   let roundsError: string | null = null
   if (isTwoTruthsGame(gameType) && !(await revealFinishedTtlRounds(supabase, gameId, finishedAt))) {
     roundsError = 'Could not reveal every Two Truths round'

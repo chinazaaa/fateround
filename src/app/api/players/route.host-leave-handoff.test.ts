@@ -3180,6 +3180,82 @@ describe('DELETE /api/players: the unresolved response does not claim what could
   })
 })
 
+describe('DELETE /api/players: review 6278809218 (marker, final seat read, current team-repair state)', () => {
+  const leaveAs = (playerId: string) =>
+    DELETE(
+      new NextRequest('https://x.test/api/players', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ gameCode: 'abcd', playerId, resumeToken: 'ZZZZ9999' }),
+      })
+    )
+
+  it('a Codewords removal error with the seat retained after a SUCCESSFUL settlement carries no unresolved-handoff marker', async () => {
+    setup('codewords')
+    removalRejected = 'present'
+    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(500)
+      const body = (await res.json()) as { error: string; handoff?: string }
+      expect(body.error).toMatch(/round has ended/)
+      expect(body.handoff).toBeUndefined()
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('an unreachable settlement whose final seat read confirms the seat answers the removal error, not the earlier uncertainty (handoff still marked)', async () => {
+    setup('trivia')
+    removalRejected = 'flaky'
+    settleFailBudget = 99
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await leave()
+      expect(res.status).toBe(500)
+      const body = (await res.json()) as { error: string; handoff?: string }
+      expect(body.error).toMatch(/Something went wrong/)
+      expect(body.error).not.toMatch(/Could not confirm/)
+      expect(body.handoff).toBe('unresolved')
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('a Play Again that returned the room to its lobby during the kick: the unchecked team is reported as `lobby`, not `pending`', async () => {
+    setup('codewords')
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    removal.reconcileError = 'read failed'
+    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'waiting' })
+    const res = await leaveAs(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'lobby' })
+  })
+
+  it('the same through a lost-reply host leave (the read-back answer uses the room as it is now)', async () => {
+    setup('codewords')
+    deleteCommitsButErrors = true
+    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'waiting' })
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({ success: true, left: true, teamRepair: 'lobby' })
+  })
+
+  it('a room state that cannot be read gets neutral guidance and the confirmed departure stands', async () => {
+    setup('codewords')
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    removal.reconcileError = 'read failed'
+    afterPlayerDelete = () => {
+      failGamesReads = { cols: 'status', count: 99 }
+    }
+    const res = await leaveAs(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'unknown' })
+    expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)
+  })
+})
+
 describe('DELETE /api/players: the last successor leaves between the end check and the seat removal', () => {
   it('the removal finishes the game as host_ended in the same locked check, keeps the seat, and runs the finish bookkeeping and cleanup', async () => {
     setup('trivia')
