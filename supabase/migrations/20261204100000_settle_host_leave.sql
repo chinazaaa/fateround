@@ -303,6 +303,10 @@ begin
           else finish_bookkeeping
         end
     where id = v_id;
+  -- The rounds close in the SAME transaction as the finish (as the bulk update of adminEndGame does on dev, there before the finish): a
+  -- finish committed with its round still active could not be repaired afterwards (nothing re-runs the closure for a finished game), and
+  -- the application cannot make the two atomic. Same clock value as finished_at (the round end time the application cleanup also uses).
+  update public.rounds set status = 'finished', ended_at = v_now where game_id = v_id and status = 'active';
   return jsonb_build_object('status', 'finished', 'finished_now', true, 'finished_at', v_now);
 end;
 $$;
@@ -565,6 +569,8 @@ begin
             else finish_bookkeeping
           end
       where id = v_game.id;
+    -- The rounds close in the same transaction as the finish (see end_game_if_host_alone).
+    update public.rounds set status = 'finished', ended_at = v_now where game_id = v_game.id and status = 'active';
     return jsonb_build_object('status', 'host_ended', 'finished_at', v_now);
   end if;
   -- The seat first; the participant row goes only when THIS call removed the seat (a call for an absent seat removes

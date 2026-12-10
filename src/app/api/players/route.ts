@@ -2282,7 +2282,7 @@ async function runHostLeftBookkeeping(
  *
  * The finish's bookkeeping and session-bound cleanup run HERE, once, in the request that finished the game (as `adminEndGame` does on
  * dev). Nothing re-runs them on a later leave of the retained host seat: a delayed re-run could not tell its finish from a replay that
- * opened under the same game id (accepted limit: a failed cleanup is logged for an operator and not retried, as on dev). The exception is Two Truths, whose cleanup is its reveal: the finish is answered with a repeatable error and the repeat leave of the kept host seat re-runs the idempotent, finish-bound cleanup (dev left the game unfinished on a failed reveal). A Two Truths finish committed by the seat removal or the settlement after the seat is gone has no host seat left to repeat from (accepted limit).
+ * opened under the same game id. The finish's rounds are closed by the finishing database statement itself (same transaction), so a failed round update here cannot leave a finished game with an active round; a failed per-feature session wipe is logged for an operator and not retried (accepted limit, as on dev). The exception is Two Truths, whose cleanup is its reveal: the finish is answered with a repeatable error and the repeat leave of the kept host seat re-runs the idempotent, finish-bound cleanup (dev left the game unfinished on a failed reveal). A Two Truths finish committed by the seat removal or the settlement after the seat is gone has no host seat left to repeat from (accepted limit).
  */
 async function endGameIfHostAlone(
   h: HostHandoff
@@ -2343,7 +2343,7 @@ async function endGameIfHostAlone(
 async function completeHostEndedByRemoval(h: HostHandoff, finishedAt: string): Promise<{ revealFailed: boolean }> {
   await runHostLeftBookkeeping(getSupabaseAdmin(), h, finishedAt)
   const cleanupFailed = await cleanupHostEndedFinish(h, finishedAt)
-  // Only Two Truths' reveal has a repeat (the kept host seat re-runs it): the others are logged and not retried.
+  // Only Two Truths' reveal has a repeat (the kept host seat re-runs it): the rounds were closed by the finish itself, and a failed session wipe is logged and not retried.
   return { revealFailed: cleanupFailed && isTwoTruthsGame(parseGameType(h.gameType)) }
 }
 

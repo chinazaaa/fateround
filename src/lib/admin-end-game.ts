@@ -130,7 +130,8 @@ export async function isFinishedAt(
  * currently a finished session that was ended by a host leaving, and runs the shared cleanup (rounds and Codewords chat
  * bound to the finish the locked game row still names), so a Play Again game under the same id (status no longer
  * `finished`) is never touched. Called only by the request that committed (or settled) the finish; nothing re-runs it on a later leave
- * of the retained host seat (accepted limit: a failed cleanup is logged and not retried, as on dev).
+ * of the retained host seat, except Two Truths' reveal. The rounds themselves are closed by the finishing database statement (same transaction), so this step is
+ * an idempotent no-op for them; what a failure can still leave is the per-feature session wipe (Codewords chat, Anonymous Messages), logged and not retried (accepted limit, as on dev).
  */
 export async function completeHostLeftCleanup(
   supabase: SupabaseClient,

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, sep } from 'node:path'
 import ts from 'typescript'
@@ -66,16 +66,21 @@ function rpcCallCounts(source: string, fileName = 'x.ts'): Record<string, number
 const countRpcCalls = (source: string, fn: string, fileName = 'x.ts'): number =>
   rpcCallCounts(source, fileName)[fn] ?? 0
 
-// Not source: dependencies and build output (a mobile or package install can carry thousands of files).
-const SKIPPED_DIRS = new Set(['node_modules', 'dist', 'build', '.next', '.expo', 'ios', 'android', 'coverage'])
+// Not source: dependencies (a mobile or package install can carry thousands of files), wherever they sit.
+const DEPENDENCY_DIR = 'node_modules'
+// Not source: build output. Skipped by LOCATION, never by name alone: such a directory is output only directly inside a package
+// (a directory holding a package.json: apps/mobile, packages/shared), while the same name inside the web app's `src` is a route
+// segment (src/app/api/monopoly/build) whose RPC calls are production code.
+const BUILD_OUTPUT_DIRS = new Set(['dist', 'build', '.next', '.expo', 'ios', 'android', 'coverage'])
 
 /** The sources the root tsconfig compiles (`allowJs`: TypeScript `.ts`, `.tsx`, `.mts`, `.cts` and JavaScript `.js`, `.jsx`, `.mjs`, `.cjs`), minus test files. */
 const isAuditedSource = (name: string): boolean =>
   /\.(?:[mc]?[jt]s|[jt]sx)$/.test(name) && !/\.test\.(?:[mc]?[jt]s|[jt]sx)$/.test(name)
 
 function sourceFiles(dir: string, out: string[] = []): string[] {
+  const isPackageRoot = existsSync(join(dir, 'package.json'))
   for (const name of readdirSync(dir)) {
-    if (SKIPPED_DIRS.has(name)) continue
+    if (name === DEPENDENCY_DIR || (isPackageRoot && BUILD_OUTPUT_DIRS.has(name))) continue
     const full = join(dir, name)
     if (statSync(full).isDirectory()) sourceFiles(full, out)
     else if (isAuditedSource(name)) out.push(full)
@@ -152,10 +157,26 @@ describe('the file discovery', () => {
       writeFileSync(join(root, 'lib', 'a.test.ts'), `c.rpc('f')`)
       writeFileSync(join(root, 'lib', 'notes.md'), `c.rpc('f')`)
       writeFileSync(join(root, 'node_modules', 'dep.mts'), `c.rpc('f')`)
+      // A route segment named like a build-output directory is production code (not inside a package root)...
+      mkdirSync(join(root, 'app', 'api', 'build'), { recursive: true })
+      writeFileSync(join(root, 'app', 'api', 'build', 'route.ts'), `c.rpc('f')`)
+      mkdirSync(join(root, 'app', 'api', 'dist'), { recursive: true })
+      writeFileSync(join(root, 'app', 'api', 'dist', 'route.ts'), `c.rpc('f')`)
+      // ...while a package's own output directories and every dependency directory (at any depth) are not source.
+      mkdirSync(join(root, 'pkg', 'build'), { recursive: true })
+      mkdirSync(join(root, 'pkg', 'dist'), { recursive: true })
+      mkdirSync(join(root, 'pkg', 'src', 'node_modules'), { recursive: true })
+      writeFileSync(join(root, 'pkg', 'package.json'), '{}')
+      writeFileSync(join(root, 'pkg', 'build', 'out.js'), `c.rpc('f')`)
+      writeFileSync(join(root, 'pkg', 'dist', 'out.js'), `c.rpc('f')`)
+      writeFileSync(join(root, 'pkg', 'src', 'node_modules', 'dep.js'), `c.rpc('f')`)
+      writeFileSync(join(root, 'pkg', 'src', 'real.ts'), `c.rpc('f')`)
       const found = sourceFiles(root)
         .map((f) => relative(root, f).split(sep).join('/'))
         .sort()
       expect(found).toEqual([
+        'app/api/build/route.ts',
+        'app/api/dist/route.ts',
         'lib/a.ts',
         'lib/b.tsx',
         'lib/cjs.cjs',
@@ -164,9 +185,10 @@ describe('the file discovery', () => {
         'lib/helper.mts',
         'lib/plain.js',
         'lib/view.jsx',
+        'pkg/src/real.ts',
       ])
       const total = found.reduce((n, f) => n + countRpcCalls(readFileSync(join(root, f), 'utf8'), 'f', f), 0)
-      expect(total).toBe(8)
+      expect(total).toBe(11)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

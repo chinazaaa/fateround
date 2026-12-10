@@ -207,6 +207,28 @@ function deletePlayers(ids: unknown[]) {
     g.pending_host_player_id = successor?.id ?? null
     g.pending_host_nominated_at = successor ? 'NOW' : null
   }
+  // ... and for a leaving HOST (the same trigger, the same transaction as the delete): an eligible nominee that stays keeps the nomination;
+  // otherwise the oldest other eligible seat is nominated (nobody: a dead nomination is cleared). A bare seat delete (Word Rush) is
+  // therefore committed WITH its nominee, before anything the caller does next.
+  for (const g of tables.games ?? []) {
+    if (!ids.includes(g.host_player_id) || (g.status !== 'waiting' && g.status !== 'active')) continue
+    const nomineeStays = tables.players.some(
+      (p) =>
+        p.id === g.pending_host_player_id &&
+        p.game_id === g.id &&
+        !ids.includes(p.id) &&
+        isEligibleSeat(p) &&
+        !recordedLeaver(g.id as string, p.id)
+    )
+    if (nomineeStays) continue
+    const successor = tables.players
+      .filter(
+        (p) => p.game_id === g.id && !ids.includes(p.id) && isEligibleSeat(p) && !recordedLeaver(g.id as string, p.id)
+      )
+      .sort((x, y) => (x.joined_at as number) - (y.joined_at as number) || String(x.id).localeCompare(String(y.id)))[0]
+    g.pending_host_player_id = successor?.id ?? null
+    g.pending_host_nominated_at = successor ? 'NOW' : null
+  }
   tables.players = tables.players.filter((p) => !ids.includes(p.id))
   // Role rows hang off the seat (ON DELETE CASCADE).
   if (tables.codewords_player_roles) {
@@ -507,7 +529,15 @@ function endModel(a: {
     result_reason: 'host_ended',
     pending_host_player_id: null,
   })
+  closeActiveRounds(g.id)
   return { status: 'finished', finished_now: true, finished_at: FINISHED_AT }
+}
+
+/** The finishing statements close the game's active rounds in the SAME transaction (end_game_if_host_alone / remove_player_if_game_open). */
+function closeActiveRounds(gameId: unknown) {
+  for (const r of tables.rounds ?? []) {
+    if (r.game_id === gameId && r.status === 'active') Object.assign(r, { status: 'finished', ended_at: FINISHED_AT })
+  }
 }
 
 /** Number of upcoming session wipes (a delete from a per-session message table) that fail. */
@@ -582,6 +612,7 @@ async function rpc(name: string, args: Record<string, unknown>) {
         result_reason: 'host_ended',
         pending_host_player_id: null,
       })
+      closeActiveRounds(g.id)
       // The finish COMMITTED above; with the reply-loss switch on, only the answer is lost on the way back.
       if (deleteCommitsButErrors) return { data: null, error: { message: 'response lost' } }
       return { data: { status: 'host_ended', finished_at: FINISHED_AT }, error: null }
@@ -2022,6 +2053,18 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
     expect(removeArgs).toEqual([])
   })
 
+  it('a Word Rush bare seat delete commits the nominee in the same transaction, before any settlement can fill it', async () => {
+    setup('word_rush')
+    wordRushSync.seatPresent = () => tables.players.some((p) => p.id === HOST_PID)
+    const atCommit: unknown[] = []
+    afterPlayerDelete = () => atCommit.push(tables.games[0].pending_host_player_id)
+    const res = await leave()
+    expect(res.status).toBe(200)
+    // (the hook runs at the delete's commit: the delete trigger has nominated the one eligible successor, not a later settlement)
+    expect(atCommit).toEqual([OTHER_PID])
+    expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+  })
+
   it('a Word Rush seat of an ALREADY finished game is never deleted: the finished guard answers retained before any sync or delete', async () => {
     setup('word_rush', { status: 'finished', result_reason: 'admin_ended', finished_at: 'F' })
     const res = await leave()
@@ -2506,7 +2549,7 @@ describe('DELETE /api/players: a retained seat is re-checked before "try again" 
 })
 
 describe('DELETE /api/players: a failed cleanup after the removal finished the game is logged, not retried', () => {
-  it('generic: the finish stands, the seat is kept and the leave is answered retained (nothing re-runs the cleanup later)', async () => {
+  it('generic: the round closed with the finish itself, so a failing round update leaves no active round; the seat is kept and the leave is answered retained', async () => {
     setup('trivia')
     Object.assign(tables.games[0], { host_player_id: HOST_PID })
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
@@ -2525,12 +2568,12 @@ describe('DELETE /api/players: a failed cleanup after the removal finished the g
       )
       expect(tables.games[0].result_reason).toBe('host_ended')
       expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-      expect(tables.rounds[0].status).toBe('active')
-      // A repeat leave does not re-run it.
+      // The finish closed the round in its own transaction, so the application's failed round update leaves nothing behind.
+      expect(tables.rounds[0].status).toBe('finished')
       failFinishRounds = false
       const retry = await leave()
       expect(retry.status).toBe(200)
-      expect(tables.rounds[0].status).toBe('active')
+      expect(tables.rounds[0].status).toBe('finished')
     } finally {
       log.mockRestore()
     }
