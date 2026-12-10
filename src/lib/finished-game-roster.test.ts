@@ -105,11 +105,43 @@ function reachableCalls(file: ts.SourceFile, roots: ts.Node[], stop: string[] = 
   return out
 }
 
+/** The initializer of a `const <name> = ...` declared anywhere in `file` (null when there is none). */
+function localConstInitializer(file: ts.SourceFile, name: string): ts.Expression | null {
+  let found: ts.Expression | null = null
+  const visit = (n: ts.Node) => {
+    if (found) return
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      n.name.text === name &&
+      n.initializer &&
+      n.parent &&
+      ts.isVariableDeclarationList(n.parent) &&
+      n.parent.flags & ts.NodeFlags.Const
+    )
+      found = n.initializer
+    else ts.forEachChild(n, visit)
+  }
+  visit(file)
+  return found
+}
+
 /** Whether `c` is the `.delete()` of a chain that starts at `.from('players')` (a direct, unguarded seat delete). */
 function isDirectPlayersDelete(c: ts.CallExpression): boolean {
   if (!ts.isPropertyAccessExpression(c.expression) || c.expression.name.text !== 'delete') return false
+  const file = c.getSourceFile()
+  const seen = new Set<string>()
   let e: ts.Expression = c.expression.expression
   for (;;) {
+    // `const seats = admin.from('players'); await seats.delete()`: a bare local receiver is followed to its initializer.
+    if (ts.isIdentifier(e) && !seen.has(e.text)) {
+      seen.add(e.text)
+      const init = localConstInitializer(file, e.text)
+      if (init) {
+        e = init
+        continue
+      }
+    }
     if (ts.isCallExpression(e)) {
       if (
         ts.isPropertyAccessExpression(e.expression) &&
@@ -433,6 +465,25 @@ describe('removal from a finished game', () => {
     expect(calls("switch (gameType) { case 'chess': await removeChessPlayer(a) }")).toHaveLength(1)
     // The generic guarded removal and unrelated helpers are not engine removals.
     expect(calls('await removePlayerIfGameOpen(a); await removeSeat(a)')).toHaveLength(0)
+  })
+
+  it('a direct seat delete is found through a local query-builder variable, not only an inline chain', () => {
+    const deletes = (src: string) => {
+      const f = ts.createSourceFile('x.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+      let n = 0
+      const visit = (node: ts.Node) => {
+        if (ts.isCallExpression(node) && isDirectPlayersDelete(node)) n++
+        ts.forEachChild(node, visit)
+      }
+      visit(f)
+      return n
+    }
+    expect(deletes("await admin.from('players').delete().eq('id', id)")).toBe(1)
+    expect(deletes("const seats = admin.from('players'); await seats.delete().eq('id', id)")).toBe(1)
+    expect(deletes("const a = admin.from('players'); const b = a; await b.delete()")).toBe(1)
+    // Other tables, and receivers that are not local constants, are not seat deletes.
+    expect(deletes("const m = admin.from('messages'); await m.delete()")).toBe(0)
+    expect(deletes('await seats.delete()')).toBe(0)
   })
 
   it('runs before the generic delete too', () => {

@@ -377,6 +377,7 @@ select pg_temp.assert_eq('14c renamed seat: refused', public.remove_player_if_ga
 select pg_temp.assert_eq('14c renamed seat: the participant with the old name is kept', (select count(*) from public.participants where game_id = 'ST<' and name = 'Late'), 1::bigint);
 select pg_temp.assert_eq('14c renamed seat: the seat is kept', (select count(*) from public.players where id = pg_temp.late('ST<')), 1::bigint);
 select pg_temp.assert_eq('14c renamed seat: with the current name it goes, with no participant', public.remove_player_if_game_open('ST<', pg_temp.late('ST<'), p_participant_name => 'Renamed')->>'status', 'deleted');
+select pg_temp.assert_eq('14c renamed seat: the retry with the current name deleted the seat', (select count(*) from public.players where id = pg_temp.late('ST<')), 0::bigint);
 select pg_temp.assert_eq('14c ...and the old-name participant is still kept', (select count(*) from public.participants where game_id = 'ST<' and name = 'Late'), 1::bigint);
 select pg_temp.assert_eq('14c finished: participant kept', (select count(*) from public.participants where game_id = 'STR' and name = 'Early'), 1::bigint);
 select pg_temp.assert_eq('14c finished: seat kept', (select count(*) from public.players where id = pg_temp.early('STR')), 1::bigint);

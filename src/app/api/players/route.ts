@@ -2086,7 +2086,7 @@ async function departedResponse(
     success: true,
     left: true,
     ...(removalError ? { removalError } : {}),
-    ...(isCodewordsGame(parseGameType(gameType)) ? { teamRepair: await currentTeamRepairHint(gameId) } : {}),
+    ...(isCodewordsGame(parseGameType(gameType)) ? await teamRepairField(gameId) : {}),
     ...(unresolved ? { handoff: 'unresolved' } : {}),
   })
 }
@@ -2096,8 +2096,11 @@ async function departedResponse(
  * early without one and repairs a roster only for an active game, so a reload cannot help there and the host is asked to review the
  * team assignments instead (`'lobby'`). Any other status keeps the board-reload advice (`'pending'`), the path that can repair it.
  */
-function codewordsTeamRepairHint(gameStatus: string | null | undefined): 'pending' | 'lobby' {
-  return gameStatus === 'waiting' ? 'lobby' : 'pending'
+function codewordsTeamRepairHint(gameStatus: string | null | undefined): 'pending' | 'lobby' | null {
+  if (gameStatus === 'waiting') return 'lobby'
+  // A finished round has no board to repair (the board endpoint repairs a roster only while the round is active): no guidance at all.
+  if (gameStatus === 'finished') return null
+  return 'pending'
 }
 
 /**
@@ -2105,10 +2108,16 @@ function codewordsTeamRepairHint(gameStatus: string | null | undefined): 'pendin
  * room to its lobby (no board left to reload) between the request's first read and the departure. A status that cannot be read gets
  * the neutral `'unknown'` wording (the departure is never undone or failed over it).
  */
-async function currentTeamRepairHint(gameId: string): Promise<'pending' | 'lobby' | 'unknown'> {
+async function currentTeamRepairHint(gameId: string): Promise<'pending' | 'lobby' | 'unknown' | null> {
   const { data, error } = await getSupabaseAdmin().from('games').select('status').eq('id', gameId).maybeSingle()
   if (error || !data) return 'unknown'
   return codewordsTeamRepairHint((data as { status?: string }).status)
+}
+
+/** The `teamRepair` response field for a confirmed Codewords departure: omitted when the round has finished (nothing to repair). */
+async function teamRepairField(gameId: string): Promise<{ teamRepair?: 'pending' | 'lobby' | 'unknown' }> {
+  const hint = await currentTeamRepairHint(gameId)
+  return hint ? { teamRepair: hint } : {}
 }
 
 /** The seat is still there, but under a newer credential (another device continued it): this request's token cannot repeat the leave. */
@@ -2720,7 +2729,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
           return NextResponse.json({
             success: true,
             left: true,
-            teamRepair: await currentTeamRepairHint(id),
+            ...(await teamRepairField(id)),
           })
         }
         if (seatNow === 'unknown') {
@@ -2765,7 +2774,7 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       return NextResponse.json({
         success: true,
         left: true,
-        teamRepair: await currentTeamRepairHint(id),
+        ...(await teamRepairField(id)),
       })
     }
 

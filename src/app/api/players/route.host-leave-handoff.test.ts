@@ -3227,7 +3227,8 @@ describe('DELETE /api/players: review 6278809218 (marker, final seat read, curre
     setup('codewords')
     tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
     removal.reconcileError = 'read failed'
-    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'waiting' })
+    // A real Play Again reopens the room AND bumps the generation; it can only win after the removal commits (before it, the RPC rejects the stale leave).
+    afterPlayerDelete = () => Object.assign(tables.games[0], { status: 'waiting', sessions_played: 2 })
     const res = await leaveAs(OTHER_PID)
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'lobby' })
@@ -3236,10 +3237,22 @@ describe('DELETE /api/players: review 6278809218 (marker, final seat read, curre
   it('the same through a lost-reply host leave (the read-back answer uses the room as it is now)', async () => {
     setup('codewords')
     deleteCommitsButErrors = true
-    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'waiting' })
+    // A real Play Again reopens the room AND bumps the generation; it can only win after the removal commits (before it, the RPC rejects the stale leave).
+    afterPlayerDelete = () => Object.assign(tables.games[0], { status: 'waiting', sessions_played: 2 })
     const res = await leave()
     expect(res.status).toBe(200)
     expect(await res.json()).toMatchObject({ success: true, left: true, teamRepair: 'lobby' })
+  })
+
+  it('a round that finished after the kick committed gets no repair guidance at all (the board repairs a roster only while active); the departure stands', async () => {
+    setup('codewords')
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    removal.reconcileError = 'read failed'
+    afterPlayerDelete = () => Object.assign(tables.games[0], { status: 'finished' })
+    const res = await leaveAs(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true })
+    expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)
   })
 
   it('a room state that cannot be read gets neutral guidance and the confirmed departure stands', async () => {
