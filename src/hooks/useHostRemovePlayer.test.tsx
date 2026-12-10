@@ -35,7 +35,7 @@ describe('useHostRemovePlayer', () => {
     expect(info).not.toHaveBeenCalled()
   })
 
-  it('tells the host when a Codewords kick still needs its team repaired', async () => {
+  it('tells the host the team could not be checked after a Codewords kick (not that it needs repair)', async () => {
     respond({ success: true, left: true, teamRepair: 'pending' })
     const { result } = renderHook(() => useHostRemovePlayer('ABCD', 'tok'))
     let removed = false
@@ -43,7 +43,21 @@ describe('useHostRemovePlayer', () => {
       removed = await result.current.removePlayer('p1', 'Pat')
     })
     expect(removed).toBe(true)
-    expect(info).toHaveBeenCalledWith(expect.stringMatching(/team still needs repairing/), expect.any(Number))
+    expect(info).toHaveBeenCalledWith(
+      expect.stringMatching(/could not be checked.*Reload the board to check it/),
+      expect.any(Number)
+    )
+    expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/needs repairing/), expect.anything())
     expect(success).not.toHaveBeenCalled()
+  })
+
+  it('gives a lobby host team-assignment advice, not a board reload (a waiting lobby has no board)', async () => {
+    respond({ success: true, left: true, teamRepair: 'lobby' })
+    const { result } = renderHook(() => useHostRemovePlayer('ABCD', 'tok'))
+    await act(async () => {
+      await result.current.removePlayer('p1', 'Pat')
+    })
+    expect(info).toHaveBeenCalledWith(expect.stringMatching(/Review the team assignments/), expect.any(Number))
+    expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/Reload/), expect.anything())
   })
 })

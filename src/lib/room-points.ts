@@ -427,10 +427,15 @@ export async function awardRoomGamePoints(
 
   if (!game || game.status !== 'finished') return 'done'
 
-  const [{ data: players }, { data: members }] = await Promise.all([
+  const [{ data: players, error: playersError }, { data: members, error: membersError }] = await Promise.all([
     supabase.from('players').select('id, name, room_member_id, spectator').eq('game_id', id),
     supabase.from('room_members').select('id, display_name').eq('room_id', roomGame.room_id),
   ])
+  // An unreadable roster is not an empty one: the award RPC stamps `points_awarded_at` even for an empty payload, so
+  // submitting after a failed read would burn the one award this finish gets (a concurrent request holding the real
+  // roster would then see `already_awarded`). Thrown like the RPC failure below: a tracked finish retries, others log.
+  const rosterError = playersError ?? membersError
+  if (rosterError) throw new Error(`room_points: roster read failed: ${rosterError.message}`)
 
   const memberRows = members ?? []
   const playerToMember = new Map<string, string>()

@@ -80,9 +80,10 @@ async function finishGameRounds(
 }
 
 /**
- * The ONE cleanup of a finished session's leftovers: its rounds (plus the Two Truths reveal), and the per-feature
+ * The ONE cleanup of a finished host-left session's leftovers: the Two Truths reveal of the rounds the finish closed (the
+ * finishing database statement closes the rounds themselves, so this never closes any), and the per-feature
  * session data that is deleted rather than kept (Codewords chat; Anonymous Messages messages and bans, which the
- * Secret Message Board shares). `finishedAt` is the `finished_at` the finish wrote (the round end time). Rounds are not bound by comparing it with their `started_at` (two different clocks, see `finishGameRounds`). The chat, messages and
+ * Secret Message Board shares). `finishedAt` is the `finished_at` the finish wrote, which is also the `ended_at` of the rounds it closed (one clock value in one statement; never compared with a `started_at`, two different clocks, see `finishGameRounds`). The chat, messages and
  * bans are wiped whole, as the finish paths on dev do: those tables carry no session column and their writers stamp the
  * application clock, so a time bound would either keep a late write or compare two clocks. A cleanup that straddles a Play Again
  * can therefore reach the replay's rows (accepted limit, fence PR F1). Idempotent. Runs every step and reports the first failure
@@ -94,7 +95,14 @@ export async function cleanupFinishedSession(
   gameType: ReturnType<typeof parseGameType>,
   finishedAt: string
 ): Promise<string | null> {
-  const roundsError = await finishGameRounds(supabase, gameId, gameType, finishedAt)
+  // The rounds are NOT closed here: the finishing database statement already closed them in the finish's own transaction,
+  // and a second close from the application would run after the finish was published, so a Play Again + Start in between
+  // would have the replay's first round closed with the old finish time (the game id is reused, so `game_id` does not
+  // fence it). What remains is the Two Truths reveal, fenced to the rounds that finish closed (`ended_at = finished_at`).
+  let roundsError: string | null = null
+  if (isTwoTruthsGame(gameType) && !(await revealFinishedTtlRounds(supabase, gameId, finishedAt))) {
+    roundsError = 'Could not reveal every Two Truths round'
+  }
   let wipeError: string | null = null
   if (isCodewordsGame(gameType)) {
     wipeError = (await clearCodewordsChat(supabase, gameId)).error
@@ -127,9 +135,9 @@ export async function isFinishedAt(
 
 /**
  * Finish the leftovers of a host-left finish (see `end_game_if_host_alone` / `settle_host_leave`). Does nothing unless the game is
- * currently a finished session that was ended by a host leaving, and runs the shared cleanup (rounds and Codewords chat
- * bound to the finish the locked game row still names), so a Play Again game under the same id (status no longer
- * `finished`) is never touched. Called only by the request that committed (or settled) the finish; nothing re-runs it on a later leave
+ * currently a finished session that was ended by a host leaving, and runs the shared cleanup (the Two Truths reveal of the finish's own rounds, and the
+ * per-feature session wipe, bound to the finish the locked game row still names), so a Play Again game under the same id (status no longer
+ * `finished`) is never touched, and it never closes a round (a replay's first round is not the finish's to close). Called only by the request that committed (or settled) the finish; nothing re-runs it on a later leave
  * of the retained host seat, except Two Truths' reveal. The rounds themselves are closed by the finishing database statement (same transaction), so this step is
  * an idempotent no-op for them; what a failure can still leave is the per-feature session wipe (Codewords chat, Anonymous Messages), logged and not retried (accepted limit, as on dev).
  */

@@ -212,13 +212,14 @@ const deleteCalls = (() => {
       removePlayerCalls
         .filter((c) => ts.isIdentifier(c.expression) && c.expression.text === name)
         .map((c) => c.getStart(file)),
-    /** Start offsets of engine removal calls (`removeXxxPlayer(...)`) and of `removeSeatUnguarded(...)` in the `DELETE` wrapper: none may exist there. */
-    wrapperRemovals: [
-      ...engineRemovalStarts(wrapperCalls, file),
-      ...wrapperCalls
-        .filter((c) => ts.isIdentifier(c.expression) && c.expression.text === KNOWN_BARE_REMOVAL)
-        .map((c) => c.getStart(file)),
-    ],
+    /**
+     * Seat removals reachable from the `DELETE` wrapper, which runs BEFORE `removePlayer` and so before the finished guard: written in it or in
+     * any same-file helper it calls, transitively (a helper that delegates a Mahjong departure to an engine). The traversal stops at the
+     * wrapper's normal `removePlayer` call, whose body is checked separately. None may exist.
+     */
+    wrapperRemovals: seatRemovalsIn(reachableCalls(file, [bodies.DELETE], ['removePlayer']), file).filter(
+      (name) => name !== 'removePlayer'
+    ),
     /** The names of `remove...`/`delete...` calls in `removePlayer` that no check here classifies (a new bare removal helper). */
     unclassifiedRemovals: unclassifiedRemovalNames(removePlayerCalls),
     /** Whether some chain `<...>.from('players')<...>.delete()` is called in `DELETE` or `removePlayer` (a direct, unguarded seat delete). */
@@ -387,7 +388,33 @@ describe('removal from a finished game', () => {
     // delete) moved into the wrapper, e.g. as an early return for one game type, never meets the guard, and the engine-position
     // assertions above only read `removePlayer`. The one deliberate exception, the pending forfeit cleanup, is not a seat removal
     // (`completePendingFinishedLeave` is called from the finished guard in `removePlayer`).
-    expect(deleteCalls.wrapperRemovals, 'seat removal calls in the DELETE wrapper (offsets)').toEqual([])
+    expect(
+      deleteCalls.wrapperRemovals,
+      'seat removals reachable from the DELETE wrapper, directly or through a same-file helper (names)'
+    ).toEqual([])
+  })
+
+  it("the wrapper scan follows a same-file helper that delegates to an engine, and stops at the wrapper's normal removePlayer call", () => {
+    const wrapperRemovals = (src: string) => {
+      const f = ts.createSourceFile('x.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+      const fn = f.statements.find(
+        (st) => ts.isFunctionDeclaration(st) && st.name?.text === 'DELETE'
+      ) as ts.FunctionDeclaration
+      return seatRemovalsIn(reachableCalls(f, [fn.body!], ['removePlayer']), f).filter(
+        (name) => name !== 'removePlayer'
+      )
+    }
+    // A fixture that delegates to an engine through a helper BEFORE the normal call: the guard is bypassed for that game type.
+    expect(
+      wrapperRemovals(`async function leaveMahjong(a) { await removeMahjongPlayer(a) }
+        async function removePlayer(a) { await removeChessPlayer(a) }
+        export async function DELETE(r) { if (isMahjongGame(t)) { return leaveMahjong(r) } return removePlayer(r) }`)
+    ).toEqual(['removeMahjongPlayer'])
+    // The normal call alone is fine: removePlayer's own engines are the guarded ones.
+    expect(
+      wrapperRemovals(`async function removePlayer(a) { await removeChessPlayer(a) }
+        export async function DELETE(r) { return removePlayer(r) }`)
+    ).toEqual([])
   })
 
   it('finds engine removal calls whatever the enclosing predicate looks like', () => {

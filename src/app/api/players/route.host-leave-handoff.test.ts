@@ -105,30 +105,8 @@ type Row = Record<string, unknown>
 function removed(r: { error: string | null; onCall: (() => void) | null }, playerId: string) {
   removalCalls++
   if (!r.error && !keepSeat) {
-    const wasHost = tables.games[0]?.host_player_id === playerId
     deletePlayers([playerId])
-    // The BEFORE DELETE trigger nominates the oldest eligible player in the delete's own transaction (the host seat's removal), so the
-    // nomination is committed before anything the caller does next, and an unavailable settlement does not undo it.
-    const game = tables.games[0]
-    // A nominee counts only while it is still ELIGIBLE (same game, not a bot, not a spectator, not eliminated, not a recorded Word Rush
-    // leaver): an ineligible one is REPLACED by the oldest eligible player (or cleared when nobody is eligible), exactly like the trigger.
-    if (wasHost && game && (game.status === 'waiting' || game.status === 'active')) {
-      const nomineeStillEligible =
-        !!game.pending_host_player_id &&
-        tables.players.some(
-          (p) =>
-            p.id === game.pending_host_player_id &&
-            p.game_id === game.id &&
-            isEligibleSeat(p) &&
-            !recordedLeaver(game.id as string, p.id)
-        )
-      if (!nomineeStillEligible) {
-        const successor = tables.players
-          .filter((p) => p.game_id === game.id && isEligibleSeat(p) && !recordedLeaver(game.id as string, p.id))
-          .sort((x, y) => (x.joined_at as number) - (y.joined_at as number))[0]
-        game.pending_host_player_id = successor ? successor.id : null
-      }
-    }
+    // The BEFORE DELETE trigger (modelled once, in `deletePlayers`) nominates in the delete's own transaction: no second model here.
   }
   r.onCall?.()
   // The real engines report a seat they kept (a finisher's row) explicitly.
@@ -2190,6 +2168,8 @@ describe('DELETE /api/players: a pending nominee counts only while it is ELIGIBL
     const res = await leave()
     expect(res.status).toBe(200)
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+    // A replacement is a NEW nomination: its timestamp is refreshed (the eligible nominee's below stays 'T').
+    expect(tables.games[0].pending_host_nominated_at).toBe('NOW')
   })
 
   it('a bot nominee is replaced the same way', async () => {
@@ -2197,6 +2177,7 @@ describe('DELETE /api/players: a pending nominee counts only while it is ELIGIBL
     tables.players.push(player(THIRD_PID, 'Third', 3, { is_bot: true }))
     await leave()
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+    expect(tables.games[0].pending_host_nominated_at).toBe('NOW')
   })
 
   it('an eligible nominee is kept', async () => {
@@ -2204,6 +2185,7 @@ describe('DELETE /api/players: a pending nominee counts only while it is ELIGIBL
     tables.players.push(player(THIRD_PID, 'Third', 3))
     await leave()
     expect(tables.games[0].pending_host_player_id).toBe(THIRD_PID)
+    expect(tables.games[0].pending_host_nominated_at).toBe('T')
   })
 
   // The replacement is made by the seat delete's own transaction (the BEFORE DELETE trigger), BEFORE any settlement call: with the
@@ -2219,6 +2201,7 @@ describe('DELETE /api/players: a pending nominee counts only while it is ELIGIBL
     await leave()
     expect(nomineeAtFirstSettle).toBe(OTHER_PID)
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+    expect(tables.games[0].pending_host_nominated_at).toBe('NOW')
   })
 
   it('the delete itself replaces a bot nominee the same way', async () => {
@@ -2227,6 +2210,7 @@ describe('DELETE /api/players: a pending nominee counts only while it is ELIGIBL
     settleFailBudget = 99
     await leave()
     expect(tables.games[0].pending_host_player_id).toBe(OTHER_PID)
+    expect(tables.games[0].pending_host_nominated_at).toBe('NOW')
   })
 
   it('control: the delete keeps an eligible existing nominee (the settlement unreachable)', async () => {
@@ -2235,6 +2219,7 @@ describe('DELETE /api/players: a pending nominee counts only while it is ELIGIBL
     settleFailBudget = 99
     await leave()
     expect(tables.games[0].pending_host_player_id).toBe(THIRD_PID)
+    expect(tables.games[0].pending_host_nominated_at).toBe('T')
   })
 })
 
@@ -2549,27 +2534,30 @@ describe('DELETE /api/players: a retained seat is re-checked before "try again" 
 })
 
 describe('DELETE /api/players: a failed cleanup after the removal finished the game is logged, not retried', () => {
-  it('generic: the round closed with the finish itself, so a failing round update leaves no active round; the seat is kept and the leave is answered retained', async () => {
+  it("generic: the round closed with the finish itself and the application never updates rounds again (a replay's round is not its to close); the seat is kept and the leave is answered retained", async () => {
     setup('trivia')
     Object.assign(tables.games[0], { host_player_id: HOST_PID })
     tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
     beforeSeatDelete = () => {
       tables.players = tables.players.filter((p) => p.id === HOST_PID)
     }
+    // A round update from the application would fail here: the cleanup must not attempt one at all (it would also close a replay's
+    // first round after a Play Again + Start that landed between the finish and the cleanup).
     failFinishRounds = true
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const res = await leave()
       expect(res.status).toBe(200)
       expect(((await res.json()) as { retained?: boolean }).retained).toBe(true)
-      expect(log).toHaveBeenCalledWith(
+      expect(log).not.toHaveBeenCalledWith(
         expect.stringContaining('cleanup after host-left finish failed'),
         expect.anything()
       )
       expect(tables.games[0].result_reason).toBe('host_ended')
       expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-      // The finish closed the round in its own transaction, so the application's failed round update leaves nothing behind.
+      // The finish closed the round in its own transaction; the application issued no round update of its own.
       expect(tables.rounds[0].status).toBe('finished')
+      expect(roundUpdateLog).toEqual([])
       failFinishRounds = false
       const retry = await leave()
       expect(retry.status).toBe(200)
@@ -2613,8 +2601,17 @@ describe('DELETE /api/players: a Two Truths host-left finish whose reveal failed
   const finishedRounds = () => tables.rounds.map((r) => r.status)
   it('the first leave answers a repeatable error (the seat is kept); the repeat re-runs the reveal and is then retained', async () => {
     hostOnly('two_truths')
-    tables.rounds = [{ id: 'r1', game_id: 'ABCD', status: 'active', started_at: '2000-01-01T00:00:00.000Z' }]
-    failFinishRounds = true
+    tables.rounds = [
+      {
+        id: 'r1',
+        game_id: 'ABCD',
+        status: 'active',
+        started_at: '2000-01-01T00:00:00.000Z',
+        ttl_metadata: { statements: ['a', 'b', 'c'] },
+      },
+    ]
+    tables.ttl_round_lies = [{ round_id: 'r1', lie_index: 2 }]
+    failTtlMetadataUpdate = true
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const res = await leave()
@@ -2625,7 +2622,7 @@ describe('DELETE /api/players: a Two Truths host-left finish whose reveal failed
       // Still failing: the repeat is a repeatable error too, not "retained".
       const again = await leave()
       expect(again.status).toBe(500)
-      failFinishRounds = false
+      failTtlMetadataUpdate = false
       const done = await leave()
       expect(done.status).toBe(200)
       expect(((await done.json()) as { retained?: boolean }).retained).toBe(true)
@@ -2717,8 +2714,11 @@ describe('DELETE /api/players: a Two Truths reveal that fails AFTER its round cl
   it('a finish ANOTHER leave committed (this leave only observes it) keeps its Two Truths reveal retryable: a failed reveal is not a success', async () => {
     setup('two_truths')
     seedTwoTruthsRound()
-    beforeSeatDelete = () =>
+    beforeSeatDelete = () => {
       Object.assign(tables.games[0], { status: 'finished', result_reason: 'host_ended', finished_at: FINISHED_AT })
+      // The finishing statement closed the round in its own transaction (same instant as the finish).
+      Object.assign(tables.rounds[0], { status: 'finished', ended_at: FINISHED_AT })
+    }
     failTtlMetadataUpdate = true
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
@@ -3018,6 +3018,105 @@ describe('DELETE /api/players: a Codewords departure whose team repair fails', (
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
     expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)
+  })
+})
+
+describe('DELETE /api/players: team-repair guidance and a room deleted under the leave', () => {
+  const leaveAs = (playerId: string) =>
+    DELETE(
+      new NextRequest('https://x.test/api/players', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ gameCode: 'abcd', playerId, resumeToken: 'ZZZZ9999' }),
+      })
+    )
+
+  it('a waiting Codewords lobby has no board to reload: the unchecked team is reported as `lobby`, not `pending`', async () => {
+    setup('codewords', { status: 'waiting' })
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    removal.reconcileError = 'read failed'
+    const res = await leaveAs(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'lobby' })
+  })
+
+  it('the same through a lost-reply host leave of a waiting lobby (the read-back answer)', async () => {
+    setup('codewords', { status: 'waiting' })
+    deleteCommitsButErrors = true
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'lobby' })
+  })
+
+  it('an active round keeps the board-reload answer (`pending`): the board read can repair it', async () => {
+    setup('codewords')
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    removal.reconcileError = 'read failed'
+    const res = await leaveAs(OTHER_PID)
+    expect(await res.json()).toEqual({ success: true, left: true, teamRepair: 'pending' })
+  })
+
+  it('a room deleted after the seat was read (game_missing) is acknowledged without reconciling a team of a room that no longer exists', async () => {
+    setup('codewords')
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    removal.reconcileError = 'read failed'
+    beforeSeatDelete = () => {
+      tables.games = []
+    }
+    const res = await leaveAs(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true })
+    expect(removal.reconcileTeams).toEqual([])
+  })
+
+  it('a deleted room is also acknowledged by the generic removal (no engine follow-up runs against a missing game)', async () => {
+    setup('sudoku')
+    beforeSeatDelete = () => {
+      tables.games = []
+    }
+    const res = await leaveAs(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true })
+  })
+
+  it('an actual deletion still reconciles the team (control)', async () => {
+    setup('codewords')
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    const res = await leaveAs(OTHER_PID)
+    expect(res.status).toBe(200)
+    expect(removal.reconcileTeams).toEqual(['blue'])
+  })
+})
+
+describe('DELETE /api/players: a known Two Truths reveal failure keeps its retry advice when the seat cannot be read back', () => {
+  it('the repeat leave of the kept host seat answers the reveal retry, not "repeating the leave may not work"', async () => {
+    hostOnly('two_truths')
+    tables.rounds = [
+      {
+        id: 'r1',
+        game_id: 'ABCD',
+        status: 'active',
+        started_at: '2000-01-01T00:00:00.000Z',
+        ttl_metadata: { statements: ['a', 'b', 'c'] },
+      },
+    ]
+    tables.ttl_round_lies = [{ round_id: 'r1', lie_index: 2 }]
+    failTtlMetadataUpdate = true
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect((await leave()).status).toBe(500)
+      // The repeat re-runs the reveal (still failing); the settlement confirms the seat is retained, and the read-back then fails.
+      afterSettleAnswer = () => {
+        failPlayersRead = true
+      }
+      const again = await leave()
+      expect(again.status).toBe(500)
+      const body = (await again.json()) as { error: string }
+      expect(body.error).toMatch(/revealing the final round did not complete — try again/)
+      expect(body.error).not.toMatch(/may or may not/)
+    } finally {
+      log.mockRestore()
+    }
   })
 })
 

@@ -1899,6 +1899,8 @@ export async function PATCH(req: NextRequest) {
 type LeaveContext = {
   handoff: HostHandoff | null
   resumeToken?: string | null
+  /** The game's status when the leave was authorised (decides which team-repair guidance a Codewords departure gets). */
+  gameStatus?: string | null
   /** The removal's own error when its seat read-backs were unreadable (the answer was 'unknown'); a later successful read decides. */
   unconfirmedRemovalError?: string
 }
@@ -1938,7 +1940,7 @@ export async function DELETE(req: NextRequest) {
       // Another device continued the retained seat and rotated its token: a repeat with this request's credential cannot work.
       if (seatNow === 'rekeyed') return rekeyedLeaveResponse()
       if (seatNow === 'absent') {
-        return departedResponse(ctx.handoff.gameType, false)
+        return departedResponse(ctx.handoff.gameType, false, undefined, ctx.gameStatus)
       }
       // A removal that reports only an error (Codewords' bare removal error, a per-game engine's such as Ludo's) may have committed
       // although its response was lost: an unreadable seat is uncertain, not a failure the leaver can repeat.
@@ -1959,6 +1961,9 @@ export async function DELETE(req: NextRequest) {
           .json()
           .catch(() => ({}))) as { error?: unknown }
         if (typeof own.error === 'string' && /^Could not confirm/.test(own.error)) return res
+        // A known Two Truths reveal failure (the seat is kept by design and a repeat leave re-runs the reveal) is a definite answer: an
+        // unreadable seat afterwards must not replace its retry advice with "repeating may not work".
+        if (own.error === TWO_TRUTHS_REVEAL_FAILED_MESSAGE) return res
         return NextResponse.json(
           {
             error:
@@ -1997,11 +2002,15 @@ export async function DELETE(req: NextRequest) {
       .clone()
       .json()
       .catch(() => ({}))) as Record<string, unknown>
+    // Same rule when the handoff is unresolved too: the reveal failure keeps its retry advice (the handoff is marked alongside it).
+    if (seatNow === 'unknown' && original.error === TWO_TRUTHS_REVEAL_FAILED_MESSAGE) {
+      return NextResponse.json({ ...original, handoff: 'unresolved' }, { status: res.status })
+    }
     if (seatNow === 'absent' && res.status >= 500) {
       console.error(
         `players: leave of ${ctx.handoff.playerId} ended with a server error after the seat was deleted; handoff unresolved`
       )
-      return departedResponse(ctx.handoff.gameType, true, original.error)
+      return departedResponse(ctx.handoff.gameType, true, original.error, ctx.gameStatus)
     }
     // The original status and details stay (`removalError` carries the removal's own message); its retry advice goes:
     // the seat may be gone, so the resume token may no longer authenticate a repeat.
@@ -2050,7 +2059,7 @@ export async function DELETE(req: NextRequest) {
   }
   // The seat is confirmed gone (the removal succeeded and the read-back found nothing): the departure is a success, and the handoff is
   // marked unresolved (the nomination, if any, committed with the delete; the idle reaper is the backstop for the linkage).
-  return departedResponse(ctx.handoff.gameType, true)
+  return departedResponse(ctx.handoff.gameType, true, undefined, ctx.gameStatus)
 }
 
 /**
@@ -2058,14 +2067,28 @@ export async function DELETE(req: NextRequest) {
  * a team to repair: the board read repairs a team left without a spymaster or operatives (repairBrokenCodewordsRoster), and the
  * host's repair action is the existing host-token kick path (see `teamRepair` in the DELETE response of a host kick).
  */
-function departedResponse(gameType: string | null | undefined, unresolved: boolean, removalError?: unknown) {
+function departedResponse(
+  gameType: string | null | undefined,
+  unresolved: boolean,
+  removalError?: unknown,
+  gameStatus?: string | null
+) {
   return NextResponse.json({
     success: true,
     left: true,
     ...(removalError ? { removalError } : {}),
-    ...(isCodewordsGame(parseGameType(gameType)) ? { teamRepair: 'pending' } : {}),
+    ...(isCodewordsGame(parseGameType(gameType)) ? { teamRepair: codewordsTeamRepairHint(gameStatus) } : {}),
     ...(unresolved ? { handoff: 'unresolved' } : {}),
   })
+}
+
+/**
+ * What a Codewords departure whose team could not be checked tells the host. A waiting lobby has no board: the board endpoint returns
+ * early without one and repairs a roster only for an active game, so a reload cannot help there and the host is asked to review the
+ * team assignments instead (`'lobby'`). Any other status keeps the board-reload advice (`'pending'`), the path that can repair it.
+ */
+function codewordsTeamRepairHint(gameStatus: string | null | undefined): 'pending' | 'lobby' {
+  return gameStatus === 'waiting' ? 'lobby' : 'pending'
 }
 
 /** The seat is still there, but under a newer credential (another device continued it): this request's token cannot repeat the leave. */
@@ -2474,6 +2497,8 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     id = session.id
   }
 
+  ctx.gameStatus = (game as { status?: string } | null)?.status ?? null
+
   const { data: player } = await supabase
     .from('players')
     .select('id, name')
@@ -2644,12 +2669,13 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       .maybeSingle()
     const removedTeam = (roleRow?.team as 'red' | 'blue' | undefined) ?? null
 
-    const { error, gameFinished, hostEnded, sessionChanged, hostChanged, handoffSettled } = await removeCodewordsPlayer(
-      getSupabaseAdmin(),
-      id,
-      playerId,
-      ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: false } : undefined
-    )
+    const { error, gameFinished, hostEnded, sessionChanged, hostChanged, handoffSettled, gameMissing } =
+      await removeCodewordsPlayer(
+        getSupabaseAdmin(),
+        id,
+        playerId,
+        ctx.handoff ? { session: ctx.handoff.session, trackBookkeeping: false } : undefined
+      )
     // The game moved to another generation (or the host changed) after this leave captured it: nothing was removed.
     if (sessionChanged || hostChanged) {
       ctx.handoff = null
@@ -2673,7 +2699,11 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
         const seatNow = await seatPresence(id, playerId, ctx.resumeToken)
         if (seatNow === 'rekeyed') return rekeyedLeaveResponse()
         if (seatNow === 'absent') {
-          return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
+          return NextResponse.json({
+            success: true,
+            left: true,
+            teamRepair: codewordsTeamRepairHint((game as { status?: string }).status),
+          })
         }
         if (seatNow === 'unknown') {
           return NextResponse.json(
@@ -2697,6 +2727,10 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       return NextResponse.json({ error }, { status: 500 })
     }
 
+    // The room was deleted after this leave read the seat: the seat went with it. There is no team to reconcile (a failed read of a room that no
+    // longer exists must not report a pending team repair); the departure is simply acknowledged.
+    if (gameMissing) return NextResponse.json({ success: true })
+
     // Keep the round playable (or end it) when the departure breaks a team's roster.
     const { error: reconcileError, outcome } = await reconcileCodewordsTeamAfterRemoval(
       getSupabaseAdmin(),
@@ -2710,7 +2744,11 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
       // operatives (repairBrokenCodewordsRoster), so it completes without the leaver. A handoff that was not part of the removal is
       // still settled by DELETE after this response. Logged for the operator.
       console.error(`players: team reconcile after a confirmed Codewords leave failed for ${id}`, reconcileError)
-      return NextResponse.json({ success: true, left: true, teamRepair: 'pending' })
+      return NextResponse.json({
+        success: true,
+        left: true,
+        teamRepair: codewordsTeamRepairHint((game as { status?: string }).status),
+      })
     }
 
     return NextResponse.json({ success: true, ...outcome })
@@ -2902,6 +2940,9 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
     return retainedAfterRemovalResponse()
   }
+
+  // The room was deleted after this leave read the seat (nothing was deleted by the call): no follow-up has a game to act on.
+  if (removal.gameMissing) return NextResponse.json({ success: true })
 
   if (isSudokuGame(gameType)) {
     // The leaver may have been the last player still solving — with them gone,

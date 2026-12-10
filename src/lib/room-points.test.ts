@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest'
-import { isCompetitiveRoomGame, ROOM_POINTS } from './room-points'
+import { describe, it, expect, vi } from 'vitest'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { awardRoomGamePoints, isCompetitiveRoomGame, ROOM_POINTS } from './room-points'
 import type { GameType } from '@/types'
 
 describe('ROOM_POINTS', () => {
@@ -30,5 +31,44 @@ describe('isCompetitiveRoomGame', () => {
   })
   it('does not classify poll/social games as competitive', () => {
     for (const g of nonCompetitive) expect(isCompetitiveRoomGame(g), g).toBe(false)
+  })
+})
+
+describe('awardRoomGamePoints — roster reads', () => {
+  function client(failed: 'players' | 'room_members' | null) {
+    const rpc = vi.fn().mockResolvedValue({ data: 'awarded', error: null })
+    const rows: Record<string, unknown> = {
+      room_games: { id: 'RG', room_id: 'R', points_awarded_at: null },
+      games: { game_type: 'custom', status: 'finished' },
+    }
+    const from = (table: string) => {
+      const chain: Record<string, unknown> = {}
+      chain.select = () => chain
+      chain.eq = () => chain
+      chain.maybeSingle = async () => ({ data: rows[table] ?? null, error: null })
+      chain.then = (resolve: (v: unknown) => void) =>
+        resolve(
+          table === failed
+            ? { data: null, error: { message: 'read failed' } }
+            : {
+                data: table === 'players' ? [{ id: 'P', name: 'a', room_member_id: 'M', spectator: false }] : [],
+                error: null,
+              }
+        )
+      return chain
+    }
+    return { supabase: { from, rpc } as unknown as SupabaseClient, rpc }
+  }
+
+  it.each(['players', 'room_members'] as const)('does not stamp the award when the %s read failed', async (failed) => {
+    const { supabase, rpc } = client(failed)
+    await expect(awardRoomGamePoints(supabase, 'g1')).rejects.toThrow('roster read failed')
+    expect(rpc).not.toHaveBeenCalled()
+  })
+
+  it('still submits when the roster read succeeds', async () => {
+    const { supabase, rpc } = client(null)
+    await expect(awardRoomGamePoints(supabase, 'g1')).resolves.toBe('done')
+    expect(rpc).toHaveBeenCalledTimes(1)
   })
 })

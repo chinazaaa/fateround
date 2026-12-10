@@ -206,12 +206,19 @@ async function reconcileRevealedGuesses(supabase: SupabaseClient, roundId: strin
  * no results, because both now live outside the anon-readable metadata (`ttl_round_lies` and
  * the redacted `ttl_guesses` columns).
  */
-export async function revealFinishedTtlRounds(supabase: SupabaseClient, gameId: string): Promise<boolean> {
-  const { data: rounds, error: roundsError } = await supabase
-    .from('rounds')
-    .select('id, ttl_metadata')
-    .eq('game_id', gameId)
-    .eq('status', 'finished')
+export async function revealFinishedTtlRounds(
+  supabase: SupabaseClient,
+  gameId: string,
+  /**
+   * Only reveal the rounds that were closed at exactly this instant (a finish that closed its rounds in its own
+   * database statement stamps them with its `finished_at`). Play Again reuses the game id, so a reveal that straddles a
+   * replay must not touch the replay's rounds, whose `ended_at` is a different instant.
+   */
+  onlyEndedAt?: string
+): Promise<boolean> {
+  let roundsQuery = supabase.from('rounds').select('id, ttl_metadata').eq('game_id', gameId).eq('status', 'finished')
+  if (onlyEndedAt) roundsQuery = roundsQuery.eq('ended_at', onlyEndedAt)
+  const { data: rounds, error: roundsError } = await roundsQuery
 
   // A failed select yields no rows, which is indistinguishable from "nothing to reveal" once it
   // reaches `rounds ?? []` — the loop would not run and this would report success, letting the

@@ -466,8 +466,9 @@ select pg_temp.assert_eq('17 it deletes exactly the locked rows that no seat ref
      and pg_get_functiondef(oid) ~* 'delete from public.participants pt\s+where pt.id = any \(coalesce\(v_name_ids[^;]*and not exists \(select 1 from public.players pl where pl.participant_id = pt.id\)'
      and pg_get_functiondef(oid) !~* 'delete from public.participants where game_id = [^;]* and name = '), 1::bigint);
 
--- The finish transaction records the bookkeeping marker, bound to its own finished_at, for EVERY finish path (the route resumes
--- it on the first answer and on a retry whose answer reports finished_now = false), and a repeat never rewrites it.
+-- The finish transaction records the bookkeeping marker, bound to its own finished_at, for EVERY finish path, and a repeat never
+-- rewrites it. A retry that reports finished_now = false only PRESERVES the durable marker: the route runs the bookkeeping on a
+-- finished_now = true answer (the request that committed the finish), not on that retry, so nothing here resumes it in-request.
 select pg_temp.remk('STU', 'active');
 update public.games set host_player_id = pg_temp.late('STU') where id = 'STU';
 delete from public.players where id = pg_temp.early('STU');
@@ -484,7 +485,7 @@ select pg_temp.assert_eq('M ...and the refusal carries the finish identity (fini
 select pg_temp.assert_eq('M ...a leave of another generation sees generation_matches = false',
   public.remove_player_if_game_open('STU', pg_temp.late('STU'), p_host_leave => true, p_sessions_played => (pg_temp.g('STU')).sessions_played + 1, p_track_bookkeeping => true)->>'generation_matches', 'false');
 select pg_temp.assert_eq('M ...the progress already recorded is kept', (pg_temp.g('STU')).finish_bookkeeping->>'attempts', '2');
-select pg_temp.assert_eq('M the end check repeat reports finished_now = false and keeps the marker (a lost first answer is resumed from it)',
+select pg_temp.assert_eq('M the end check repeat reports finished_now = false and keeps the marker (preserved, not resumed by this retry)',
   public.end_game_if_host_alone('STU', pg_temp.late('STU'), (pg_temp.g('STU')).session_started_at, (pg_temp.g('STU')).sessions_played, true)->>'finished_now', 'false');
 select pg_temp.assert_eq('M ...marker still names the same finish', ((pg_temp.g('STU')).finish_bookkeeping->>'finished_at')::timestamptz, (pg_temp.g('STU')).finished_at);
 select pg_temp.assert_eq('M ...and its progress', (pg_temp.g('STU')).finish_bookkeeping->>'attempts', '2');

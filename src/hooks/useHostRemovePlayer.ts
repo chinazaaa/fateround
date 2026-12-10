@@ -34,10 +34,13 @@ export function useHostRemovePlayer(
         const data = await res.json()
         if (!res.ok) throw new Error(data.error ?? 'Failed to remove player')
         await onRemoved?.(playerId)
-        // A Codewords kick whose team could not be rebalanced yet (the board read failed): the removal stands, and the host is told the
-        // team still needs repairing (the next board load repairs a team left without a spymaster or operatives).
-        if (data.teamRepair === 'pending') {
-          info('Player removed, but their team still needs repairing. Reload the board to finish it.', 8000)
+        // A Codewords kick whose team could not be checked yet (a read failed): the removal stands, and the host is told only that the
+        // team was not checked (a reload checks it and repairs it when it needs that; it can also find nothing to repair). A waiting
+        // lobby has no board to reload, so its host is asked to review the team assignments.
+        if (data.teamRepair === 'lobby') {
+          info('Player removed, but their team could not be checked. Review the team assignments.', 8000)
+        } else if (data.teamRepair === 'pending') {
+          info('Player removed, but their team could not be checked. Reload the board to check it.', 8000)
         } else {
           success('Player removed')
         }

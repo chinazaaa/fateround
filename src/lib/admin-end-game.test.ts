@@ -242,13 +242,17 @@ describe('adminEndGame — an unguarded end that cannot reveal says the game is 
 })
 
 describe('cleanupFinishedSession — the one session-bound cleanup', () => {
-  it('finishes the active rounds and reveals Two Truths, with no started_at bound (application vs database clock)', async () => {
+  it("never closes rounds (the finishing statement did; a replay's first round must survive) and reveals only the finish's own rounds", async () => {
     const { supabase, recorded } = mockSupabase()
     expect(await cleanupFinishedSession(supabase, 'G', 'two_truths', FINISHED_AT)).toBeNull()
-    expect(recorded.roundUpdates).toBe(1)
-    // A round stamped by an application clock that runs ahead of the database finish must still be closed and revealed.
-    expect(recorded.roundBounds).toEqual([])
-    expect(revealFinishedTtlRounds).toHaveBeenCalledWith(supabase, 'G')
+    expect(recorded.roundUpdates).toBe(0)
+    expect(revealFinishedTtlRounds).toHaveBeenCalledWith(supabase, 'G', FINISHED_AT)
+  })
+
+  it.each(['trivia', 'codewords', 'anonymous_messages'])('%s: no round update either', async (gameType) => {
+    const { supabase, recorded } = mockSupabase()
+    await cleanupFinishedSession(supabase, 'G', gameType as never, FINISHED_AT)
+    expect(recorded.roundUpdates).toBe(0)
   })
 
   it('wipes the whole Codewords chat (no time bound: the chat carries no session column)', async () => {
@@ -267,14 +271,6 @@ describe('cleanupFinishedSession — the one session-bound cleanup', () => {
     expect(recorded.deleteBounds).toEqual([])
   })
 
-  it('a failing round update still runs the Codewords chat wipe, and returns the round error', async () => {
-    const { supabase, recorded } = mockSupabase({ roundError: { message: 'round update failed' } })
-    const error = await cleanupFinishedSession(supabase, 'G', 'codewords', FINISHED_AT)
-    expect(error).toBeTruthy()
-    expect(recorded.deletes).toEqual(['codewords_messages'])
-    expect(recorded.deleteBounds).toEqual([])
-  })
-
   it('wipes nothing for a game type that keeps no deletable session data', async () => {
     const { supabase, recorded } = mockSupabase()
     await cleanupFinishedSession(supabase, 'G', 'trivia', FINISHED_AT)
@@ -287,7 +283,7 @@ describe('cleanupFinishedSession — the one session-bound cleanup', () => {
     const error = await cleanupFinishedSession(supabase, 'G', 'two_truths', FINISHED_AT)
     expect(error).toBe('Could not reveal every Two Truths round')
     expect(error).not.toMatch(/endable/)
-    expect(recorded.roundUpdates).toBe(1)
+    expect(recorded.roundUpdates).toBe(0)
   })
 
   it('reports a failed wipe', async () => {
@@ -304,12 +300,12 @@ describe('completeHostLeftCleanup — recovery bound to the finished session', (
     finished_at: FINISHED_AT,
   }
 
-  it('runs the shared cleanup for the finish the locked row names (no round time bound)', async () => {
+  it('runs the shared cleanup for the finish the locked row names (no round update, reveal fenced to its rounds)', async () => {
     const { supabase, recorded } = mockSupabase({ gameRow: FINISHED })
     expect(await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)).toEqual({ finished: true, error: null })
-    expect(recorded.roundUpdates).toBe(1)
-    expect(recorded.roundBounds).toEqual([])
+    expect(recorded.roundUpdates).toBe(0)
     expect(revealFinishedTtlRounds).toHaveBeenCalledTimes(1)
+    expect(revealFinishedTtlRounds).toHaveBeenCalledWith(supabase, 'G', FINISHED_AT)
   })
 
   it('wipes the per-feature data of the finished session too (Codewords chat)', async () => {

@@ -737,6 +737,8 @@ export async function removePlayerIfGameOpen(
   sessionChanged?: true
   /** The host handoff COMMITTED with the seat deletion (the same transaction): the caller must not settle it again. */
   handoffSettled?: true
+  /** The game itself no longer exists (the room was deleted after the caller read the seat): nothing was deleted, and nothing is left to follow up. */
+  gameMissing?: true
 }> {
   const { data, error } = await supabase.rpc('remove_player_if_game_open', {
     p_game_id: gameId,
@@ -769,6 +771,7 @@ export async function removePlayerIfGameOpen(
   }
   // The seat was renamed after the caller read its name: nothing was deleted; the leave can simply be repeated.
   if (status === 'seat_renamed') return { error: SEAT_RENAMED_MESSAGE, gameFinished: false, seatRenamed: true }
+  if (status === 'game_missing') return { error: null, gameFinished: false, gameMissing: true }
   if (status === 'session_changed') return { error: null, gameFinished: false, sessionChanged: true }
   if (status === 'host_changed') return { error: null, gameFinished: false, hostChanged: true }
   // A host leave whose generation is not the one the finished game belongs to (a Play Again opened and finished another since): the
@@ -814,6 +817,8 @@ export async function removeCodewordsPlayer(
   /** The seat became the host's after the caller read the game: nothing was removed. */
   hostChanged?: true
   handoffSettled?: true
+  /** The game no longer exists: the seat went with it, so there is no team to reconcile. */
+  gameMissing?: true
 }> {
   return removePlayerIfGameOpen(supabase, gameId, playerId, undefined, hostLeave)
 }

@@ -231,3 +231,26 @@ describe('two truths reveal', () => {
     expect(res.code).not.toBe('reveal_pending')
   })
 })
+
+describe('revealFinishedTtlRounds — fenced to one finish', () => {
+  function recordingSupabase() {
+    const eqs: Array<[string, unknown]> = []
+    const chain: Record<string, unknown> = {}
+    chain.select = () => chain
+    chain.eq = (col: string, v: unknown) => (eqs.push([col, v]), chain)
+    chain.then = (resolve: (v: unknown) => void) => resolve({ data: [], error: null })
+    return { supabase: { from: () => chain } as never, eqs }
+  }
+
+  it("reads only the rounds that ended at the finish instant when given one (a replay's rounds end at another instant)", async () => {
+    const { supabase, eqs } = recordingSupabase()
+    await revealFinishedTtlRounds(supabase, 'ABCD', '2026-12-04T10:00:00.123456+00:00')
+    expect(eqs).toContainEqual(['ended_at', '2026-12-04T10:00:00.123456+00:00'])
+  })
+
+  it('stays unfenced without one (the admin kill-switch closes the rounds itself)', async () => {
+    const { supabase, eqs } = recordingSupabase()
+    await revealFinishedTtlRounds(supabase, 'ABCD')
+    expect(eqs.map(([c]) => c)).not.toContain('ended_at')
+  })
+})

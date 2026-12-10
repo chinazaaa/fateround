@@ -1839,8 +1839,9 @@ export function leaveGame(gameCode: string, playerId: string, resumeToken: strin
 
 /** Host removes another player. Authorized by the host token (works mid-game). */
 export function removePlayerAsHost(gameCode: string, playerId: string, hostToken: string) {
-  // `teamRepair: 'pending'`: a Codewords kick whose team could not be rebalanced yet (the removal stands; the next board load repairs it).
-  return jsonRequest<{ success: boolean; teamRepair?: 'pending' }>('/api/players', 'DELETE', {
+  // `teamRepair`: a Codewords kick whose team could not be checked (the removal stands). 'pending': a board load checks it (and repairs it
+  // if needed); 'lobby': a waiting lobby has no board, so the host reviews the team assignments instead.
+  return jsonRequest<{ success: boolean; teamRepair?: 'pending' | 'lobby' }>('/api/players', 'DELETE', {
     gameCode: gameCode.toUpperCase(),
     playerId,
     hostToken,
