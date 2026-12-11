@@ -2106,11 +2106,13 @@ function codewordsTeamRepairHint(gameStatus: string | null | undefined): 'pendin
 /**
  * The guidance for a departure that is already confirmed, chosen from the room's CURRENT status: a Play Again can have returned the
  * room to its lobby (no board left to reload) between the request's first read and the departure. A status that cannot be read gets
- * the neutral `'unknown'` wording (the departure is never undone or failed over it).
+ * the neutral `'unknown'` wording (the departure is never undone or failed over it); a room that no longer exists gets none.
  */
 async function currentTeamRepairHint(gameId: string): Promise<'pending' | 'lobby' | 'unknown' | null> {
   const { data, error } = await getSupabaseAdmin().from('games').select('status').eq('id', gameId).maybeSingle()
-  if (error || !data) return 'unknown'
+  if (error) return 'unknown'
+  // A successful read that finds no row: the room was deleted, so there is no team to check or review (no guidance at all).
+  if (!data) return null
   return codewordsTeamRepairHint((data as { status?: string }).status)
 }
 
@@ -2272,9 +2274,10 @@ async function settleHostLeave(
     // Start), or one of the SAME generation seen again after a lost response, is this leave's own.
     const foreign = !outcome.finished_now && (outcome.replayed ?? outcome.session_changed)
     // The finish THIS call committed owes the bookkeeping every finish owes (room points, round facts, tournament work),
-    // exactly as `markGameFinished` would have run it. So does a host-ended finish of this generation that the seat DELETE itself
-    // committed (the delete trigger ends a room whose host seat goes with nobody else eligible, in the same transaction): this
-    // call only observes it, and it is the only one left to run it. The bookkeeping is idempotent (see runFinishSideEffects), so a
+    // exactly as `markGameFinished` would have run it. So does a host-ended finish of this generation that the settlement only
+    // OBSERVES: one the guarded removal committed in place of deleting the host seat (it finishes the room and keeps the seat when
+    // nobody else is eligible). The seat-delete TRIGGER never finishes a room (it only nominates a successor), so no finish comes
+    // from it; settlement never commits one either. This call is the only one left to run the bookkeeping of the observed finish. The bookkeeping is idempotent (see runFinishSideEffects), so a
     // finish whose own request already ran it loses nothing. The session-bound cleanup is idempotent and runs for whoever
     // finished it.
     if (!foreign && (outcome.finished_now || outcome.result_reason === 'host_ended') && outcome.finished_at)
@@ -2917,7 +2920,13 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
   // Word Rush keeps its own leave exactly as on dev (its durable leave is a later slice, H3a): the roster / letter-setter sync runs BEFORE
   // the seat delete, so a pending round scoring is resumed while the leaver's answers still exist, then a plain (unguarded) delete, and
   // the roster is restored when the seat is KNOWN to remain (a seat that stays unreadable after every read-back is NOT restored and the answer says
-  // the outcome is unconfirmed; no late compensation: it would have to be bound to the exact turn state and could still strand a round). Accepted limits, all as on dev: the seat delete has no finished-game or
+  // the outcome is unconfirmed; no late compensation: it would have to be bound to the exact turn state and could still strand a round).
+  // ACCEPTED LIMIT (H3a, durable Word Rush leave), stated plainly: roster sync committed, seat delete rejected, every read-back of the seat
+  // unreadable, and the DELETE wrapper's later read then finds the seat present (host leave only; it settles the handoff), so the seat stays
+  // seated but absent from the roster. A repeat leave does not heal it (the sync has nothing to roll back for an absent player) until its
+  // delete commits. Restoring there would be a second, late, conditional write that must match the session AND the turn the sync saw; that
+  // machinery is what H3a replaces with one transaction, and it is not reintroduced here (a mis-bound restore could strand a round, which
+  // is worse than this triple-fault window). Accepted limits, all as on dev: the seat delete has no finished-game or
   // generation guard, so a stale leave can still rewrite a replayed session's roster and a finish that lands in between can lose the seat.
   let wordRushRollback: { roster: string[]; prompt_setter_player_id: string | null } | undefined
   if (isWordRushGame(gameType)) {

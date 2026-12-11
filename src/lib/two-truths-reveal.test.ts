@@ -251,6 +251,12 @@ describe('revealFinishedTtlRounds — fenced to one finish', () => {
         filters.push((r) => r[c] != null && Date.parse(r[c] as string) <= Date.parse(v)),
         api
       )
+      api.or = (expr: string) => {
+        // 'col.lte.value,col.lte.value'
+        const parts = expr.split(',').map((e) => e.split('.lte.') as [string, string])
+        filters.push((r) => parts.some(([c, v]) => r[c] != null && Date.parse(r[c] as string) <= Date.parse(v)))
+        return api
+      }
       api.maybeSingle = () => Promise.resolve({ data: table === 'ttl_round_lies' ? lie : null, error: null })
       api.update = () => {
         const uf: Array<(r: Record<string, unknown>) => boolean> = []
@@ -268,12 +274,24 @@ describe('revealFinishedTtlRounds — fenced to one finish', () => {
     return { supabase: { from } as never, updated }
   }
 
-  const round = (id: string, ended_at: string) => ({
+  const round = (id: string, started_at: string, ended_at: string = started_at) => ({
     id,
     game_id: 'ABCD',
     status: 'finished',
+    started_at,
     ended_at,
     ttl_metadata: { statements: ['a', 'b', 'c'], lie_index: 1, guesses: [] },
+  })
+
+  it("repairs a round a concurrent administrator end closed AFTER the finish's timestamp (started before it) and never touches a replay's round", async () => {
+    const LATE = '2026-12-04T10:00:00.500000+00:00' // administrator's application-clock end, later than F
+    const rows = [
+      { ...round('admin-closed', E, LATE), ttl_metadata: { statements: ['a', 'b', 'c'] } },
+      { ...round('replay', G), ttl_metadata: { statements: ['a', 'b', 'c'] } },
+    ]
+    const { supabase, updated } = roundsSupabase(rows)
+    await expect(revealFinishedTtlRounds(supabase, 'ABCD', F)).resolves.toBe(true)
+    expect(updated).toEqual(['admin-closed'])
   })
 
   it("repairs an earlier-ended round of the session (an upper bound, not an equality) and never touches a replay's round", async () => {

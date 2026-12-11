@@ -312,6 +312,12 @@ function builder(table: string) {
     is: (k: string, v: unknown) => (filters.push((r) => (r[k] ?? null) === v), api),
     // Only the `col.is.null,col.eq.X` shape the route uses.
     or: (expr: string) => {
+      // ...and the `col.lte.<instant>,col.lte.<instant>` shape of the Two Truths reveal fence (an instant has dots of its own).
+      if (expr.includes('.lte.')) {
+        const bounds = expr.split(',').map((a) => a.split('.lte.') as [string, string])
+        filters.push((r) => bounds.some(([k, v]) => r[k] != null && instantMicros(r[k] as string) <= instantMicros(v)))
+        return api
+      }
       const alts = expr.split(',').map((a) => a.split('.'))
       filters.push((r) => alts.some(([k, op, v]) => (op === 'is' ? (r[k] ?? null) === null : r[k] === v)))
       return api
@@ -3398,6 +3404,25 @@ describe('DELETE /api/players: review 6278809218 (marker, final seat read, curre
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ success: true, left: true })
     expect(tables.players.map((p) => p.id)).not.toContain(OTHER_PID)
+  })
+
+  it('a room deleted after the kick committed (successful status read, no row) gets no repair guidance at all', async () => {
+    setup('codewords', { host_token: KICK_HOST_TOKEN })
+    tables.codewords_player_roles.push({ game_id: 'ABCD', player_id: OTHER_PID, team: 'blue' })
+    failRolesRead = true
+    afterPlayerDelete = () => {
+      tables.games.splice(0, tables.games.length)
+    }
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await kick(OTHER_PID)
+      expect(res.status).toBe(200)
+      const body = (await res.json()) as Record<string, unknown>
+      expect(body.teamRepair).toBeUndefined()
+      expect(body.success).toBe(true)
+    } finally {
+      log.mockRestore()
+    }
   })
 
   it('a room state that cannot be read gets neutral guidance and the confirmed departure stands', async () => {

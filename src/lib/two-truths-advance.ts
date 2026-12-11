@@ -210,16 +210,17 @@ export async function revealFinishedTtlRounds(
   supabase: SupabaseClient,
   gameId: string,
   /**
-   * Only reveal rounds that ended at or before this instant (a finish that closed its rounds in its own database statement stamps
-   * them with its `finished_at`). Play Again reuses the game id, so a reveal that straddles a replay must not touch the replay's
-   * rounds, which end AFTER the finish. A round an earlier administrator end closed (whose reveal failed, leaving the game active)
-   * ended before the finish and is still the session's to repair, so this is an upper bound, not an equality: revealing is
-   * idempotent and only fills in what a finished round is missing.
+   * Only reveal rounds of the session this instant (the finish's `finished_at`) ended: a round that ENDED at or before it (what a
+   * finish that closed its rounds in its own statement stamps, and an earlier administrator end's round) or STARTED at or before it
+   * (a round a concurrent administrator end closed with its application-clock `ended_at`, which can be later than the finish's; its
+   * reveal failure left the game active when the host's finish committed, so the round is still the session's to repair). Play Again
+   * reuses the game id, and a replay's rounds both start and end AFTER the finish, so neither bound reaches them. Upper bounds, not
+   * equalities: revealing is idempotent and only fills in what a finished round is missing.
    */
-  onlyEndedAtOrBefore?: string
+  onlyAtOrBefore?: string
 ): Promise<boolean> {
   let roundsQuery = supabase.from('rounds').select('id, ttl_metadata').eq('game_id', gameId).eq('status', 'finished')
-  if (onlyEndedAtOrBefore) roundsQuery = roundsQuery.lte('ended_at', onlyEndedAtOrBefore)
+  if (onlyAtOrBefore) roundsQuery = roundsQuery.or(`ended_at.lte.${onlyAtOrBefore},started_at.lte.${onlyAtOrBefore}`)
   const { data: rounds, error: roundsError } = await roundsQuery
 
   // A failed select yields no rows, which is indistinguishable from "nothing to reveal" once it

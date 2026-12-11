@@ -689,4 +689,46 @@ describe('the rollback of a late join whose role / team assignment failed', () =
     expect((ROUTE.match(/await rollbackLateJoinSeat\(/g) ?? []).length).toBeGreaterThanOrEqual(4)
     expect(ROUTE).toMatch(/async function rollbackLateJoinSeat[\s\S]{0,300}removePlayerIfGameOpen\(/)
   })
+
+  it('no function that rolls a late join back deletes a seat directly, by any spelling (an aliased query builder included)', () => {
+    // The guarded-call checks above are textual; this one reads the syntax: a `const seats = admin.from('players')` added before the
+    // rollback call and deleted through `seats.delete()` would still pass them, yet run the games-row-last lock order they exist to prevent.
+    const file = ts.createSourceFile('route.ts', ROUTE, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+    const enclosing = (n: ts.Node): ts.Node | undefined => {
+      for (let p: ts.Node | undefined = n.parent; p; p = p.parent)
+        if (
+          (ts.isFunctionDeclaration(p) ||
+            ts.isArrowFunction(p) ||
+            ts.isFunctionExpression(p) ||
+            ts.isMethodDeclaration(p)) &&
+          p.body
+        )
+          return p
+      return undefined
+    }
+    const rollbackCallers = new Set<ts.Node>()
+    const directDeletes: ts.CallExpression[] = []
+    const visit = (n: ts.Node) => {
+      if (ts.isCallExpression(n)) {
+        if (ts.isIdentifier(n.expression) && n.expression.text === 'rollbackLateJoinSeat') {
+          const fn = enclosing(n)
+          if (fn) rollbackCallers.add(fn)
+        }
+        if (isDirectPlayersDelete(n)) directDeletes.push(n)
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(file)
+    expect(rollbackCallers.size).toBeGreaterThan(0)
+    // (The join handler's LIFO eviction of a bot seat to make room is a deliberate direct delete of ANOTHER seat, not a rollback.)
+    const isBotEviction = (d: ts.Node) => {
+      let st: ts.Node = d
+      while (st.parent && !ts.isExpressionStatement(st)) st = st.parent
+      return st.getText(file).includes('newestBot')
+    }
+    const offending = directDeletes.filter(
+      (d) => !isBotEviction(d) && [...rollbackCallers].some((fn) => d.pos >= fn.pos && d.end <= fn.end)
+    )
+    expect(offending.map((d) => file.getLineAndCharacterOfPosition(d.getStart(file)).line + 1)).toEqual([])
+  })
 })

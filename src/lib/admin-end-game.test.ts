@@ -47,6 +47,7 @@ function mockSupabase(
         chain.eq = () => chain
         chain.is = () => chain
         chain.lte = (col: string, v: string) => (recorded.roundBounds.push([col, v]), chain)
+        chain.or = () => chain
         // Awaitable at any point in the chain — the rounds update ends on `.eq`, the
         // result_reason update ends on `.is`.
         chain.then = (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>

@@ -298,6 +298,7 @@ export async function markGameFinished(
     roundGuard,
     onlySessionStartedAt,
     trackBookkeeping = false,
+    resultReason,
   }: {
     onlyIfActive?: boolean
     roundGuard?: RoundGuard
@@ -307,6 +308,9 @@ export async function markGameFinished(
     // still null.
     onlySessionStartedAt?: string | null
     trackBookkeeping?: boolean
+    // Written by the finishing UPDATE itself (plain-update path): a reason stamped afterwards leaves a window in which the
+    // finished room reads as an ordinary finish (the host-ended join refusal keys on it).
+    resultReason?: string
   } = {}
 ) {
   let result: { data?: unknown; error: { message: string } | null }
@@ -326,6 +330,7 @@ export async function markGameFinished(
       .update({
         status: 'finished',
         finished_at: finishedAt,
+        ...(resultReason ? { result_reason: resultReason } : {}),
         ...(trackBookkeeping ? { finish_bookkeeping: { finished_at: finishedAt, attempts: 0 } } : {}),
       })
       .eq('id', gameId)

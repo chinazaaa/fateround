@@ -69,6 +69,8 @@ export function HostLobbyScreen({ gameCode, hostToken }: Props) {
   const [replaying, setReplaying] = useState(false)
   const [ending, setEnding] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // A removal's team-repair advisory (the removal stood): kept apart from `error` so it never replaces a failed Start's reason.
+  const [notice, setNotice] = useState<string | null>(null)
   const [shareOpen, setShareOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   // Codewords "goes first" preference — ephemeral (sent to the start route, like
@@ -206,13 +208,14 @@ export function HostLobbyScreen({ gameCode, hostToken }: Props) {
           onPress: () => {
             setRemovingId(player.id)
             setError(null)
+            setNotice(null)
             void removePlayerAsHost(gameCode, player.id, hostToken)
               .then(async (res) => {
                 await load()
                 // The removal stands, but a Codewords kick whose team could not be checked says so ('lobby': a waiting lobby has no
                 // board to reload, so the host reviews the team assignments).
-                const notice = teamRepairNotice(res?.teamRepair)
-                if (notice) setError(notice)
+                const advisory = teamRepairNotice(res?.teamRepair)
+                if (advisory) setNotice(advisory)
               })
               .catch((e) => setError(e instanceof Error ? e.message : 'Could not remove player'))
               .finally(() => setRemovingId(null))
@@ -589,6 +592,7 @@ export function HostLobbyScreen({ gameCode, hostToken }: Props) {
             Start is visible immediately (it used to render at the bottom of the
             scroll, out of view). */}
           {error ? <Text style={styles.error}>{error}</Text> : null}
+          {notice ? <Text style={styles.notice}>{notice}</Text> : null}
           {finished ? (
             <Pressable
               style={[styles.startButton, replaying && styles.startButtonDisabled]}
@@ -801,6 +805,7 @@ const makeStyles = (theme: Theme) =>
       textAlign: 'center',
     },
     error: { color: theme.error, fontSize: theme.type.label.size, textAlign: 'center' },
+    notice: { color: theme.textMuted, fontSize: theme.type.label.size, textAlign: 'center' },
     footer: { padding: 24, borderTopColor: theme.surfaceHover, borderTopWidth: 1, gap: 10 },
     endButton: { paddingVertical: 12, alignItems: 'center' },
     endButtonText: { color: theme.error, fontSize: theme.type.body.size, fontWeight: '700' },

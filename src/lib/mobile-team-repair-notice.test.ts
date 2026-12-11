@@ -14,6 +14,9 @@ describe('mobile host kick: team-repair notice', () => {
   it('the lobby kick handler surfaces the notice instead of discarding the API result', () => {
     const src = readFileSync(join(process.cwd(), 'apps/mobile/components/HostLobbyScreen.tsx'), 'utf8')
     expect(src).toMatch(/teamRepairNotice\(res\?\.teamRepair\)/)
-    expect(src).toMatch(/if \(notice\) setError\(notice\)/)
+    // ...in its own notice state: setError would replace a failed Start's reason pinned in the footer.
+    expect(src).toMatch(/if \(advisory\) setNotice\(advisory\)/)
+    expect(src).not.toMatch(/setError\(advisory\)|setError\(notice\)/)
+    expect(src).toMatch(/\{notice \? <Text style=\{styles\.notice\}>/)
   })
 })
