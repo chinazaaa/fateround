@@ -1,7 +1,13 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { internalErrorMessage } from '@/lib/api-errors'
+import {
+  DB_UPDATING_MESSAGE,
+  INTERNAL_ERROR_MESSAGE,
+  internalErrorMessage,
+  isMissingDbFunction,
+} from '@/lib/api-errors'
 import { clearSessionTables } from './session-clear'
 import { markGameFinished } from '@/lib/game-finish'
+import { callFinishRpc, roundPayload, type FinishResult, type FinishRound } from '@/lib/finish-session'
 import { secondsUntilDeadline } from '@/lib/round-timing'
 import type { Game, UnoCard, UnoCardColor, UnoColor, UnoPlayerHand, UnoSession } from '@/types'
 import { UNO_DEFAULT_MAX_PLAYERS, UNO_MAX_PLAYERS, UNO_MIN_PLAYERS } from '@/lib/player-limits'
@@ -136,6 +142,14 @@ export function parseUnoMode(raw: unknown): UnoMode {
   return raw === 'no_mercy' ? 'no_mercy' : 'classic'
 }
 
+/**
+ * The EFFECTIVE Team-Up rule of a game row: No Mercy disables Team-Up (a lobby can still store `uno_team_mode`), so the
+ * stored flag only counts in Classic. The finish, the standings, the trophy winners and the hand redaction all read it here.
+ */
+export function unoTeamModeEnabled(game: { uno_team_mode?: unknown; uno_mode?: unknown } | null | undefined): boolean {
+  return game?.uno_team_mode === true && parseUnoMode(game?.uno_mode) !== 'no_mercy'
+}
+
 export function parseUnoNoMercyWin(raw: unknown): UnoNoMercyWin {
   return raw === 'last_standing' ? 'last_standing' : 'first_out'
 }
@@ -173,7 +187,7 @@ export function parseUnoRules(
     // Multi-Play is allowed in High Stakes too — same host-picked mode as Classic. The
     // earlier "forced off in HS" branch has been dropped per spec update.
     multiPlay: parseMultiPlayMode(game?.uno_multi_play_mode),
-    teamMode: noMercy ? false : game?.uno_team_mode === true,
+    teamMode: unoTeamModeEnabled(game),
     // Jump-In is OFF in High Stakes. The extra chaos + out-of-turn plays don't compose
     // with the +6/+10 draws and knockouts — it made the mode unplayable in testing.
     jumpIn: noMercy ? false : game?.uno_jump_in === true,
@@ -525,6 +539,17 @@ export function isUnoPlayerOut(handCount: number, spectator?: boolean | null): b
  * -1 reversed), skipping players who are out of cards or knocked out by the
  * High Stakes 25-card limit.
  */
+/**
+ * Seats out of the rotation by id: knocked out (High Stakes / Mercy) OR departed. A Team-Up leaver publishes the departure marker
+ * before the hand row is deleted, so a seat in left_player_ids is out even while its hand is still visible (apply_uno_move refuses
+ * a turn on a departed seat). The turn traversal and the active-player count must both use this one set.
+ */
+function unoOutOfRotationIds(session: UnoSession): Set<string> {
+  const out = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
+  for (const id of unoLeftPlayerIds(session)) out.add(id)
+  return out
+}
+
 export function unoNextTurnIndex(
   session: UnoSession,
   hands: UnoPlayerHand[],
@@ -536,7 +561,7 @@ export function unoNextTurnIndex(
   const len = order.length
   if (len === 0) return 0
   const dir = direction < 0 ? -1 : 1
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
+  const eliminated = unoOutOfRotationIds(session)
 
   let idx = fromIndex
   for (let s = 0; s < steps; s += 1) {
@@ -554,8 +579,9 @@ export function unoNextTurnIndex(
   return idx
 }
 
-function activePlayerCount(session: UnoSession, hands: UnoPlayerHand[]): number {
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
+/** Seats still in the rotation with cards: departed (even before their hand row is deleted) and knocked-out seats do not count. */
+export function activePlayerCount(session: UnoSession, hands: UnoPlayerHand[]): number {
+  const eliminated = unoOutOfRotationIds(session)
   return (session.turn_order ?? []).filter((id) => !eliminated.has(id) && unoHandCount(hands, id) > 0).length
 }
 
@@ -603,6 +629,9 @@ type UnoRankableHand = { player_id: string; cards: UnoCard[] | null }
  * `eliminatedPlayerIds` (No Mercy Mercy knockouts) are ALWAYS sorted after every live
  * player — a knocked-out seat can't win a timed game just because their hand summed to a
  * low value. Within the eliminated group they still sort by hand-sum for a stable order.
+ *
+ * Team-Up: the winning team is the one whose member emptied a hand first, else the team of the winner the round published
+ * (`publishedWinnerId`), else the lower combined hand total.
  */
 export function unoPlacementOrder(
   hands: UnoRankableHand[],
@@ -610,7 +639,9 @@ export function unoPlacementOrder(
   finishOrder: string[],
   teamMode = false,
   leftPlayerIds: string[] = [],
-  eliminatedPlayerIds: string[] = []
+  eliminatedPlayerIds: string[] = [],
+  /** the winner the finished round PUBLISHED (a forfeit finish names one without a `finish_order` entry) */
+  publishedWinnerId: string | null = null
 ): string[] {
   const activeIds = new Set(turnOrder ?? [])
   const finished = (finishOrder ?? []).filter((id) => activeIds.has(id))
@@ -628,6 +659,9 @@ export function unoPlacementOrder(
     const teamActive = (parity: number) => order.filter((id, i) => i % 2 === parity && !leftSet.has(id))
     let winTeam: number
     if (finished.length > 0) winTeam = order.indexOf(finished[0]!) % 2
+    // a finish that named its winner without a finish_order entry (a forfeit: the other team wins) is not re-decided by hand totals
+    else if (publishedWinnerId && order.includes(publishedWinnerId)) winTeam = order.indexOf(publishedWinnerId) % 2
+    // a finish that named its winner without a finish_order entry (a forfeit: the other team wins) is not re-decided by hand totals
     else if (teamActive(0).length === 0) winTeam = 1
     else if (teamActive(1).length === 0) winTeam = 0
     else {
@@ -655,8 +689,18 @@ export function unoPlacementOrder(
   // finalisation) and ELIMINATED seats (Mercy knockouts) so eliminated players always
   // sort behind every live player regardless of their hand-sum. Within each subgroup
   // the sort is identical: lowest hand-sum, then fewest cards, then id for stability.
+  // Individual placement honours the published winner too when nobody went out (finish_order empty): a forfeit / leave finish names a
+  // winner who still holds cards, and the hero must not name a seat the standings rank behind another.
+  const publishedFirst =
+    finished.length === 0 &&
+    publishedWinnerId &&
+    activeIds.has(publishedWinnerId) &&
+    !eliminatedSet.has(publishedWinnerId) &&
+    hands.some((h) => h.player_id === publishedWinnerId)
+      ? [publishedWinnerId]
+      : []
   const stillHolding = hands
-    .filter((h) => activeIds.has(h.player_id) && !finishedSet.has(h.player_id))
+    .filter((h) => activeIds.has(h.player_id) && !finishedSet.has(h.player_id) && !publishedFirst.includes(h.player_id))
     .map((h) => {
       const cards = (h.cards as UnoCard[]) ?? []
       return {
@@ -673,7 +717,7 @@ export function unoPlacementOrder(
     })
   const live = stillHolding.filter((r) => !r.eliminated).map((r) => r.playerId)
   const eliminated = stillHolding.filter((r) => r.eliminated).map((r) => r.playerId)
-  return [...finished, ...live, ...eliminated]
+  return [...finished, ...publishedFirst, ...live, ...eliminated]
 }
 
 export function buildUnoStandings(
@@ -683,22 +727,30 @@ export function buildUnoStandings(
   finishOrder: string[] = [],
   teamMode = false,
   leftPlayerIds: string[] = [],
-  eliminatedPlayerIds: string[] = []
+  eliminatedPlayerIds: string[] = [],
+  /** the winner the finished round PUBLISHED (a forfeit finish names one without a `finish_order` entry) */
+  publishedWinnerId: string | null = null
 ): UnoStanding[] {
   const activeIds = new Set(turnOrder ?? [])
   const byId = new Map(hands.filter((h) => activeIds.has(h.player_id)).map((h) => [h.player_id, h]))
-  return unoPlacementOrder(hands, turnOrder, finishOrder, teamMode, leftPlayerIds, eliminatedPlayerIds).map(
-    (playerId, index) => {
-      const cards = (byId.get(playerId)?.cards as UnoCard[]) ?? []
-      return {
-        playerId,
-        name: players.find((p) => p.id === playerId)?.name ?? 'Player',
-        cardCount: cards.length,
-        handSum: unoHandSum(cards),
-        rank: index + 1,
-      }
+  return unoPlacementOrder(
+    hands,
+    turnOrder,
+    finishOrder,
+    teamMode,
+    leftPlayerIds,
+    eliminatedPlayerIds,
+    publishedWinnerId
+  ).map((playerId, index) => {
+    const cards = (byId.get(playerId)?.cards as UnoCard[]) ?? []
+    return {
+      playerId,
+      name: players.find((p) => p.id === playerId)?.name ?? 'Player',
+      cardCount: cards.length,
+      handSum: unoHandSum(cards),
+      rank: index + 1,
     }
-  )
+  })
 }
 
 export function unoGameSessionExpired(
@@ -750,7 +802,7 @@ export async function initializeUnoGame(
   const mode = parseUnoMode(gameRow?.uno_mode)
   const noMercy = mode === 'no_mercy'
   // No Mercy disables Team-Up (Mercy elimination replaces team-based winning).
-  const teamMode = !noMercy && gameRow?.uno_team_mode === true
+  const teamMode = unoTeamModeEnabled(gameRow)
 
   if (teamMode && playerIds.length !== UNO_TEAM_PLAYERS) {
     return { error: `Team-Up needs exactly ${UNO_TEAM_PLAYERS} players (2 teams of 2)` }
@@ -840,6 +892,8 @@ async function loadGameState(
   supabase: SupabaseClient,
   gameId: string
 ): Promise<{
+  /** Set when a state read FAILED (as opposed to succeeding with no row): callers answer 500, never rank from an empty read. */
+  error?: string
   session: UnoSession | null
   hands: UnoPlayerHand[]
   timerSeconds: number
@@ -848,8 +902,12 @@ async function loadGameState(
   rules: UnoRules
   playerNames: Map<string, string>
 }> {
-  const [sessionRes, handsRes, gameRes, playersRes] = await Promise.all([
-    supabase.from('uno_sessions').select('*').eq('game_id', gameId).maybeSingle(),
+  // The session is read BEFORE the hands (not in parallel): every finish claims the session version it read, so a hand read
+  // that happens after the session read can only be as new as, or newer than, that version. A draw that commits in between
+  // moves the version and the claim is lost; the opposite order (hands first) could pair pre-draw hands with a post-draw
+  // version and let an expiry rank stale hands under a claim that still wins.
+  const sessionRes = await supabase.from('uno_sessions').select('*').eq('game_id', gameId).maybeSingle()
+  const [handsRes, gameRes, playersRes] = await Promise.all([
     supabase.from('uno_player_hands').select('*').eq('game_id', gameId).order('player_order'),
     supabase
       .from('games')
@@ -864,7 +922,9 @@ async function loadGameState(
   const playerNames = new Map<string, string>()
   for (const p of playersRes.data ?? []) playerNames.set(p.id, p.name)
 
+  const readError = sessionRes.error ?? handsRes.error ?? gameRes.error ?? playersRes.error
   return {
+    error: readError ? internalErrorMessage('uno', readError) : undefined,
     session: sessionRes.data as UnoSession | null,
     hands: (handsRes.data as UnoPlayerHand[]) ?? [],
     timerSeconds: gameRes.data?.timer_seconds ?? 0,
@@ -953,6 +1013,22 @@ function settleMissedUno(
 }
 
 // ── Finish helpers ────────────────────────────────────────────────────────────
+/** One hand row's changes in a finish: the cards, the folded stats, or both. */
+type UnoHandWrite = {
+  player_id: string
+  cards?: UnoCard[]
+  stats?: Record<string, number>
+  /** A stats-only credit that commits only with its move: apply_uno_move answers `lost` when the row is gone (a Wild colour choice). */
+  required?: boolean
+}
+
+/** Merge several writes for the same player (cards from one place, stats from another) into one entry. */
+function mergeHandWrites(writes: UnoHandWrite[]): UnoHandWrite[] {
+  const byPlayer = new Map<string, UnoHandWrite>()
+  for (const w of writes) byPlayer.set(w.player_id, { ...byPlayer.get(w.player_id), ...w })
+  return [...byPlayer.values()]
+}
+
 async function finishByLowestHand(
   supabase: SupabaseClient,
   gameId: string,
@@ -960,8 +1036,16 @@ async function finishByLowestHand(
   hands: UnoPlayerHand[],
   playerNames: Map<string, string>,
   reasonPrefix: string,
-  teamMode = false
-): Promise<boolean> {
+  teamMode = false,
+  // Writes that belong to this finish. Nothing is written before the finish claim wins: `patch` rides in the
+  // claiming session UPDATE itself, and `handWrites` (the hands `hands` already reflects, e.g. a partial
+  // penalty draw) are written only AFTER the claim, so a lost or failed claim leaves hands and piles untouched.
+  extra?: {
+    patch?: Partial<UnoSession>
+    handWrites?: { playerId: string; cards: UnoCard[] }[]
+    round?: FinishRound
+  }
+): Promise<FinishResult> {
   const finishOrder = session.finish_order ?? []
   const leftIds = unoLeftPlayerIds(session)
   // No Mercy: knocked-out seats must never rank as the winner on a timed finish. Pass
@@ -969,11 +1053,15 @@ async function finishByLowestHand(
   // live seat regardless of hand-sum.
   const eliminatedIds = (session.eliminated_player_ids as string[] | null) ?? []
   const placement = unoPlacementOrder(hands, session.turn_order ?? [], finishOrder, teamMode, leftIds, eliminatedIds)
-  const winnerId = placement[0] ?? null
+  // A knocked-out seat never wins: when no seat is left standing the round has NO winner, and no series points go to an
+  // eliminated seat.
+  const winnerId = placement[0] && !eliminatedIds.includes(placement[0]) ? placement[0] : null
   const winnerName = winnerId ? playerName(playerNames, winnerId) : 'Nobody'
 
   let statusMessage: string
-  if (teamMode && winnerId) {
+  if (!winnerId) {
+    statusMessage = `${reasonPrefix} everyone knocked out — no winner.`
+  } else if (teamMode) {
     // The winner + their teammate share the round — unless the teammate left mid-round.
     const mate = unoTeammateId(session.turn_order ?? [], winnerId)
     const mateName = mate && !leftIds.includes(mate) ? playerName(playerNames, mate) : null
@@ -981,33 +1069,81 @@ async function finishByLowestHand(
       ? `${reasonPrefix} ${winnerName} & ${mateName} win!`
       : `${reasonPrefix} ${winnerName} wins!`
   } else {
-    let detail = 'lowest hand total'
-    if (winnerId && finishOrder.includes(winnerId)) {
-      detail = 'emptied their hand first'
-    } else if (winnerId) {
-      const winnerHand = hands.find((h) => h.player_id === winnerId)
-      detail = `lowest hand total (${unoHandSum((winnerHand?.cards as UnoCard[]) ?? [])})`
-    }
+    const winnerHand = hands.find((h) => h.player_id === winnerId)
+    const detail = finishOrder.includes(winnerId)
+      ? 'emptied their hand first'
+      : `lowest hand total (${unoHandSum((winnerHand?.cards as UnoCard[]) ?? [])})`
     statusMessage = `${reasonPrefix} ${winnerName} wins — ${detail}.`
   }
 
-  const { data } = await supabase
-    .from('uno_sessions')
-    .update({
-      phase: 'finished',
-      winner_player_id: winnerId,
-      status_message: statusMessage,
-      turn_deadline_at: null,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('game_id', gameId)
-    .eq('updated_at', session.updated_at)
-    .select('game_id')
+  // The ranking is decided here (in memory, on the post-draw hands the caller passes); the finish itself is ONE
+  // database transaction (see finish_uno_session): session + piles, final hands, series points, games flip.
+  return finishUnoRound(supabase, gameId, session, {
+    patch: { ...extra?.patch, winner_player_id: winnerId, status_message: statusMessage },
+    hands: (extra?.handWrites ?? []).map((w) => ({ player_id: w.playerId, cards: w.cards })),
+    award: { winnerId, hands, eliminatedCount: eliminatedIds.length },
+    round: extra?.round,
+  })
+}
 
-  if ((data?.length ?? 0) === 0) return false
-  if (winnerId) await awardSeriesPoints(supabase, gameId, winnerId, hands)
-  await markGameFinished(supabase, gameId)
-  return true
+/** Everything one finish writes, applied by `finish_uno_session` in a single transaction (or not at all). */
+type UnoFinish = {
+  /** Session columns to set (the function forces phase = finished and clears the deadline). */
+  patch: Record<string, unknown>
+  /** Final hand rows / stats, by player. */
+  hands?: UnoHandWrite[]
+  /**
+   * The round's series award, decided HERE from the final seating (the session with `patch` applied, so the finish
+   * order includes the seat that just went out). The function adds it only while scoring is on and no series winner exists.
+   */
+  award?: { winnerId: string | null; hands: UnoPlayerHand[]; eliminatedCount: number }
+  spectatorIds?: string[]
+  /** The round an expiry was decided about; the function answers `lost` for another round. */
+  round?: FinishRound
+}
+
+type UnoFinishSeating = {
+  updated_at: string
+  turn_order?: string[] | null
+  left_player_ids?: string[] | null
+  finish_order?: string[] | null
+}
+
+async function finishUnoRound(
+  supabase: SupabaseClient,
+  gameId: string,
+  session: UnoFinishSeating,
+  o: UnoFinish
+): Promise<FinishResult> {
+  const { phase: _phase, updated_at: _updatedAt, turn_deadline_at: _deadline, ...patch } = o.patch
+  void _phase
+  void _updatedAt
+  void _deadline
+  return callFinishRpc(
+    supabase,
+    'finish_uno_session',
+    {
+      p_game_id: gameId,
+      p_expected_updated_at: session.updated_at,
+      p_session_patch: patch,
+      p_hand_writes: mergeHandWrites(o.hands ?? []),
+      p_series: o.award
+        ? seriesAward(o.award.winnerId, o.award.hands, o.award.eliminatedCount, { ...session, ...o.patch })
+        : null,
+      p_spectator_ids: o.spectatorIds?.length ? o.spectatorIds : null,
+      p_round: roundPayload(o.round),
+    },
+    'uno',
+    gameId
+  )
+}
+
+/** Action result for a finish that must end the request: error -> error, lost CAS -> skipped, landed -> success. */
+function finishOutcome(finished: FinishResult): { error?: string; skipped?: boolean; already?: boolean } {
+  if (finished.error) return { error: finished.error }
+  // `already`: another finisher committed first, the round is over (a timer request treats it as idle, not as a conflict)
+  if (finished.already) return { skipped: true, already: true }
+  return finished.won ? {} : { skipped: true }
 }
 
 async function finalizeIfGameExpired(
@@ -1019,10 +1155,37 @@ async function finalizeIfGameExpired(
   sessionStartedAt: string | null,
   gameDurationSeconds: number,
   teamMode = false
-): Promise<boolean> {
-  if (session.phase === 'finished') return false
-  if (!unoGameSessionExpired(sessionStartedAt, gameDurationSeconds)) return false
-  return finishByLowestHand(supabase, gameId, session, hands, playerNames, "Time's up!", teamMode)
+): Promise<FinishResult | null> {
+  if (session.phase === 'finished') return null
+  if (!unoGameSessionExpired(sessionStartedAt, gameDurationSeconds)) return null
+  // The expiry was decided from THIS round's start time: the finish applies only to that round.
+  return finishByLowestHand(supabase, gameId, session, hands, playerNames, "Time's up!", teamMode, {
+    // the round AND the limit the expiry was decided with: a host extension that does not change the round still makes it lost
+    round: { sessionStartedAt, gameDurationSeconds },
+  })
+}
+
+/**
+ * A delegated timer action acts only on the turn whose deadline the expiry observed: the session version it read (every
+ * turn change, move and deadline restart is a new version, and the claim of the action's own write compares the same
+ * version). A freshly loaded session with another version is a turn that is not due, so the action refuses without writing.
+ */
+function turnNoLongerDue(session: { updated_at: string }, observedVersion?: string): boolean {
+  return observedVersion !== undefined && session.updated_at !== observedVersion
+}
+
+/** Result of a delegated timer action that found the turn it was to expire already replaced. */
+const STALE_TURN_RESULT = { skipped: true, stale: true } as const
+
+/** The message of a manual action that found the round's timer expired and ended it. */
+const UNO_TIMES_UP_ERROR = "Time's up — the game has ended"
+
+/** Result for a move on a round whose timer expired: it was ended (error), lost the finish race (skipped) or just ended. */
+function expiredPlayResult(expired: FinishResult): { error?: string; skipped?: boolean; already?: boolean } {
+  if (expired.error) return { error: expired.error }
+  // `already`: another finisher committed first, the round is over (a timer request treats it as idle, not as a conflict)
+  if (expired.already) return { skipped: true, already: true }
+  return expired.won ? { error: UNO_TIMES_UP_ERROR } : { skipped: true }
 }
 
 /**
@@ -1057,7 +1220,7 @@ function playerOutPatch(
     }
   }
 
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
+  const eliminated = unoOutOfRotationIds(session)
   const remaining = (session.turn_order ?? []).filter(
     (id) => id !== playerId && !eliminated.has(id) && unoHandCount(hands, id) > 0
   )
@@ -1289,202 +1452,412 @@ function foldUnoEvent(prev: UnoRoundStats, key: string): UnoRoundStats {
   return stats
 }
 
-/** Write one player's folded accumulator. Separate from the hand write so the 0-rule rotation and
- *  cross-player challenge credits both reach the right row without disturbing card writes. */
-async function writeUnoStats(
-  supabase: SupabaseClient,
-  gameId: string,
-  playerId: string,
-  stats: UnoRoundStats
-): Promise<void> {
-  await supabase.from('uno_player_hands').update({ stats }).eq('game_id', gameId).eq('player_id', playerId)
+/** Everything a non-finishing move writes besides the session row: it commits WITH the session claim, or not at all. */
+type UnoMoveWrites = {
+  hands?: UnoHandWrite[]
+  spectatorIds?: string[]
+  /** A side effect that is not a turn change (the standalone UNO call) must not restart the turn timer. */
+  keepDeadline?: boolean
+  /**
+   * The stats-only write is best-effort (its failure must not undo the move): ONLY the standalone UNO call. Every other
+   * stats-only write (a Wild colour choice credits uno_color_changes) commits with its move or rolls it back, so the caller
+   * can retry it.
+   */
+  bestEffortStats?: boolean
 }
 
+/**
+ * The session claim of a move. EVERY non-finishing move goes through `apply_uno_move`, with or without `writes`: a session-only
+ * move (a pass, a Colour Roulette pick) keeps the version claim AND the active-game check (a game ended otherwise answers
+ * `lost`). With the move's hand / stats / spectator writes the claim and those writes are ONE database transaction: the new
+ * session version and the hands it describes become visible together, so a finish (an expiry, a host finish) or the next move
+ * can never act on a version whose hand writes are still pending, and a lost claim writes no hand at all.
+ */
 async function persistSession(
   supabase: SupabaseClient,
   gameId: string,
   patch: Partial<UnoSession>,
   timerSeconds: number,
-  expectedUpdatedAt: string
+  expectedUpdatedAt: string,
+  writes?: UnoMoveWrites
 ): Promise<{ won: boolean; error?: string }> {
-  const { data, error } = await supabase
-    .from('uno_sessions')
-    .update({
-      ...patch,
-      turn_deadline_at: patch.phase === 'finished' ? null : (patch.turn_deadline_at ?? unoTurnDeadline(timerSeconds)),
-      updated_at: new Date().toISOString(),
-    })
-    .eq('game_id', gameId)
-    .eq('updated_at', expectedUpdatedAt)
-    .select('game_id')
+  // The NEXT turn's deadline is stamped by the database under its locks, at the moment the move publishes
+  // (`p_restart_turn_timer`): a deadline computed here would already be partly spent after a wait for the games lock. A
+  // kept deadline (the UNO call) sends no restart. The function decides under the lock whether the room is timed (a timer
+  // changed after this request's read still applies; 0 stays null), so the caller's timer value is not consulted.
+  void timerSeconds
+  const { turn_deadline_at: _callerDeadline, ...sessionPatch } = patch
+  void _callerDeadline
+  const restartTurnTimer = !writes?.keepDeadline && patch.phase !== 'finished'
+  const { data, error } = await supabase.rpc('apply_uno_move', {
+    p_game_id: gameId,
+    p_expected_updated_at: expectedUpdatedAt,
+    p_session_patch: sessionPatch,
+    p_hand_writes: mergeHandWrites(writes?.hands ?? []),
+    p_spectator_ids: writes?.spectatorIds?.length ? writes.spectatorIds : null,
+    p_restart_turn_timer: restartTurnTimer,
+    p_best_effort_stats: writes?.bestEffortStats === true,
+  })
   // A database failure is not a lost race: reporting it as one would answer 200 for a write that never landed.
-  if (error) return { won: false, error: internalErrorMessage('uno', error) }
-  return { won: (data?.length ?? 0) > 0 }
+  if (error) {
+    // The image went live before migration 20261204000000: a retryable "updating" answer, not an internal error.
+    if (isMissingDbFunction(error, 'apply_uno_move')) {
+      internalErrorMessage('uno', `apply_uno_move is not installed yet: ${error.message}`)
+      return { won: false, error: DB_UPDATING_MESSAGE }
+    }
+    return { won: false, error: internalErrorMessage('uno', error) }
+  }
+  const outcome = data as { status?: string; reason?: string } | null
+  if (outcome?.status === 'applied') return { won: true }
+  if (outcome?.status === 'lost') return { won: false }
+  // the session that supplied the version no longer exists (Play Again cleared it) or Play Again reopened the lobby
+  // (`waiting`) under a session it left in place: the move lost its claim to a normal race, not a server error
+  if (outcome?.status === 'invalid' && (outcome.reason === 'session_missing' || outcome.reason === 'game_waiting')) {
+    return { won: false }
+  }
+  return { won: false, error: internalErrorMessage('uno', `apply_uno_move answered ${outcome?.status ?? 'nothing'}`) }
 }
 
-async function writeHand(supabase: SupabaseClient, gameId: string, playerId: string, cards: UnoCard[]) {
-  await supabase.from('uno_player_hands').update({ cards }).eq('game_id', gameId).eq('player_id', playerId)
+/** Action result of a session write that decides whether a move stood: landed -> success, lost claim -> skipped, failure -> error. */
+function persistOutcome(persisted: { won: boolean; error?: string }): { error?: string; skipped?: boolean } {
+  if (persisted.won) return {}
+  return persisted.error ? { error: persisted.error } : { skipped: true }
 }
 
 /** Bonus per opponent knocked out by the Mercy rule this round (No Mercy scoring only). */
 const UNO_KNOCKOUT_BONUS = 250
 
+/** The hands as they will be once the finish's hand writes have landed (the score must see every final hand). */
+function withHandWrites(hands: UnoPlayerHand[], writes: { player_id: string; cards?: UnoCard[] }[]): UnoPlayerHand[] {
+  return writes.reduce((acc, w) => (w.cards ? updateHand(acc, w.player_id, w.cards) : acc), hands)
+}
+
 /**
- * Optional UNO scoring: award points to the round winner and persist the running totals on the
- * games row. Called by every round-finish path when uno_series_scoring is on and no series
- * winner has been declared yet. Idempotent per round via `expectedUpdatedAt` — a losing CAS
- * write just skips the update.
+ * Optional UNO scoring: the round winner's award, computed in memory and applied (against the CURRENT totals,
+ * only while scoring is on and no series winner exists) by `finish_uno_session` inside the finish transaction.
  *
  * Points: sum of card values still in every opponent's hand (numbers = face, coloured actions
  * = 20, wilds = 50) PLUS 250 per player knocked out by Mercy during the round. When any
  * player reaches uno_series_target the id lands in uno_series_winner_id.
  */
-async function awardSeriesPoints(
-  supabase: SupabaseClient,
-  gameId: string,
-  winnerId: string,
-  hands: UnoPlayerHand[]
-): Promise<void> {
-  const { data: g } = await supabase
-    .from('games')
-    .select('uno_series_scoring, uno_series_target, uno_series_scores, uno_series_winner_id')
-    .eq('id', gameId)
-    .maybeSingle()
-  if (!g || g.uno_series_scoring !== true || g.uno_series_winner_id) return
-
+function seriesAward(
+  winnerId: string | null,
+  hands: UnoPlayerHand[],
+  eliminatedCount: number,
+  // The committed seating the finish acts on (the session, with the finish's own patch applied).
+  seating: { turn_order?: string[] | null; left_player_ids?: string[] | null; finish_order?: string[] | null }
+): { winner_id: string; points: number } | null {
+  if (!winnerId) return null
+  // Only seats still in the round pay out (Team-Up leavers stay in turn_order and are excluded through left_player_ids).
+  const order = seating.turn_order ?? []
+  const left = new Set(seating.left_player_ids ?? [])
+  // The award needs a seat that still has a hand row (finish_uno_session rejects a series winner without one, which would
+  // fail the whole finish and every retry of it). The first finisher may have left after going out: the award then goes
+  // to the next seat that went out and is still seated, and with none the round ends without series points.
+  if (!hands.some((h) => h.player_id === winnerId)) {
+    const heir = (seating.finish_order ?? []).find(
+      (id) => !left.has(id) && (order.length === 0 || order.includes(id)) && hands.some((h) => h.player_id === id)
+    )
+    if (!heir) return null
+    winnerId = heir
+  }
   // Points from opponents' hands (winner scores their own hand as 0, since it's empty).
   let handPoints = 0
   for (const h of hands) {
     if (h.player_id === winnerId) continue
+    if (left.has(h.player_id) || (order.length > 0 && !order.includes(h.player_id))) continue
     handPoints += unoHandSum((h.cards as UnoCard[]) ?? [])
   }
-  const { data: sess } = await supabase
-    .from('uno_sessions')
-    .select('eliminated_player_ids')
-    .eq('game_id', gameId)
-    .maybeSingle()
-  const knockouts = ((sess?.eliminated_player_ids as string[] | null) ?? []).length
-  const roundPoints = handPoints + knockouts * UNO_KNOCKOUT_BONUS
-  const totals = { ...((g.uno_series_scores as Record<string, number> | null) ?? {}) }
-  totals[winnerId] = (totals[winnerId] ?? 0) + roundPoints
-
-  const target = Number(g.uno_series_target ?? 1000)
-  const seriesWinner = totals[winnerId] >= target ? winnerId : null
-  const patch: Record<string, unknown> = { uno_series_scores: totals }
-  if (seriesWinner) patch.uno_series_winner_id = seriesWinner
-  await supabase.from('games').update(patch).eq('id', gameId)
+  return { winner_id: winnerId, points: handPoints + eliminatedCount * UNO_KNOCKOUT_BONUS }
 }
 
 /**
- * No Mercy — a player just crossed the 25-card knockout threshold. Add them to
- * eliminated_player_ids, mark them a spectator so realtime hides their hand, and — when the
- * host chose `last_standing` — end the round if only one player is still standing.
- *
- * Runs OUTSIDE the primary session CAS. Idempotent: if the id is already in the list, the
- * update just no-ops. Skip when the round is already finished.
+ * Who is left after `playerId` is knocked out, and whether that ends the round: standing = seated - eliminated -
+ * already finished (emptied their hand). Pure: the draw path decides from the claimed session whether its knockout is
+ * terminal BEFORE writing anything, and the knockout itself decides from the fresh session with the same rule.
  */
-async function applyMercyKnockout(
+function mercyKnockoutOutcome(
+  state: { turn_order?: string[] | null; eliminated_player_ids?: string[] | null; finish_order?: string[] | null },
+  playerId: string,
+  winCondition: UnoNoMercyWin
+): { nextEliminated: string[]; standing: string[]; endsRound: boolean } {
+  const nextEliminated = [...new Set([...(state.eliminated_player_ids ?? []), playerId])]
+  const seated = new Set<string>(state.turn_order ?? [])
+  const finished = new Set<string>(state.finish_order ?? [])
+  const standing = [...seated].filter((id) => !nextEliminated.includes(id) && !finished.has(id))
+  // nobody left standing ends every round (no seat could act), whatever the win condition
+  const endsRound =
+    standing.length === 0 ||
+    (winCondition === 'last_standing' && standing.length <= 1 && (finished.size === 0 || standing.length === 0))
+  return { nextEliminated, standing, endsRound }
+}
+
+/** The winner and the status line of a knockout that ends the round. */
+function mercyKnockoutEnd(
+  state: { finish_order?: string[] | null },
+  standing: string[],
+  note: string,
+  playerNames: Map<string, string>
+): { winnerId: string | null; statusMessage: string } {
+  const winnerId = (standing[0] ?? (state.finish_order ?? [])[0] ?? null) as string | null
+  return {
+    winnerId,
+    statusMessage: winnerId
+      ? `${note} · ${playerName(playerNames, winnerId)} is the last standing — wins!`
+      : `${note} · everyone knocked out — no winner`,
+  }
+}
+
+/** One seat a move pushed over the 25-card Mercy limit, and who is credited with the knockout (null: nobody). */
+type MercyKnockoutCandidate = { playerId: string; count: number; attributionPlayerId: string | null }
+
+/**
+ * A hand-rewriting move (a 7 swap, a 0 rotation) can knock several seats out, one after another. Decide from the claimed
+ * session, BEFORE anything is written, whether that sequence ends the round: the knockouts up to and including the one
+ * that does are returned (a knockout after the round has ended is moot), `null` when the round goes on. The caller then
+ * commits the whole move as one finish instead of writing the hands first and the knockout after.
+ */
+function planTerminalMercyKnockouts(
+  state: { turn_order?: string[] | null; eliminated_player_ids?: string[] | null; finish_order?: string[] | null },
+  candidates: MercyKnockoutCandidate[],
+  winCondition: UnoNoMercyWin
+): { knocked: MercyKnockoutCandidate[]; nextEliminated: string[]; standing: string[] } | null {
+  let eliminated = state.eliminated_player_ids ?? []
+  const knocked: MercyKnockoutCandidate[] = []
+  for (const c of candidates) {
+    if (eliminated.includes(c.playerId)) continue
+    const outcome = mercyKnockoutOutcome({ ...state, eliminated_player_ids: eliminated }, c.playerId, winCondition)
+    knocked.push(c)
+    eliminated = outcome.nextEliminated
+    if (outcome.endsRound) return { knocked, nextEliminated: eliminated, standing: outcome.standing }
+  }
+  return null
+}
+
+/**
+ * Commit a move whose Mercy knockouts end the round as ONE finish: the move's own session patch, every hand it rewrites
+ * (the knocked-out hands zeroed and shuffled back into the deck), the knockout credits, the series points, the spectator
+ * flags and the games flip are one transaction. A failed or lost finish writes nothing, so the mover's retry replays the
+ * whole move (writing the hands first and the knockout after would leave a mover who cannot retry in a round that never
+ * receives its required knockout).
+ */
+async function finishMoveWithKnockouts(
   supabase: SupabaseClient,
   gameId: string,
-  playerId: string,
-  handSize: number,
+  session: UnoSession,
+  hands: UnoPlayerHand[],
   playerNames: Map<string, string>,
-  winCondition: UnoNoMercyWin,
-  attributionPlayerId?: string | null
-): Promise<void> {
-  const { data: fresh } = await supabase
-    .from('uno_sessions')
-    .select(
-      'phase, turn_order, eliminated_player_ids, finish_order, updated_at, status_message, draw_pile, discard_pile'
+  plan: NonNullable<ReturnType<typeof planTerminalMercyKnockouts>>,
+  move: { patch: Partial<UnoSession>; hands: UnoHandWrite[] }
+): Promise<{ error?: string; skipped?: boolean }> {
+  const after = withHandWrites(hands, move.hands)
+  const knockedIds = plan.knocked.map((k) => k.playerId)
+  const koCards = plan.knocked.flatMap((k) => handForPlayer(after, k.playerId))
+  const writes: UnoHandWrite[] = [...move.hands, ...knockedIds.map((id) => ({ player_id: id, cards: [] as UnoCard[] }))]
+  // each knockout credits the seat that caused it (a seat without a hand row, because it left, takes no stats write)
+  const credits = new Map<string, number>()
+  for (const k of plan.knocked) {
+    if (k.attributionPlayerId && k.attributionPlayerId !== k.playerId) {
+      credits.set(k.attributionPlayerId, (credits.get(k.attributionPlayerId) ?? 0) + 1)
+    }
+  }
+  for (const [id, n] of credits) {
+    if (!hands.some((h) => h.player_id === id)) continue
+    const stats = { ...(move.hands.find((w) => w.player_id === id && w.stats)?.stats ?? currentUnoStats(hands, id)) }
+    stats.uno_hs_knockouts = (stats.uno_hs_knockouts ?? 0) + n
+    writes.push({ player_id: id, stats })
+  }
+  const note = plan.knocked
+    .map((k) => `${playerName(playerNames, k.playerId)} hit ${k.count} cards — knocked out (High Stakes 25-card limit)`)
+    .join(' · ')
+  const end = mercyKnockoutEnd(session, plan.standing, note, playerNames)
+  const ended = await finishUnoRound(supabase, gameId, session, {
+    patch: {
+      ...move.patch,
+      eliminated_player_ids: plan.nextEliminated,
+      // the pile AFTER the move's own penalty draws (a swap patch carries none, so it keeps the session pile): building it
+      // from the pre-move session pile would put a penalised card in both the pile and a surviving hand
+      draw_pile: shuffle([
+        ...(((move.patch.draw_pile ?? session.draw_pile) as UnoCard[] | null) ?? []).filter(Boolean),
+        ...koCards,
+      ]),
+      winner_player_id: end.winnerId,
+      status_message: end.statusMessage,
+    },
+    hands: writes,
+    award: {
+      winnerId: end.winnerId,
+      hands: withHandWrites(hands, writes),
+      eliminatedCount: plan.nextEliminated.length,
+    },
+    spectatorIds: knockedIds,
+  })
+  return finishOutcome(ended)
+}
+
+/**
+ * Whether a player may appear in a payload built from `session` as an optional credit (the knockout attribution): seated in
+ * the claimed session, not marked left, and holding a hand row. Seat membership is what makes this reliable: the credit is
+ * written under the claim of that very session version, so a seat in its turn order is still seated when the claim wins.
+ */
+function creditableSeat(
+  session: Pick<UnoSession, 'turn_order' | 'left_player_ids'>,
+  hands: UnoPlayerHand[],
+  playerId: string | null | undefined
+): playerId is string {
+  return (
+    !!playerId &&
+    (session.turn_order ?? []).includes(playerId) &&
+    !unoLeftPlayerIds(session).includes(playerId) &&
+    hands.some((h) => h.player_id === playerId)
+  )
+}
+
+/** A seat whose hand a move pushed over the 25-card Mercy limit (`cards` is the hand AFTER the move). */
+type MercyKnockout = { playerId: string; cards: UnoCard[]; attributionPlayerId: string | null }
+
+/**
+ * No Mercy — folds the knockouts of a move whose round GOES ON into the move's own writes, so the move and its knockouts
+ * are ONE `apply_uno_move` transaction (a finish can never overtake a knockout the move owes, and a failed write leaves
+ * neither): each knocked-out seat joins `eliminated_player_ids`, its hand goes back into the deck (shuffled in, the hand row
+ * zeroed), it becomes a spectator, and the player who inflicted it (the setter of a fatal draw penalty, the Roulette caster, the
+ * 0-rotation or 7-swap player) is credited uno_hs_knockouts on top of the stats the move already writes for them. A
+ * knockout that ENDS the round never comes through here: the draw and the Roulette reveal decide that in their own handlers, a
+ * swap and a 0 rotation through `planTerminalMercyKnockouts`, and commit it as one finish.
+ */
+function withKnockouts(
+  session: UnoSession,
+  hands: UnoPlayerHand[],
+  playerNames: Map<string, string>,
+  move: { patch: Partial<UnoSession>; hands: UnoHandWrite[] },
+  knockouts: MercyKnockout[]
+): { patch: Partial<UnoSession>; hands: UnoHandWrite[]; spectatorIds: string[] } {
+  let patch: Partial<UnoSession> = { ...move.patch }
+  const writes: UnoHandWrite[] = [...move.hands]
+  const spectatorIds: string[] = []
+  let eliminated = (session.eliminated_player_ids as string[] | null) ?? []
+  for (const k of knockouts) {
+    if (eliminated.includes(k.playerId)) continue
+    eliminated = [...eliminated, k.playerId]
+    const koCards = k.cards.filter(Boolean)
+    const note = `${playerName(playerNames, k.playerId)} hit ${k.cards.length} cards — knocked out (High Stakes 25-card limit)`
+    // The deck keeps dealing to the survivors: the returned hand is shuffled in, not appended, so it sits anywhere in the pile.
+    const pile = (((patch.draw_pile ?? session.draw_pile) as UnoCard[] | null) ?? []).filter(Boolean)
+    patch = {
+      ...patch,
+      eliminated_player_ids: eliminated,
+      draw_pile: koCards.length > 0 ? shuffle([...pile, ...koCards]) : pile,
+      status_message:
+        `${patch.status_message ?? session.status_message ?? ''} · ${note}${koCards.length > 0 ? ` (${koCards.length} cards returned to the deck)` : ''}`.replace(
+          /^ · /,
+          ''
+        ),
+    }
+    if (koCards.length > 0) writes.push({ player_id: k.playerId, cards: [] })
+    spectatorIds.push(k.playerId)
+    // The credit is optional: a seat that has since left has no hand row, and the knockout must still commit.
+    if (
+      k.attributionPlayerId &&
+      k.attributionPlayerId !== k.playerId &&
+      creditableSeat(session, hands, k.attributionPlayerId)
+    ) {
+      const credited = k.attributionPlayerId
+      const stats = {
+        ...(mergeHandWrites(writes).find((w) => w.player_id === credited && w.stats)?.stats ??
+          currentUnoStats(hands, credited)),
+      }
+      stats.uno_hs_knockouts = (stats.uno_hs_knockouts ?? 0) + 1
+      writes.push({ player_id: credited, stats })
+    }
+  }
+  if (spectatorIds.length > 0) {
+    patch = settleTurnAfterKnockouts(session, withHandWrites(hands, writes), eliminated, patch, playerNames)
+  }
+  return { patch, hands: writes, spectatorIds }
+}
+
+/** What a Roulette reveal's status says about the hunt that goes on (a reveal that missed and left the target alive). */
+const rouletteHuntNote = (colorLabel: string) => ` — still hunting ${colorLabel}`
+
+/**
+ * A closed Colour Roulette keeps no instruction for the reveal it can no longer make: the three texts that tell the target
+ * what to do (the cast's pick prompt, the pick's "click Draw", a reveal's "still hunting") are dropped, the rest of the
+ * message (the reveal, the knockout) stays.
+ */
+function withoutRouletteInstruction(message: string): string {
+  return message
+    .replace(/ — [^·—]*? picks a colour and draws until they hit it/g, '')
+    .replace(/ — click Draw until you hit it/g, '')
+    .replace(/ — still hunting [^·—]+/g, '')
+}
+
+/** A turn handed on from a knocked-out seat no longer announces that seat's turn (nor the colour it was to match). */
+function withoutTurnAnnouncement(message: string, name: string): string {
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = '(?:(?: —|,) match [^·]*)?(?: \\(draw pile empty\\))?'
+  return message
+    .split(' · ')
+    .map((part) =>
+      part
+        .replace(new RegExp(`^${n}'s turn${match}$`), '')
+        .replace(new RegExp(` — ${n}'s turn${match}$`), '')
+        .replace(new RegExp(`^${n}'s turn — `), '')
     )
-    .eq('game_id', gameId)
-    .maybeSingle()
-  if (!fresh || fresh.phase === 'finished') return
-  const already = new Set<string>((fresh.eliminated_player_ids as string[] | null) ?? [])
-  if (already.has(playerId)) return
-  const nextEliminated = [...already, playerId]
-  const name = playerName(playerNames, playerId)
-  const note = `${name} hit ${handSize} cards — knocked out (High Stakes 25-card limit)`
+    .filter(Boolean)
+    .join(' · ')
+}
 
-  // Return the KO'd player's hand to the draw pile so the deck can keep dealing to
-  // survivors — otherwise the pile shrinks every round and a +10 landing on a near-empty
-  // pile only pays out a partial draw. Shuffled in (not appended) so the returning cards
-  // sit anywhere in the pile. Best-effort: read the fresh hand row and drop it back on
-  // the session in one atomic patch alongside the KO bookkeeping.
-  const { data: koHandRow } = await supabase
-    .from('uno_player_hands')
-    .select('cards')
-    .eq('game_id', gameId)
-    .eq('player_id', playerId)
-    .maybeSingle()
-  const koCards = ((koHandRow?.cards as UnoCard[] | null) ?? []).filter(Boolean)
-  const currentPile = ((fresh.draw_pile as UnoCard[] | null) ?? []).filter(Boolean)
-  const returnedPile = koCards.length > 0 ? shuffle([...currentPile, ...koCards]) : currentPile
-
-  // Standing players = seated - eliminated - already-finished (emptied their hand).
-  const seated = new Set<string>((fresh.turn_order as string[] | null) ?? [])
-  const finished = new Set<string>((fresh.finish_order as string[] | null) ?? [])
-  const standing = [...seated].filter((id) => !nextEliminated.includes(id) && !finished.has(id))
-
-  const endsRound =
-    winCondition === 'last_standing' && standing.length <= 1 && (finished.size === 0 || standing.length === 0)
-  const patch: Record<string, unknown> = {
-    eliminated_player_ids: nextEliminated,
-    draw_pile: returnedPile,
-    status_message:
-      `${fresh.status_message ?? ''} · ${note}${koCards.length > 0 ? ` (${koCards.length} cards returned to the deck)` : ''}`.replace(
-        /^ · /,
-        ''
-      ),
-    updated_at: new Date().toISOString(),
+/**
+ * The turn of a move whose knockouts did NOT end the round must land on a living seat. The move chose its next seat from
+ * the hands as they were BEFORE the knockouts, so that seat (a 0 rotation or a 7 swap handing it 25+ cards, a voluntary draw
+ * that kept the turn on the drawer) may have just been knocked out: with no one able to act and timers off, the round
+ * would hang. This runs on the move's final hands and elimination list, inside the same `apply_uno_move` transaction:
+ *   - a Colour Roulette whose target was knocked out is closed (a spectator cannot reveal), the hunted colour stays in force;
+ *   - a turn on a knocked-out seat (or a seat with no cards) moves to the next living seat in the direction of play, and a
+ *     draw kept for the knocked-out drawer is dropped;
+ *   - a pending UNO call owed by a knocked-out seat is dropped.
+ * A seat the move kept alive keeps its turn untouched. (A knockout that ends the round never comes through here.)
+ */
+function settleTurnAfterKnockouts(
+  session: UnoSession,
+  finalHands: UnoPlayerHand[],
+  eliminated: string[],
+  movePatch: Partial<UnoSession>,
+  playerNames: Map<string, string>
+): Partial<UnoSession> {
+  const patch: Partial<UnoSession> = { ...movePatch }
+  const after = { ...session, ...patch, eliminated_player_ids: eliminated } as UnoSession
+  const order = after.turn_order ?? []
+  const dead = (id: string | null | undefined) => !id || eliminated.includes(id) || unoHandCount(finalHands, id) === 0
+  if (patch.uno_pending_player && eliminated.includes(patch.uno_pending_player)) {
+    patch.uno_pending_player = null
+    patch.uno_called = false
   }
-  if (endsRound) {
-    const winnerId = standing[0] ?? finished.values().next().value ?? null
-    patch.phase = 'finished'
-    patch.winner_player_id = winnerId
-    patch.turn_deadline_at = null
-    patch.status_message = winnerId
-      ? `${note} · ${playerName(playerNames, winnerId as string)} is the last standing — wins!`
-      : `${note} · everyone knocked out — no winner`
+  const rouletteTargetOut =
+    after.phase === 'color_roulette' &&
+    !!after.color_roulette_player_id &&
+    eliminated.includes(after.color_roulette_player_id)
+  if (!rouletteTargetOut && !dead(order[after.current_turn_index])) return patch
+  const nextIndex = unoNextTurnIndex(after, finalHands, after.current_turn_index, 1, after.direction < 0 ? -1 : 1)
+  const nextId = order[nextIndex]
+  // nobody living to hand the turn to: the caller's finish rules decide (a knockout that empties the table ends the round)
+  if (dead(nextId)) return patch
+  let message = patch.status_message ?? after.status_message ?? ''
+  if (rouletteTargetOut) {
+    patch.pending_wild = null
+    patch.color_roulette_player_id = null
+    patch.color_roulette_reveals = null
+    patch.phase = 'playing'
+    // the target is out: the reveal and the knockout stay in the message, the instruction to keep revealing goes
+    message = withoutRouletteInstruction(message)
   }
-
-  await supabase.from('uno_sessions').update(patch).eq('game_id', gameId).eq('updated_at', fresh.updated_at)
-
-  // Zero the KO'd player's hand row so the roster + standings show them at 0 (their
-  // cards are now back in the deck). Best-effort — the session update above is the
-  // source of truth for the KO itself; this is presentation cleanup.
-  if (koCards.length > 0) {
-    await supabase.from('uno_player_hands').update({ cards: [] }).eq('game_id', gameId).eq('player_id', playerId)
-  }
-
-  await supabase.from('players').update({ spectator: true }).eq('id', playerId).eq('game_id', gameId)
-
-  // High Stakes Knockout / Double KO / Mass Extinction: credit the player who inflicted this
-  // knockout (the setter of the fatal draw penalty or the roulette caster). Best-effort — pass
-  // `attributionPlayerId` from the caller (processUnoDraw / processUnoColorRoulette).
-  if (attributionPlayerId && attributionPlayerId !== playerId) {
-    const { data: attHandRow } = await supabase
-      .from('uno_player_hands')
-      .select('stats')
-      .eq('game_id', gameId)
-      .eq('player_id', attributionPlayerId)
-      .maybeSingle()
-    const attStats = { ...((attHandRow?.stats as Record<string, number> | null) ?? {}) }
-    attStats.uno_hs_knockouts = (attStats.uno_hs_knockouts ?? 0) + 1
-    await supabase
-      .from('uno_player_hands')
-      .update({ stats: attStats })
-      .eq('game_id', gameId)
-      .eq('player_id', attributionPlayerId)
-  }
-
-  if (endsRound) {
-    // Award series points to the last-standing winner. Reload hands for the point tally.
-    const { data: freshHands } = await supabase.from('uno_player_hands').select('*').eq('game_id', gameId)
-    const winnerId = (patch.winner_player_id as string | null) ?? null
-    if (winnerId) await awardSeriesPoints(supabase, gameId, winnerId, (freshHands as UnoPlayerHand[]) ?? [])
-    await markGameFinished(supabase, gameId)
-  }
+  // the seat the move chose is out: its turn is announced no more, the living seat's is
+  const outId = order[after.current_turn_index]
+  if (outId && dead(outId)) message = withoutTurnAnnouncement(message, playerName(playerNames, outId))
+  patch.current_turn_index = nextIndex
+  patch.drawn_card_id = null
+  patch.status_message = `${message} · ${playerName(playerNames, nextId)}'s turn`.replace(/^ · /, '')
+  return patch
 }
 
 /** Snapshot of every player's hand AFTER the current play + any missed-UNO penalty. */
@@ -1511,7 +1884,8 @@ export function rotateActiveHands(
   handMap: Map<string, UnoCard[]>,
   direction: number
 ): { playerId: string; cards: UnoCard[] }[] {
-  const eliminated = new Set<string>((session.eliminated_player_ids as string[] | null) ?? [])
+  // Departed Team-Up seats neither give nor receive a hand, even while their hand row is still visible (the delete follows the marker).
+  const eliminated = unoOutOfRotationIds(session)
   const seq = (session.turn_order ?? []).filter((id) => !eliminated.has(id) && (handMap.get(id)?.length ?? 0) > 0)
   const n = seq.length
   if (n < 2) return seq.map((id) => ({ playerId: id, cards: handMap.get(id) ?? [] }))
@@ -1532,27 +1906,36 @@ export async function processUnoPlay(
   playerId: string,
   cardId: string,
   callUno = false,
-  opts?: { jumpIn?: boolean }
-): Promise<{ error?: string }> {
-  const { session, hands, timerSeconds, gameDurationSeconds, sessionStartedAt, rules, playerNames } =
-    await loadGameState(supabase, gameId)
+  opts?: { jumpIn?: boolean; observedVersion?: string }
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean; already?: boolean }> {
+  const {
+    error: loadError,
+    session,
+    hands,
+    timerSeconds,
+    gameDurationSeconds,
+    sessionStartedAt,
+    rules,
+    playerNames,
+  } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
-  if (session.phase === 'finished') return { error: 'Game is finished' }
+  if (turnNoLongerDue(session, opts?.observedVersion)) return STALE_TURN_RESULT
+  // a delegated timer action that finds the round already finished is idle (typed), not a refusal
+  if (session.phase === 'finished')
+    return opts?.observedVersion !== undefined ? { skipped: true, already: true } : { error: 'Game is finished' }
 
-  if (
-    await finalizeIfGameExpired(
-      supabase,
-      gameId,
-      session,
-      hands,
-      playerNames,
-      sessionStartedAt,
-      gameDurationSeconds,
-      rules.teamMode
-    )
-  ) {
-    return { error: "Time's up — the game has ended" }
-  }
+  const expired = await finalizeIfGameExpired(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    sessionStartedAt,
+    gameDurationSeconds,
+    rules.teamMode
+  )
+  if (expired) return expiredPlayResult(expired)
 
   if (session.phase !== 'playing') return { error: 'Resolve the current card first' }
   if (unoHandCount(hands, playerId) === 0) return { error: 'You are out of the game' }
@@ -1607,7 +1990,11 @@ export async function processUnoPlay(
   const isZero = rules.zeroSeven && card.kind === 'number' && card.value === 0 && !wentOut
   // Only enter the swap phase if there's actually another player to swap with — otherwise a
   // no-timer game would hang on the picker. Without a target the 7 just plays as a number.
-  const sevenHasTarget = (session.turn_order ?? []).some((id) => id !== playerId && unoHandCount(hands, id) > 0)
+  // (a departed Team-Up seat whose hand row is still visible is not a target: the delete follows the marker)
+  const sevenLeft = unoLeftPlayerIds(session)
+  const sevenHasTarget = (session.turn_order ?? []).some(
+    (id) => id !== playerId && !sevenLeft.includes(id) && unoHandCount(hands, id) > 0
+  )
   const isSeven = rules.zeroSeven && card.kind === 'number' && card.value === 7 && !wentOut && sevenHasTarget
   let rotatedWrites: { playerId: string; cards: UnoCard[] }[] | null = null
 
@@ -1766,28 +2153,6 @@ export async function processUnoPlay(
   // Surface a missed-UNO penalty in the status so the whole room sees the catch.
   if (missed && patch.status_message) patch.status_message = `${patch.status_message} · ${missed.note}`
 
-  const persisted = await persistSession(supabase, gameId, patch, timerSeconds, session.updated_at)
-  if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
-
-  if (rotatedWrites) {
-    // Rotation is the source of truth for every active hand (includes the mover + any
-    // missed-UNO penalty), so it replaces the individual hand writes.
-    for (const w of rotatedWrites) await writeHand(supabase, gameId, w.playerId, w.cards)
-  } else {
-    await writeHand(supabase, gameId, playerId, newHand)
-    if (missed) await writeHand(supabase, gameId, missed.playerId, missed.hand)
-  }
-
-  // Mercy: a 0-rotation can hand a seat 25+ cards. Attribute to whoever played the 0.
-  if (rules.mode === 'no_mercy' && isZero && rotatedWrites) {
-    for (const w of rotatedWrites) {
-      if (w.playerId === playerId) continue
-      if (w.cards.length >= UNO_MERCY_HAND_LIMIT) {
-        await applyMercyKnockout(supabase, gameId, w.playerId, w.cards.length, playerNames, rules.noMercyWin, playerId)
-      }
-    }
-  }
-
   // Fold this play's trophy counters. `session` is pre-write, so its pending penalty reads the
   // stack this Draw Two landed on; `missed` means this move caught a forgotten UNO call.
   // High Stakes stack detection: ANY Draw card played onto a pending draw penalty counts
@@ -1797,34 +2162,84 @@ export async function processUnoPlay(
   const drewOntoPendingStack = _drewOntoPendingStack
   // Double Stack participation credit for the mover — when this play brings chain to 3+.
   const inThreePlusStack = newChain >= 3
-  await writeUnoStats(
-    supabase,
-    gameId,
-    playerId,
-    foldUnoPlay(currentUnoStats(hands, playerId), [card], hand, wentOut, {
-      calledUno: owesUno && callUno,
-      caught: !!missed,
-      stackedDraw2: card.kind === 'draw2' && session.draw_penalty_kind === 'draw2' && (session.draw_penalty ?? 0) > 0,
-      stackedAnyDraw: drewOntoPendingStack,
-      playedSevenSwap: isSeven,
-      playedZeroPass: isZero,
-      threePlusStack: inThreePlusStack,
-      rainbow: false,
-    })
-  )
+  const moverStats = foldUnoPlay(currentUnoStats(hands, playerId), [card], hand, wentOut, {
+    calledUno: owesUno && callUno,
+    caught: !!missed,
+    stackedDraw2: card.kind === 'draw2' && session.draw_penalty_kind === 'draw2' && (session.draw_penalty ?? 0) > 0,
+    stackedAnyDraw: drewOntoPendingStack,
+    playedSevenSwap: isSeven,
+    playedZeroPass: isZero,
+    threePlusStack: inThreePlusStack,
+    rainbow: false,
+  })
 
-  if (wentOut) {
-    await supabase.from('players').update({ spectator: true }).eq('id', playerId).eq('game_id', gameId)
-    if (patch.phase === 'finished') {
-      const winnerId = patch.winner_player_id ?? playerId
-      // Read fresh hands so opponents' post-play totals are captured (this move emptied `newHand`).
-      const freshHands = updateHand(hands, playerId, newHand)
-      await awardSeriesPoints(supabase, gameId, winnerId as string, freshHands)
-      await markGameFinished(supabase, gameId)
+  if (patch.phase === 'finished') {
+    // The round ends on this play: the session, every changed hand (the mover's carries the folded stats), the series
+    // points, the out player's spectator flag and the games flip are ONE transaction.
+    const handWrites: UnoHandWrite[] = [
+      { player_id: playerId, cards: newHand, stats: moverStats },
+      ...(missed ? [{ player_id: missed.playerId, cards: missed.hand }] : []),
+    ]
+    const winnerId = (patch.winner_player_id ?? playerId) as string
+    const finished = await finishUnoRound(supabase, gameId, session, {
+      patch,
+      hands: handWrites,
+      award: {
+        winnerId,
+        hands: withHandWrites(hands, handWrites),
+        eliminatedCount: (session.eliminated_player_ids ?? []).length,
+      },
+      spectatorIds: [playerId],
+    })
+    return finishOutcome(finished)
+  }
+
+  // A 0 that rotates a 25+ hand onto a seat in No Mercy: when those knockouts end the round, the rotation and the
+  // knockouts are ONE finish (see finishMoveWithKnockouts); otherwise the ordinary writes below.
+  if (rules.mode === 'no_mercy' && isZero && rotatedWrites) {
+    const plan = planTerminalMercyKnockouts(
+      session,
+      rotatedWrites
+        .filter((w) => w.playerId !== playerId && w.cards.length >= UNO_MERCY_HAND_LIMIT)
+        .map((w) => ({ playerId: w.playerId, count: w.cards.length, attributionPlayerId: playerId })),
+      rules.noMercyWin
+    )
+    if (plan) {
+      return finishMoveWithKnockouts(supabase, gameId, session, hands, playerNames, plan, {
+        patch,
+        hands: [
+          ...rotatedWrites.map((w) => ({ player_id: w.playerId, cards: w.cards })),
+          { player_id: playerId, stats: moverStats },
+        ],
+      })
     }
   }
 
-  return {}
+  // The session claim, every changed hand (the rotation is the source of truth for every active hand, the mover and any
+  // missed-UNO penalty included; the mover's folded stats ride on their row), the out player's spectator flag and the
+  // knockouts the rotation causes (a 0 can hand a seat 25+ cards in No Mercy; attributed to whoever played the 0) are ONE
+  // transaction: the new session version and its hands become visible together.
+  const handWrites: UnoHandWrite[] = rotatedWrites
+    ? rotatedWrites.map((w) => ({ player_id: w.playerId, cards: w.cards }))
+    : [{ player_id: playerId, cards: newHand }, ...(missed ? [{ player_id: missed.playerId, cards: missed.hand }] : [])]
+  handWrites.push({ player_id: playerId, stats: moverStats })
+  const move = withKnockouts(
+    session,
+    hands,
+    playerNames,
+    { patch, hands: handWrites },
+    rules.mode === 'no_mercy' && isZero && rotatedWrites
+      ? rotatedWrites
+          .filter((w) => w.playerId !== playerId && w.cards.length >= UNO_MERCY_HAND_LIMIT)
+          .map((w) => ({ playerId: w.playerId, cards: w.cards, attributionPlayerId: playerId }))
+      : []
+  )
+  // (a play that ends the round was finished above, in one transaction)
+  const persisted = await persistSession(supabase, gameId, move.patch, timerSeconds, session.updated_at, {
+    hands: move.hands,
+    spectatorIds: wentOut ? [playerId, ...move.spectatorIds] : move.spectatorIds,
+  })
+  return persistOutcome(persisted)
 }
 
 /**
@@ -1838,7 +2253,7 @@ export async function processUnoJumpIn(
   playerId: string,
   cardId: string,
   callUno = false
-): Promise<{ error?: string }> {
+): Promise<{ error?: string; skipped?: boolean }> {
   return processUnoPlay(supabase, gameId, playerId, cardId, callUno, { jumpIn: true })
 }
 
@@ -1849,26 +2264,32 @@ export async function processUnoPlayMulti(
   playerId: string,
   cardIds: string[],
   callUno = false
-): Promise<{ error?: string }> {
-  const { session, hands, timerSeconds, gameDurationSeconds, sessionStartedAt, rules, playerNames } =
-    await loadGameState(supabase, gameId)
+): Promise<{ error?: string; skipped?: boolean }> {
+  const {
+    error: loadError,
+    session,
+    hands,
+    timerSeconds,
+    gameDurationSeconds,
+    sessionStartedAt,
+    rules,
+    playerNames,
+  } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
   if (session.phase === 'finished') return { error: 'Game is finished' }
 
-  if (
-    await finalizeIfGameExpired(
-      supabase,
-      gameId,
-      session,
-      hands,
-      playerNames,
-      sessionStartedAt,
-      gameDurationSeconds,
-      rules.teamMode
-    )
-  ) {
-    return { error: "Time's up — the game has ended" }
-  }
+  const expired = await finalizeIfGameExpired(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    sessionStartedAt,
+    gameDurationSeconds,
+    rules.teamMode
+  )
+  if (expired) return expiredPlayResult(expired)
 
   if (rules.multiPlay === 'off') return { error: 'Multi-Play is off for this game' }
   if (session.phase !== 'playing') return { error: 'Resolve the current card first' }
@@ -1982,7 +2403,14 @@ export async function processUnoPlayMulti(
     // The immediate target draws now and loses their turn; play continues past them + the skips.
     const drawerIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1 + skipsBefore, direction)
     const drawerId = session.turn_order[drawerIndex]
-    const drawerBase = missed && missed.playerId === drawerId ? missed.hand : handForPlayer(hands, drawerId)
+    // A Skip before the Draw Two can wrap the draw onto the mover (two seats): their base is the post-play hand, never the
+    // pre-play one (which still holds the cards now on the discard pile).
+    const drawerBase =
+      drawerId === playerId
+        ? newHand
+        : missed && missed.playerId === drawerId
+          ? missed.hand
+          : handForPlayer(hands, drawerId)
     const drawResult = drawCardsWithRefill(basePile, discardPile, penalty)
     autoDraw = { playerId: drawerId, hand: [...drawerBase, ...drawResult.drawn] }
     const nextIndex = unoNextTurnIndex(session, hands, drawerIndex, 1 + skipsAfter, direction)
@@ -2019,68 +2447,94 @@ export async function processUnoPlayMulti(
 
   if (missed && patch.status_message) patch.status_message = `${patch.status_message} · ${missed.note}`
 
-  const persisted = await persistSession(supabase, gameId, patch, timerSeconds, session.updated_at)
-  if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
-
-  await writeHand(supabase, gameId, playerId, newHand)
-  // AUTO-resolve drew for the target (its hand already folds in any missed-UNO penalty for them).
-  if (autoDraw) await writeHand(supabase, gameId, autoDraw.playerId, autoDraw.hand)
-  if (missed && missed.playerId !== autoDraw?.playerId) await writeHand(supabase, gameId, missed.playerId, missed.hand)
+  // A Skip before the Draw Two can wrap the automatic draw back onto the mover (two seats). The UNO call is about the
+  // mover's FINAL hand: a one-card set that drew back owes nothing and earns no call credit.
+  const moverFinalHandCount = autoDraw?.playerId === playerId ? autoDraw.hand.length : newHand.length
+  const owesUnoFinal = moverFinalHandCount === 1
+  if (owesUnoFinal !== owesUno) Object.assign(patch, { uno_pending_player: null, uno_called: false })
 
   // Fold this multi-play's trophy counters. "Rainbow" is a single set spanning all four colours
   // (same-value cards of every colour); a Draw Two laid onto a pending Draw-Two stack counts.
-  await writeUnoStats(
-    supabase,
-    gameId,
-    playerId,
-    foldUnoPlay(currentUnoStats(hands, playerId), cards, hand, wentOut, {
-      calledUno: owesUno && callUno,
-      caught: !!missed,
-      stackedDraw2:
-        session.draw_penalty_kind === 'draw2' &&
-        (session.draw_penalty ?? 0) > 0 &&
-        cards.some((c) => c.kind === 'draw2'),
-      rainbow: new Set(cards.filter((c) => c.color !== 'wild').map((c) => c.color)).size >= 4,
-    })
-  )
+  const moverStats = foldUnoPlay(currentUnoStats(hands, playerId), cards, hand, wentOut, {
+    calledUno: owesUnoFinal && callUno,
+    caught: !!missed,
+    stackedDraw2:
+      session.draw_penalty_kind === 'draw2' && (session.draw_penalty ?? 0) > 0 && cards.some((c) => c.kind === 'draw2'),
+    rainbow: new Set(cards.filter((c) => c.color !== 'wild').map((c) => c.color)).size >= 4,
+  })
 
-  if (wentOut) {
-    await supabase.from('players').update({ spectator: true }).eq('id', playerId).eq('game_id', gameId)
-    if (patch.phase === 'finished') {
-      const winnerId = patch.winner_player_id ?? playerId
-      await awardSeriesPoints(supabase, gameId, winnerId as string, updateHand(hands, playerId, newHand))
-      await markGameFinished(supabase, gameId)
+  if (patch.phase === 'finished') {
+    // The round ends on this play: session, hands (the mover's with its stats), series points, the out player's
+    // spectator flag and the games flip are ONE transaction.
+    const handWrites: UnoHandWrite[] = [{ player_id: playerId, cards: newHand, stats: moverStats }]
+    if (autoDraw) handWrites.push({ player_id: autoDraw.playerId, cards: autoDraw.hand })
+    if (missed && missed.playerId !== autoDraw?.playerId) {
+      handWrites.push({ player_id: missed.playerId, cards: missed.hand })
     }
+    const winnerId = (patch.winner_player_id ?? playerId) as string
+    const finished = await finishUnoRound(supabase, gameId, session, {
+      patch,
+      hands: mergeHandWrites(handWrites),
+      award: {
+        winnerId,
+        hands: withHandWrites(hands, handWrites),
+        eliminatedCount: (session.eliminated_player_ids ?? []).length,
+      },
+      spectatorIds: [playerId],
+    })
+    return finishOutcome(finished)
   }
 
-  return {}
+  // The session claim, the mover's hand and stats, the AUTO-resolved draw (the target's hand already folds in any missed-UNO
+  // penalty for them), the missed-UNO penalty and the out player's spectator flag are ONE transaction.
+  const handWrites: UnoHandWrite[] = [{ player_id: playerId, cards: newHand, stats: moverStats }]
+  if (autoDraw) handWrites.push({ player_id: autoDraw.playerId, cards: autoDraw.hand })
+  if (missed && missed.playerId !== autoDraw?.playerId)
+    handWrites.push({ player_id: missed.playerId, cards: missed.hand })
+  // (a play that ends the round was finished above, in one transaction)
+  return persistOutcome(
+    await persistSession(supabase, gameId, patch, timerSeconds, session.updated_at, {
+      hands: handWrites,
+      spectatorIds: wentOut ? [playerId] : undefined,
+    })
+  )
 }
 
 // ── Draw ──────────────────────────────────────────────────────────────────────
 export async function processUnoDraw(
   supabase: SupabaseClient,
   gameId: string,
-  playerId: string
-): Promise<{ error?: string }> {
-  const { session, hands, timerSeconds, gameDurationSeconds, sessionStartedAt, rules, playerNames } =
-    await loadGameState(supabase, gameId)
+  playerId: string,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean; already?: boolean }> {
+  const {
+    error: loadError,
+    session,
+    hands,
+    timerSeconds,
+    gameDurationSeconds,
+    sessionStartedAt,
+    rules,
+    playerNames,
+  } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
-  if (session.phase === 'finished') return { error: 'Game is finished' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
+  // a delegated timer action that finds the round already finished is idle (typed), not a refusal
+  if (session.phase === 'finished')
+    return observedVersion !== undefined ? { skipped: true, already: true } : { error: 'Game is finished' }
 
-  if (
-    await finalizeIfGameExpired(
-      supabase,
-      gameId,
-      session,
-      hands,
-      playerNames,
-      sessionStartedAt,
-      gameDurationSeconds,
-      rules.teamMode
-    )
-  ) {
-    return { error: "Time's up — the game has ended" }
-  }
+  const expired = await finalizeIfGameExpired(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    sessionStartedAt,
+    gameDurationSeconds,
+    rules.teamMode
+  )
+  if (expired) return expiredPlayResult(expired)
 
   // Colour Roulette: the target reveals cards one at a time by clicking Draw. Route to
   // the dedicated reveal helper; it handles the match/no-match branches and the caster's
@@ -2123,35 +2577,58 @@ export async function processUnoDraw(
 
   const direction = session.direction < 0 ? -1 : 1
   const hand = handForPlayer(hands, playerId)
+  // The missed-UNO penalty hand counts: playability and the finish rank on the hands AFTER the penalty (a Wild in the
+  // penalty cards is playable, so "nobody can play" must be judged on the committed hands).
+  const handsAfterPenalty = missed ? updateHand(hands, missed.playerId, missed.hand) : hands
 
   if (drawn.length === 0) {
     if (hasPlayableCard(hand, session)) {
       return { error: 'Draw pile is empty — play a card from your hand' }
     }
-    if (!anyPlayerCanPlay(hands, session)) {
-      await finishByLowestHand(supabase, gameId, session, hands, playerNames, 'Nobody can play —', rules.teamMode)
-      return {}
+    // An unpaid forced No Mercy penalty (nothing could be drawn for it) ends the round exactly like the partial-draw branch:
+    // advancing would leave `draw_penalty` set on a seat that was handed no cards to pay it.
+    if ((penalty > 0 && rules.mode === 'no_mercy') || !anyPlayerCanPlay(handsAfterPenalty, session)) {
+      // Rank on the penalised hands and commit that hand and the (now empty) piles in the same finish.
+      const ended = await finishByLowestHand(
+        supabase,
+        gameId,
+        session,
+        handsAfterPenalty,
+        playerNames,
+        'Nobody can play —',
+        rules.teamMode,
+        missed
+          ? {
+              patch: { draw_pile: drawPile, discard_pile: discardPile },
+              handWrites: [{ playerId: missed.playerId, cards: missed.hand }],
+            }
+          : undefined
+      )
+      return finishOutcome(ended)
     }
     const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
     const nextPlayerId = session.turn_order[nextIndex]
     const top = session.top_card
     const matchHint = top ? ` — match ${cardLabel(top)}` : ''
-    await persistSession(
-      supabase,
-      gameId,
-      {
-        draw_pile: drawPile,
-        discard_pile: discardPile,
-        current_turn_index: nextIndex,
-        uno_pending_player: null,
-        uno_called: false,
-        status_message: `${playerName(playerNames, nextPlayerId)}'s turn${matchHint} (draw pile empty)`,
-      },
-      timerSeconds,
-      session.updated_at
+    // The penalty cards leave the piles with this write, and the penalised seat's hand lands in the SAME transaction (a lost
+    // claim or a failed write hands them to nobody).
+    return persistOutcome(
+      await persistSession(
+        supabase,
+        gameId,
+        {
+          draw_pile: drawPile,
+          discard_pile: discardPile,
+          current_turn_index: nextIndex,
+          uno_pending_player: null,
+          uno_called: false,
+          status_message: `${playerName(playerNames, nextPlayerId)}'s turn${matchHint} (draw pile empty)`,
+        },
+        timerSeconds,
+        session.updated_at,
+        { hands: missed ? [{ player_id: missed.playerId, cards: missed.hand }] : [] }
+      )
     )
-    if (missed) await writeHand(supabase, gameId, missed.playerId, missed.hand)
-    return {}
   }
 
   // `let` because the No Mercy sweep below may append more drawn cards before we persist.
@@ -2169,19 +2646,25 @@ export async function processUnoDraw(
     // total. Only in No Mercy — Classic keeps the existing "draw what you can" beat,
     // which is fine for smaller +2/+4 penalties.
     if (rules.mode === 'no_mercy' && drawn.length < penalty) {
-      // Persist what was drawn so hands reflect the partial payout in the standings.
-      await writeHand(supabase, gameId, playerId, newHand)
-      if (missed) await writeHand(supabase, gameId, missed.playerId, missed.hand)
-      await finishByLowestHand(
+      // The partial payout counts in the standings, but nothing is written until the finish claim wins: the post-draw
+      // hands are ranked in memory and written, with the final piles, by the finish itself.
+      let rankHands = updateHand(hands, playerId, newHand)
+      const handWrites = [{ playerId, cards: newHand }]
+      if (missed) {
+        rankHands = updateHand(rankHands, missed.playerId, missed.hand)
+        handWrites.push({ playerId: missed.playerId, cards: missed.hand })
+      }
+      const ended = await finishByLowestHand(
         supabase,
         gameId,
-        { ...session, draw_pile: drawPile, discard_pile: discardPile } as UnoSession,
-        updateHand(hands, playerId, newHand),
+        session,
+        rankHands,
         playerNames,
         `Deck ran out mid-penalty (${drawn.length}/${penalty}) —`,
-        rules.teamMode
+        rules.teamMode,
+        { patch: { draw_pile: drawPile, discard_pile: discardPile }, handWrites }
       )
-      return {}
+      return finishOutcome(ended)
     }
     // A forced penalty draw (Draw Two / Draw Four target) ends the turn — pass play on.
     const nextIndex = unoNextTurnIndex(
@@ -2282,16 +2765,10 @@ export async function processUnoDraw(
         status_message: `${playerName(playerNames, playerId)}${drawCountNote} — ${playerName(playerNames, nextPlayerId)}'s turn${finalReshuffledNote}${missedNote}`,
       }
     }
-    // Rebind for the trophy fold + writeHand at the bottom of this function.
+    // Rebind for the trophy fold + the hand write at the bottom of this function.
     drawn = sweptDraw
     newHand = finalHand
   }
-
-  const persisted = await persistSession(supabase, gameId, patch, timerSeconds, session.updated_at)
-  if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
-
-  await writeHand(supabase, gameId, playerId, newHand)
-  if (missed) await writeHand(supabase, gameId, missed.playerId, missed.hand)
 
   // Fold the draw. `forced` marks a Draw Two / Draw Four penalty draw, which the "never made to
   // draw" and "no penalties" trophies key off, distinct from a voluntary single draw.
@@ -2299,9 +2776,8 @@ export async function processUnoDraw(
   // Double Stack (drawer credit): if the chain about to reset was already 3+, the drawer was
   // also "part of" that stack per spec.
   if (forced && (session.draw_stack_chain ?? 0) >= 3) drawerStats.uno_hs_stack3plus = 1
-  await writeUnoStats(supabase, gameId, playerId, drawerStats)
-
   // High Stakes attribution folds on the SETTER of the pending penalty (last_play_player_id).
+  let setter: { id: string; stats: Record<string, number> } | null = null
   if (forced && session.last_play_player_id && session.last_play_player_id !== playerId) {
     const setterId = session.last_play_player_id
     const setterStats = { ...currentUnoStats(hands, setterId) }
@@ -2311,53 +2787,112 @@ export async function processUnoDraw(
     // Stack Kingpin: bump the largest single penalty landed on any opponent from a Draw the
     // setter played (any chain length; 16+ triggers the trophy at facts time).
     bumpMaxU(setterStats, 'uno_hs_max_stack_sent', drawn.length)
-    await writeUnoStats(supabase, gameId, setterId, setterStats)
+    setter = { id: setterId, stats: setterStats }
   }
 
-  // Mercy: No Mercy players who cross the 25-card threshold are knocked out. This runs after
-  // the session write so realtime shows the draw + the elimination together. Attribution goes
-  // to whoever played the Draw card that set the pending penalty (see last_play_player_id).
-  if (rules.mode === 'no_mercy' && newHand.length >= UNO_MERCY_HAND_LIMIT) {
-    const attributionPlayerId = forced ? (session.last_play_player_id ?? null) : null
-    await applyMercyKnockout(
-      supabase,
-      gameId,
-      playerId,
-      newHand.length,
-      playerNames,
-      rules.noMercyWin,
-      attributionPlayerId
-    )
+  // A draw that crosses the Mercy limit AND whose knockout ends the round is ONE finish that carries the draw itself (the
+  // drawn cards, the turn handover, the zeroed hand, the stats): if the finish fails, nothing of the draw was written, so
+  // the drawer's own retry replays it. Writing the draw first and the knockout finish after it would leave a drawer who
+  // cannot retry (the turn has moved on) in a round that never receives its required knockout.
+  const mercyKnockout = rules.mode === 'no_mercy' && newHand.length >= UNO_MERCY_HAND_LIMIT
+  if (mercyKnockout && !((session.eliminated_player_ids as string[] | null) ?? []).includes(playerId)) {
+    const outcome = mercyKnockoutOutcome(session, playerId, rules.noMercyWin)
+    if (outcome.endsRound) {
+      const note = `${playerName(playerNames, playerId)} hit ${newHand.length} cards — knocked out (High Stakes 25-card limit)`
+      const end = mercyKnockoutEnd(session, outcome.standing, note, playerNames)
+      const writes: UnoHandWrite[] = [
+        { player_id: playerId, cards: [], stats: drawerStats },
+        ...(missed ? [{ player_id: missed.playerId, cards: missed.hand }] : []),
+      ]
+      // the setter is credited with the knockout it caused; a seat without a hand row (it left) takes no stats write
+      if (setter && creditableSeat(session, hands, setter.id)) {
+        writes.push({
+          player_id: setter.id,
+          stats: { ...setter.stats, uno_hs_knockouts: (setter.stats.uno_hs_knockouts ?? 0) + 1 },
+        })
+      }
+      // the score reads the hands as the finish leaves them: the penalised seat's hand, and the drawer's (knocked out) hand cleared
+      const handsAfter = missed ? updateHand(hands, missed.playerId, missed.hand) : hands
+      const returnedPile = shuffle([...drawPile, ...newHand])
+      const ended = await finishUnoRound(supabase, gameId, session, {
+        patch: {
+          ...patch,
+          eliminated_player_ids: outcome.nextEliminated,
+          draw_pile: returnedPile,
+          winner_player_id: end.winnerId,
+          status_message: end.statusMessage,
+        },
+        hands: writes,
+        award: {
+          winnerId: end.winnerId,
+          hands: withHandWrites(handsAfter, [{ player_id: playerId, cards: [] }]),
+          eliminatedCount: outcome.nextEliminated.length,
+        },
+        spectatorIds: [playerId],
+      })
+      return finishOutcome(ended)
+    }
   }
 
-  return {}
+  // The session claim, the drawn cards, the missed-UNO penalty, the folded counters (the drawer's and the penalty setter's) and
+  // the Mercy knockout this draw causes (No Mercy: a hand that crosses the 25-card limit; attributed to whoever played the
+  // Draw card that set the pending penalty, see last_play_player_id) are ONE transaction. (A knockout that ends the round was
+  // finished above together with the draw.)
+  const drawWrites: UnoHandWrite[] = [{ player_id: playerId, cards: newHand, stats: drawerStats }]
+  if (missed) drawWrites.push({ player_id: missed.playerId, cards: missed.hand })
+  if (setter) drawWrites.push({ player_id: setter.id, stats: setter.stats })
+  const move = withKnockouts(
+    session,
+    hands,
+    playerNames,
+    { patch, hands: drawWrites },
+    mercyKnockout
+      ? [{ playerId, cards: newHand, attributionPlayerId: forced ? (session.last_play_player_id ?? null) : null }]
+      : []
+  )
+  return persistOutcome(
+    await persistSession(supabase, gameId, move.patch, timerSeconds, session.updated_at, {
+      hands: move.hands,
+      spectatorIds: move.spectatorIds,
+    })
+  )
 }
 
 // ── Keep the drawn card (pass) ──────────────────────────────────────────────────
 export async function processUnoPass(
   supabase: SupabaseClient,
   gameId: string,
-  playerId: string
-): Promise<{ error?: string }> {
-  const { session, hands, timerSeconds, gameDurationSeconds, sessionStartedAt, rules, playerNames } =
-    await loadGameState(supabase, gameId)
+  playerId: string,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean; already?: boolean }> {
+  const {
+    error: loadError,
+    session,
+    hands,
+    timerSeconds,
+    gameDurationSeconds,
+    sessionStartedAt,
+    rules,
+    playerNames,
+  } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
-  if (session.phase === 'finished') return { error: 'Game is finished' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
+  // a delegated timer action that finds the round already finished is idle (typed), not a refusal
+  if (session.phase === 'finished')
+    return observedVersion !== undefined ? { skipped: true, already: true } : { error: 'Game is finished' }
 
-  if (
-    await finalizeIfGameExpired(
-      supabase,
-      gameId,
-      session,
-      hands,
-      playerNames,
-      sessionStartedAt,
-      gameDurationSeconds,
-      rules.teamMode
-    )
-  ) {
-    return { error: "Time's up — the game has ended" }
-  }
+  const expired = await finalizeIfGameExpired(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    sessionStartedAt,
+    gameDurationSeconds,
+    rules.teamMode
+  )
+  if (expired) return expiredPlayResult(expired)
 
   if (session.phase !== 'playing') return { error: 'Resolve the current card first' }
   const currentId = currentPlayerId(session)
@@ -2369,18 +2904,19 @@ export async function processUnoPass(
   const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
   const nextPlayerId = session.turn_order[nextIndex]
 
-  await persistSession(
-    supabase,
-    gameId,
-    {
-      drawn_card_id: null,
-      current_turn_index: nextIndex,
-      status_message: `${playerName(playerNames, playerId)} kept the card — ${playerName(playerNames, nextPlayerId)}'s turn`,
-    },
-    timerSeconds,
-    session.updated_at
+  return persistOutcome(
+    await persistSession(
+      supabase,
+      gameId,
+      {
+        drawn_card_id: null,
+        current_turn_index: nextIndex,
+        status_message: `${playerName(playerNames, playerId)} kept the card — ${playerName(playerNames, nextPlayerId)}'s turn`,
+      },
+      timerSeconds,
+      session.updated_at
+    )
   )
-  return {}
 }
 
 function updateHand(hands: UnoPlayerHand[], playerId: string, cards: UnoCard[]): UnoPlayerHand[] {
@@ -2392,32 +2928,40 @@ export async function processUnoChoose(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  color: UnoColor
-): Promise<{ error?: string }> {
-  const { session, hands, timerSeconds, gameDurationSeconds, sessionStartedAt, rules, playerNames } =
-    await loadGameState(supabase, gameId)
+  color: UnoColor,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
+  const {
+    error: loadError,
+    session,
+    hands,
+    timerSeconds,
+    gameDurationSeconds,
+    sessionStartedAt,
+    rules,
+    playerNames,
+  } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
 
   // Wild Color Roulette resolves through the same endpoint but takes a different flow — the
   // player reveals cards from the pile until they hit their named colour. Dispatch early.
   if (session.phase === 'color_roulette') {
-    return processUnoColorRoulette(supabase, gameId, playerId, color)
+    return processUnoColorRoulette(supabase, gameId, playerId, color, observedVersion)
   }
 
-  if (
-    await finalizeIfGameExpired(
-      supabase,
-      gameId,
-      session,
-      hands,
-      playerNames,
-      sessionStartedAt,
-      gameDurationSeconds,
-      rules.teamMode
-    )
-  ) {
-    return { error: "Time's up — the game has ended" }
-  }
+  const expired = await finalizeIfGameExpired(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    sessionStartedAt,
+    gameDurationSeconds,
+    rules.teamMode
+  )
+  if (expired) return expiredPlayResult(expired)
 
   if (session.phase !== 'choose_color') return { error: 'Not choosing a colour' }
 
@@ -2467,11 +3011,11 @@ export async function processUnoChoose(
         status_message: status,
       },
       timerSeconds,
-      session.updated_at
+      session.updated_at,
+      // the Wild's colour change is credited in the same transaction as the move
+      { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
     )
-    if (persisted.error) return { error: persisted.error }
-    if (persisted.won) await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
-    return {}
+    return persistOutcome(persisted)
   }
 
   // Wild Color Roulette — the mover doesn't pick a colour; the NEXT player does. This branch
@@ -2492,11 +3036,11 @@ export async function processUnoChoose(
         status_message: `${playerName(playerNames, nextPlayerId)} — pick a colour to reveal until`,
       },
       timerSeconds,
-      session.updated_at
+      session.updated_at,
+      // the Wild's colour change is credited in the same transaction as the move
+      { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
     )
-    if (persisted.error) return { error: persisted.error }
-    if (persisted.won) await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
-    return {}
+    return persistOutcome(persisted)
   }
 
   if (session.pending_wild === 'wild_draw4') {
@@ -2518,12 +3062,11 @@ export async function processUnoChoose(
           status_message: status,
         },
         timerSeconds,
-        session.updated_at
+        session.updated_at,
+        // the Wild's colour change is credited in the same transaction as the move
+        { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
       )
-      if (persisted.error) return { error: persisted.error }
-      if (persisted.won)
-        await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
-      return {}
+      return persistOutcome(persisted)
     }
     // Stacking (or challenge disabled): the penalty passes to the next player, who may stack
     // another Wild Draw Four (when stacking is on), draw the accumulated total, or — when the
@@ -2550,11 +3093,11 @@ export async function processUnoChoose(
         status_message: status,
       },
       timerSeconds,
-      session.updated_at
+      session.updated_at,
+      // the Wild's colour change is credited in the same transaction as the move
+      { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
     )
-    if (persisted.error) return { error: persisted.error }
-    if (persisted.won) await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
-    return {}
+    return persistOutcome(persisted)
   }
 
   // Plain Wild: colour set, play passes on.
@@ -2571,11 +3114,11 @@ export async function processUnoChoose(
       status_message: `${playerName(playerNames, nextPlayerId)}'s turn — match ${UNO_COLOR_LABELS[color]}`,
     },
     timerSeconds,
-    session.updated_at
+    session.updated_at,
+    // the Wild's colour change is credited in the same transaction as the move
+    { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
   )
-  if (persisted.error) return { error: persisted.error }
-  if (persisted.won) await writeUnoStats(supabase, gameId, playerId, foldUnoChoose(currentUnoStats(hands, playerId)))
-  return {}
+  return persistOutcome(persisted)
 }
 
 // ── Wild Color Roulette ────────────────────────────────────────────────────────
@@ -2590,25 +3133,36 @@ export async function processUnoColorRoulette(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  color: UnoColor
-): Promise<{ error?: string }> {
-  const { session, hands, timerSeconds, gameDurationSeconds, sessionStartedAt, rules, playerNames } =
-    await loadGameState(supabase, gameId)
+  color: UnoColor,
+  /** the version a delegated timer action observed overdue (processUnoChoose checked it on ITS read; this helper reads again) */
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
+  const {
+    error: loadError,
+    session,
+    hands,
+    timerSeconds,
+    gameDurationSeconds,
+    sessionStartedAt,
+    rules,
+    playerNames,
+  } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
-  if (
-    await finalizeIfGameExpired(
-      supabase,
-      gameId,
-      session,
-      hands,
-      playerNames,
-      sessionStartedAt,
-      gameDurationSeconds,
-      rules.teamMode
-    )
-  ) {
-    return { error: "Time's up — the game has ended" }
-  }
+  // The target can have picked between processUnoChoose's read and this one: the automatic pick must not overwrite that choice
+  // (nor restart its deadline), so the observed version is checked again on THIS read.
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
+  const expired = await finalizeIfGameExpired(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    sessionStartedAt,
+    gameDurationSeconds,
+    rules.teamMode
+  )
+  if (expired) return expiredPlayResult(expired)
   if (session.phase !== 'color_roulette') return { error: 'No Color Roulette pending' }
   if (session.color_roulette_player_id !== playerId) return { error: 'Not your Color Roulette' }
   if (!UNO_COLORS.includes(color)) return { error: 'Choose a colour' }
@@ -2629,7 +3183,7 @@ export async function processUnoColorRoulette(
     timerSeconds,
     session.updated_at
   )
-  if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
+  if (!persisted.won) return persisted.error ? { error: persisted.error } : { skipped: true }
   return {}
 }
 
@@ -2648,7 +3202,7 @@ async function processUnoColorRouletteReveal(
   playerNames: Map<string, string>,
   rules: UnoRules,
   timerSeconds: number
-): Promise<{ error?: string }> {
+): Promise<{ error?: string; skipped?: boolean }> {
   const color = session.required_color as UnoColor | null
   if (!color) return { error: 'Pick a colour first' }
 
@@ -2665,38 +3219,40 @@ async function processUnoColorRouletteReveal(
     // On No Mercy the round can't meaningfully continue from here, so end it via
     // lowest-hand-wins. Classic falls back to "no colour found, next player's turn".
     if (rules.mode === 'no_mercy') {
-      await finishByLowestHand(
+      const ended = await finishByLowestHand(
         supabase,
         gameId,
-        { ...session, draw_pile: pile, discard_pile: discard } as UnoSession,
+        session,
         hands,
         playerNames,
         `Deck ran out mid-Roulette (no ${UNO_COLOR_LABELS[color]}) —`,
-        rules.teamMode
+        rules.teamMode,
+        { patch: { draw_pile: pile, discard_pile: discard } }
       )
-      return {}
+      return finishOutcome(ended)
     }
     const direction = session.direction < 0 ? -1 : 1
     const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
     const nextPlayerId = session.turn_order[nextIndex]
     const status = `${playerName(playerNames, playerId)} — pile ran out, no ${UNO_COLOR_LABELS[color]} · ${playerName(playerNames, nextPlayerId)}'s turn`
-    await persistSession(
-      supabase,
-      gameId,
-      {
-        draw_pile: pile,
-        discard_pile: discard,
-        pending_wild: null,
-        color_roulette_player_id: null,
-        color_roulette_reveals: null,
-        phase: 'playing',
-        current_turn_index: nextIndex,
-        status_message: status,
-      },
-      timerSeconds,
-      session.updated_at
+    return persistOutcome(
+      await persistSession(
+        supabase,
+        gameId,
+        {
+          draw_pile: pile,
+          discard_pile: discard,
+          pending_wild: null,
+          color_roulette_player_id: null,
+          color_roulette_reveals: null,
+          phase: 'playing',
+          current_turn_index: nextIndex,
+          status_message: status,
+        },
+        timerSeconds,
+        session.updated_at
+      )
     )
-    return {}
   }
 
   const card = pile.pop()!
@@ -2709,45 +3265,26 @@ async function processUnoColorRouletteReveal(
   // unrelated draws would silently earn either trophy on a mid-round roulette.
   const priorReveals = session.color_roulette_reveals ?? 0
   const revealCount = priorReveals + 1
+  // The caster is whoever played the Wild Colour Roulette (credited with the reveal count and any knockout).
+  const casterId = session.last_play_player_id ?? null
 
+  let patch: Partial<UnoSession>
   if (!matched) {
     // Keep revealing — same seat, same phase; the card lands in the hand and the player
     // clicks Draw again for the next reveal.
-    const persisted = await persistSession(
-      supabase,
-      gameId,
-      {
-        draw_pile: pile,
-        discard_pile: discard,
-        color_roulette_reveals: revealCount,
-        status_message: `${playerName(playerNames, playerId)} revealed a ${cardLabel(card)} — still hunting ${UNO_COLOR_LABELS[color]}`,
-      },
-      timerSeconds,
-      session.updated_at
-    )
-    if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
-    await writeHand(supabase, gameId, playerId, targetHand)
-
-    // A long unlucky reveal streak can push the target past 25 mid-roulette — same Mercy
-    // check as the match branch. Attribution: the Colour Roulette caster.
-    if (rules.mode === 'no_mercy' && targetHand.length >= UNO_MERCY_HAND_LIMIT) {
-      const casterId = session.last_play_player_id ?? null
-      await applyMercyKnockout(supabase, gameId, playerId, targetHand.length, playerNames, rules.noMercyWin, casterId)
+    patch = {
+      draw_pile: pile,
+      discard_pile: discard,
+      color_roulette_reveals: revealCount,
+      status_message: `${playerName(playerNames, playerId)} revealed a ${cardLabel(card)}${rouletteHuntNote(UNO_COLOR_LABELS[color])}`,
     }
-    return {}
-  }
-
-  // Match: resolve the roulette. Card lands in hand, required_color persists (the next
-  // player must match this colour on their normal turn), turn advances.
-  const direction = session.direction < 0 ? -1 : 1
-  const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
-  const nextPlayerId = session.turn_order[nextIndex]
-  const status = `${playerName(playerNames, playerId)} hit ${UNO_COLOR_LABELS[color]} — ${playerName(playerNames, nextPlayerId)}'s turn`
-
-  const persisted = await persistSession(
-    supabase,
-    gameId,
-    {
+  } else {
+    // Match: resolve the roulette. Card lands in hand, required_color persists (the next
+    // player must match this colour on their normal turn), turn advances.
+    const direction = session.direction < 0 ? -1 : 1
+    const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
+    const nextPlayerId = session.turn_order[nextIndex]
+    patch = {
       draw_pile: pile,
       discard_pile: discard,
       pending_wild: null,
@@ -2755,30 +3292,79 @@ async function processUnoColorRouletteReveal(
       color_roulette_reveals: null,
       phase: 'playing',
       current_turn_index: nextIndex,
-      status_message: status,
-    },
-    timerSeconds,
-    session.updated_at
+      status_message: `${playerName(playerNames, playerId)} hit ${UNO_COLOR_LABELS[color]} — ${playerName(playerNames, nextPlayerId)}'s turn`,
+    }
+  }
+  // the caster's running max reveal count lands only with a match (the reveal that resolves the roulette)
+  const casterRevealStats = (): Record<string, number> | null => {
+    if (!matched || revealCount <= 0 || !casterId || casterId === playerId) return null
+    const stats = { ...currentUnoStats(hands, casterId) }
+    bumpMaxU(stats, 'uno_hs_max_roulette_dealt', revealCount)
+    return stats
+  }
+
+  // Mercy: a reveal can push the target past the knockout limit (a long unlucky streak mid-roulette, or the matching card).
+  const mercyKnockout = rules.mode === 'no_mercy' && targetHand.length >= UNO_MERCY_HAND_LIMIT
+  // A reveal whose knockout ENDS the round is ONE finish that carries the reveal itself (the card, the turn handover, the
+  // Roulette close, the zeroed hand, the caster's stats and knockout credit): if the finish fails or loses its claim,
+  // nothing of the reveal was written, so the target's own retry replays it. Writing the reveal first and the knockout
+  // after would leave a target who cannot retry (the turn moved on, or the reveal consumed) in a round that never ends.
+  if (mercyKnockout && !((session.eliminated_player_ids as string[] | null) ?? []).includes(playerId)) {
+    const outcome = mercyKnockoutOutcome(session, playerId, rules.noMercyWin)
+    if (outcome.endsRound) {
+      const note = `${playerName(playerNames, playerId)} hit ${targetHand.length} cards — knocked out (High Stakes 25-card limit)`
+      const end = mercyKnockoutEnd(session, outcome.standing, note, playerNames)
+      const writes: UnoHandWrite[] = [{ player_id: playerId, cards: [] }]
+      // the caster is credited with the knockout it caused; a seat without a hand row (it left) takes no stats write
+      if (casterId && casterId !== playerId && hands.some((h) => h.player_id === casterId)) {
+        const stats = casterRevealStats() ?? { ...currentUnoStats(hands, casterId) }
+        writes.push({ player_id: casterId, stats: { ...stats, uno_hs_knockouts: (stats.uno_hs_knockouts ?? 0) + 1 } })
+      }
+      const ended = await finishUnoRound(supabase, gameId, session, {
+        patch: {
+          ...patch,
+          // the round is over whichever card ended it: a nonmatching reveal's patch kept the Roulette open (and counted
+          // the reveal), so close it here exactly as a matching reveal does
+          pending_wild: null,
+          color_roulette_player_id: null,
+          color_roulette_reveals: null,
+          eliminated_player_ids: outcome.nextEliminated,
+          draw_pile: shuffle([...pile, ...targetHand]),
+          winner_player_id: end.winnerId,
+          status_message: end.statusMessage,
+        },
+        hands: writes,
+        award: {
+          winnerId: end.winnerId,
+          hands: withHandWrites(hands, [{ player_id: playerId, cards: [] }]),
+          eliminatedCount: outcome.nextEliminated.length,
+        },
+        spectatorIds: [playerId],
+      })
+      return finishOutcome(ended)
+    }
+  }
+
+  // The session claim, the revealed card in the target's hand, the caster's running max reveal count (High Stakes: it
+  // lands only with a match; unoFacts turns it into Roulette Master (>=5) and Roulette Executioner (>=8)) and a Mercy
+  // knockout that does not end the round (attribution: the Colour Roulette caster) are ONE transaction.
+  // (A knockout that ends the round was finished above together with the reveal.)
+  const casterStats = casterRevealStats()
+  const revealWrites: UnoHandWrite[] = [{ player_id: playerId, cards: targetHand }]
+  if (casterId && casterStats) revealWrites.push({ player_id: casterId, stats: casterStats })
+  const move = withKnockouts(
+    session,
+    hands,
+    playerNames,
+    { patch, hands: revealWrites },
+    mercyKnockout ? [{ playerId, cards: targetHand, attributionPlayerId: casterId }] : []
   )
-  if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
-  await writeHand(supabase, gameId, playerId, targetHand)
-
-  // High Stakes — record the largest single roulette reveal count on the CASTER's row
-  // (last_play_player_id captured whoever played the Wild Colour Roulette). unoFacts turns
-  // this into Roulette Master (>=5) and Roulette Executioner (>=8).
-  const casterId = session.last_play_player_id ?? null
-  if (revealCount > 0 && casterId && casterId !== playerId) {
-    const casterStats = { ...currentUnoStats(hands, casterId) }
-    bumpMaxU(casterStats, 'uno_hs_max_roulette_dealt', revealCount)
-    await writeUnoStats(supabase, gameId, casterId, casterStats)
-  }
-
-  // Mercy: revealing a huge stack of cards can push the target past the knockout limit.
-  // Attribution: the Colour Roulette caster (whoever played the wild that queued this phase).
-  if (rules.mode === 'no_mercy' && targetHand.length >= UNO_MERCY_HAND_LIMIT) {
-    await applyMercyKnockout(supabase, gameId, playerId, targetHand.length, playerNames, rules.noMercyWin, casterId)
-  }
-  return {}
+  return persistOutcome(
+    await persistSession(supabase, gameId, move.patch, timerSeconds, session.updated_at, {
+      hands: move.hands,
+      spectatorIds: move.spectatorIds,
+    })
+  )
 }
 
 // ── Wild Draw Four challenge ──────────────────────────────────────────────────────
@@ -2786,26 +3372,34 @@ export async function processUnoChallenge(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  challenge: boolean
-): Promise<{ error?: string }> {
-  const { session, hands, timerSeconds, gameDurationSeconds, sessionStartedAt, rules, playerNames } =
-    await loadGameState(supabase, gameId)
+  challenge: boolean,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
+  const {
+    error: loadError,
+    session,
+    hands,
+    timerSeconds,
+    gameDurationSeconds,
+    sessionStartedAt,
+    rules,
+    playerNames,
+  } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
 
-  if (
-    await finalizeIfGameExpired(
-      supabase,
-      gameId,
-      session,
-      hands,
-      playerNames,
-      sessionStartedAt,
-      gameDurationSeconds,
-      rules.teamMode
-    )
-  ) {
-    return { error: "Time's up — the game has ended" }
-  }
+  const expired = await finalizeIfGameExpired(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    sessionStartedAt,
+    gameDurationSeconds,
+    rules.teamMode
+  )
+  if (expired) return expiredPlayResult(expired)
 
   // Challengeable either in the dedicated window (challenge-only games) or, when stacking is on,
   // while a Wild Draw Four penalty sits pending on the current player in normal play.
@@ -2863,11 +3457,10 @@ export async function processUnoChallenge(
         status_message: `${playerName(playerNames, playerId)} drew ${penalty} — ${playerName(playerNames, afterId)}'s turn`,
       }),
       timerSeconds,
-      session.updated_at
+      session.updated_at,
+      { hands: [{ player_id: playerId, cards: drawResult.hand }] }
     )
-    if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
-    await writeHand(supabase, gameId, playerId, drawResult.hand)
-    return {}
+    return persistOutcome(persisted)
   }
 
   // Challenge: reveal the WD4 player's hand; did they hold a card of the previous colour?
@@ -2892,18 +3485,19 @@ export async function processUnoChallenge(
         status_message: `Challenge won — ${playerName(playerNames, wd4PlayerId)} was hiding a ${prevLabel} card! ${playerName(playerNames, wd4PlayerId)} draws ${penalty}. ${playerName(playerNames, playerId)}'s turn${colorHint}`,
       }),
       timerSeconds,
-      session.updated_at
+      session.updated_at,
+      {
+        hands: [
+          { player_id: wd4PlayerId, cards: drawResult.hand },
+          // The challenger correctly called the bluff — "Challenger".
+          {
+            player_id: playerId,
+            stats: foldUnoEvent(currentUnoStats(hands, playerId), 'uno_challenges_won'),
+          },
+        ],
+      }
     )
-    if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
-    await writeHand(supabase, gameId, wd4PlayerId, drawResult.hand)
-    // The challenger correctly called the bluff — "Challenger".
-    await writeUnoStats(
-      supabase,
-      gameId,
-      playerId,
-      foldUnoEvent(currentUnoStats(hands, playerId), 'uno_challenges_won')
-    )
-    return {}
+    return persistOutcome(persisted)
   }
 
   // Challenge fails: challenger draws the pending total plus the failed-challenge extra
@@ -2929,20 +3523,23 @@ export async function processUnoChallenge(
       status_message: `Challenge lost — ${wd4Name} had no ${failLabel} card. ${playerName(playerNames, playerId)} draws ${drawn.length}. ${playerName(playerNames, afterId)}'s turn`,
     }),
     timerSeconds,
-    session.updated_at
+    session.updated_at,
+    {
+      hands: [
+        { player_id: playerId, cards: failHand },
+        // The Wild Draw Four was legal — the WD4 player survived a challenge on their own Draw Four.
+        ...(wd4PlayerId
+          ? [
+              {
+                player_id: wd4PlayerId,
+                stats: foldUnoEvent(currentUnoStats(hands, wd4PlayerId), 'uno_bluff_survived'),
+              },
+            ]
+          : []),
+      ],
+    }
   )
-  if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
-  await writeHand(supabase, gameId, playerId, failHand)
-  // The Wild Draw Four was legal — the WD4 player survived a challenge on their own Draw Four.
-  if (wd4PlayerId) {
-    await writeUnoStats(
-      supabase,
-      gameId,
-      wd4PlayerId,
-      foldUnoEvent(currentUnoStats(hands, wd4PlayerId), 'uno_bluff_survived')
-    )
-  }
-  return {}
+  return persistOutcome(persisted)
 }
 
 // ── 0-7 rule: seven swap ────────────────────────────────────────────────────────
@@ -2950,26 +3547,34 @@ export async function processUnoSwap(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string,
-  targetId: string
-): Promise<{ error?: string }> {
-  const { session, hands, timerSeconds, gameDurationSeconds, sessionStartedAt, rules, playerNames } =
-    await loadGameState(supabase, gameId)
+  targetId: string,
+  observedVersion?: string
+): Promise<{ error?: string; skipped?: boolean; stale?: boolean }> {
+  const {
+    error: loadError,
+    session,
+    hands,
+    timerSeconds,
+    gameDurationSeconds,
+    sessionStartedAt,
+    rules,
+    playerNames,
+  } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
+  if (turnNoLongerDue(session, observedVersion)) return STALE_TURN_RESULT
 
-  if (
-    await finalizeIfGameExpired(
-      supabase,
-      gameId,
-      session,
-      hands,
-      playerNames,
-      sessionStartedAt,
-      gameDurationSeconds,
-      rules.teamMode
-    )
-  ) {
-    return { error: "Time's up — the game has ended" }
-  }
+  const expired = await finalizeIfGameExpired(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    sessionStartedAt,
+    gameDurationSeconds,
+    rules.teamMode
+  )
+  if (expired) return expiredPlayResult(expired)
 
   if (session.phase !== 'swap_target') return { error: 'No hand swap pending' }
 
@@ -2980,6 +3585,9 @@ export async function processUnoSwap(
   if (((session.eliminated_player_ids as string[] | null) ?? []).includes(targetId)) {
     return { error: 'That player is knocked out' }
   }
+  // A departed Team-Up seat keeps a visible hand until the leave's delete lands: swapping with it would write cards into a row that
+  // is about to vanish (the swapper's old hand would be lost, or the leave's cleanup would delete it).
+  if (unoLeftPlayerIds(session).includes(targetId)) return { error: 'That player has left the game' }
   if (unoHandCount(hands, targetId) === 0) return { error: 'That player has no cards to swap' }
 
   const myCards = handForPlayer(hands, playerId)
@@ -2994,37 +3602,63 @@ export async function processUnoSwap(
   // A swap can leave a player on exactly one card — they now owe an "UNO" call.
   const swapPending = theirCards.length === 1 ? playerId : myCards.length === 1 ? targetId : null
 
-  const persisted = await persistSession(
-    supabase,
-    gameId,
-    {
-      phase: 'playing',
-      current_turn_index: nextIndex,
-      uno_pending_player: swapPending,
-      uno_called: false,
-      status_message: `${playerName(playerNames, playerId)} swapped hands with ${playerName(playerNames, targetId)} — ${playerName(playerNames, nextPlayerId)}'s turn`,
-    },
-    timerSeconds,
-    session.updated_at
-  )
-  if (!persisted.won) return persisted.error ? { error: persisted.error } : {}
-
-  await writeHand(supabase, gameId, playerId, theirCards)
-  await writeHand(supabase, gameId, targetId, myCards)
-
-  // Mercy: a 7-swap can hand a player 25+ cards — knock them out. The swapper CHOSE to take
-  // the pile, so no attribution to another player; the target only crosses the threshold if
-  // the swapper's own hand was already at the limit, so attribute that back to the swapper.
-  if (rules.mode === 'no_mercy') {
-    if (theirCards.length >= UNO_MERCY_HAND_LIMIT) {
-      await applyMercyKnockout(supabase, gameId, playerId, theirCards.length, playerNames, rules.noMercyWin, null)
-    }
-    if (myCards.length >= UNO_MERCY_HAND_LIMIT) {
-      await applyMercyKnockout(supabase, gameId, targetId, myCards.length, playerNames, rules.noMercyWin, playerId)
-    }
+  const swapPatch: Partial<UnoSession> = {
+    phase: 'playing',
+    current_turn_index: nextIndex,
+    uno_pending_player: swapPending,
+    uno_called: false,
+    status_message: `${playerName(playerNames, playerId)} swapped hands with ${playerName(playerNames, targetId)} — ${playerName(playerNames, nextPlayerId)}'s turn`,
   }
 
-  return {}
+  // Mercy: a 7-swap can hand a player 25+ cards — knock them out. The swapper CHOSE to take the pile, so no
+  // attribution to another player; the target only crosses the threshold if the swapper's own hand was already at the
+  // limit, so attribute that back to the swapper. When the knockouts end the round, the swap and the knockouts are ONE
+  // finish (a failed or lost finish writes nothing, so the swapper can retry the swap).
+  const knockoutCandidates: MercyKnockoutCandidate[] = []
+  if (rules.mode === 'no_mercy') {
+    if (theirCards.length >= UNO_MERCY_HAND_LIMIT) {
+      knockoutCandidates.push({ playerId, count: theirCards.length, attributionPlayerId: null })
+    }
+    if (myCards.length >= UNO_MERCY_HAND_LIMIT) {
+      knockoutCandidates.push({ playerId: targetId, count: myCards.length, attributionPlayerId: playerId })
+    }
+  }
+  const terminal = planTerminalMercyKnockouts(session, knockoutCandidates, rules.noMercyWin)
+  if (terminal) {
+    return finishMoveWithKnockouts(supabase, gameId, session, hands, playerNames, terminal, {
+      patch: swapPatch,
+      hands: [
+        { player_id: playerId, cards: theirCards },
+        { player_id: targetId, cards: myCards },
+      ],
+    })
+  }
+
+  // The swap, both hands and the knockouts it causes that do NOT end the round (a knocked-out seat is a spectator, its cards
+  // back in the deck) are ONE transaction. (A knockout that ended the round was finished above together with the swap.)
+  const move = withKnockouts(
+    session,
+    hands,
+    playerNames,
+    {
+      patch: swapPatch,
+      hands: [
+        { player_id: playerId, cards: theirCards },
+        { player_id: targetId, cards: myCards },
+      ],
+    },
+    knockoutCandidates.map((k) => ({
+      playerId: k.playerId,
+      cards: k.playerId === playerId ? theirCards : myCards,
+      attributionPlayerId: k.attributionPlayerId,
+    }))
+  )
+  return persistOutcome(
+    await persistSession(supabase, gameId, move.patch, timerSeconds, session.updated_at, {
+      hands: move.hands,
+      spectatorIds: move.spectatorIds,
+    })
+  )
 }
 
 // ── UNO call ──────────────────────────────────────────────────────────────────
@@ -3032,8 +3666,13 @@ export async function processUnoCall(
   supabase: SupabaseClient,
   gameId: string,
   playerId: string
-): Promise<{ error?: string }> {
-  const { data: sessionRaw } = await supabase.from('uno_sessions').select('*').eq('game_id', gameId).maybeSingle()
+): Promise<{ error?: string; skipped?: boolean }> {
+  const { data: sessionRaw, error: readError } = await supabase
+    .from('uno_sessions')
+    .select('*')
+    .eq('game_id', gameId)
+    .maybeSingle()
+  if (readError) return { error: internalErrorMessage('uno', readError) }
   const session = sessionRaw as UnoSession | null
   if (!session) return { error: 'Session not found' }
   if (session.uno_pending_player !== playerId) return { error: 'Nothing to call' }
@@ -3042,58 +3681,336 @@ export async function processUnoCall(
   const { data: playerRow } = await supabase.from('players').select('name').eq('id', playerId).maybeSingle()
   const nm = playerRow?.name ?? 'A player'
 
-  const { data: landed } = await supabase
-    .from('uno_sessions')
-    .update({ uno_called: true, status_message: `${nm} called last card! 🎉`, updated_at: new Date().toISOString() })
+  // The call and its stats credit are ONE version-checked move (apply_uno_move): the counters are read here and written WITH
+  // the claim, so a move that lands in between (a Jump-In that committed new counters) changes the version, this call loses
+  // (skipped) instead of restoring an older counter object over the move's. Only the stats CREDIT depends on this read
+  // (best-effort): a failed read leaves handRow empty, which writes no stats (so it can never overwrite a concurrent move's
+  // counters) and still lets the call itself be claimed.
+  const { data: handRow } = await supabase
+    .from('uno_player_hands')
+    .select('stats')
     .eq('game_id', gameId)
-    .eq('updated_at', session.updated_at)
-    .select('game_id')
-  // Correctly called UNO on the second-to-last card via the standalone button — "UNO!". Only when
-  // the call actually landed (CAS won), and read/written here since this path skips loadGameState.
-  if ((landed?.length ?? 0) > 0) {
-    const { data: handRow } = await supabase
-      .from('uno_player_hands')
-      .select('stats')
-      .eq('game_id', gameId)
-      .eq('player_id', playerId)
-      .maybeSingle()
-    const prev = ((handRow?.stats as UnoRoundStats | null) ?? {}) as UnoRoundStats
-    await writeUnoStats(supabase, gameId, playerId, foldUnoEvent(prev, 'uno_uno_calls'))
-  }
-  return {}
+    .eq('player_id', playerId)
+    .maybeSingle()
+  const prev = ((handRow?.stats as UnoRoundStats | null) ?? {}) as UnoRoundStats
+  return persistOutcome(
+    await persistSession(
+      supabase,
+      gameId,
+      { uno_called: true, status_message: `${nm} called last card! 🎉` },
+      0,
+      session.updated_at,
+      {
+        hands: handRow ? [{ player_id: playerId, stats: foldUnoEvent(prev, 'uno_uno_calls') }] : [],
+        // the call does not restart the turn timer
+        keepDeadline: true,
+        // a failed counter write must not undo the call itself
+        bestEffortStats: true,
+      }
+    )
+  )
 }
 
 // ── Turn / game expiry ────────────────────────────────────────────────────────
+/**
+ * Timer poke. `skipped` alone means nothing to do (a finished round, a turn that is not yet due); `conflict` means the
+ * poke lost its finish to another request (a move, a finish, a rematch). The route answers that with HTTP 200 `{ ok, skipped, conflict: true }`,
+ * NOT 409: an installed mobile client reloads the game only after a 2xx.
+ */
 export async function processUnoExpireTurn(
   supabase: SupabaseClient,
   gameId: string
-): Promise<{ error?: string; skipped?: boolean }> {
-  const { session, hands, timerSeconds, gameDurationSeconds, sessionStartedAt, rules, playerNames } =
-    await loadGameState(supabase, gameId)
-  if (!session) return { error: 'Session not found' }
-  if (session.phase === 'finished') return { skipped: true }
+): Promise<{ error?: string; skipped?: boolean; conflict?: boolean }> {
+  const result = await expireUnoTurn(supabase, gameId)
+  if (result.skipped && !result.idle) return { skipped: true, conflict: true }
+  if (result.idle) return { skipped: true }
+  return result
+}
 
-  if (
-    await finalizeIfGameExpired(
+const UNO_EXPIRY_MAX_ATTEMPTS = 3
+
+/** The overdue turn an attempt observed: seat index, phase and deadline instant. */
+type UnoObservedTurn = { index: number; phase: string; deadlineMs: number }
+type UnoExpiryAttempt = {
+  error?: string
+  skipped?: boolean
+  idle?: boolean
+  retry?: boolean
+  /** set with `retry` when the retry is for that same overdue turn: the next attempt must find it still on turn */
+  turn?: UnoObservedTurn
+}
+
+/**
+ * Bounded retry around one expiry attempt. Two things send it round again with a fresh read, never to the client (an installed
+ * mobile timer pokes once per deadline, so an all-mobile table would stall): (1) the claim was lost to a version bump that left
+ * the SAME seat on turn with the SAME still-overdue deadline (a stats-only UNO call); the retry re-observes that same
+ * turn+deadline pair, so it can never act on a turn it did not observe; (2) an idle answer for a round whose whole-game deadline
+ * has run out meanwhile (the idle answer hid it): the next attempt finishes the round. Anything else (turn moved on, round
+ * finished, deadline no longer due) is answered as it is; exhausted attempts stay a conflict.
+ */
+async function expireUnoTurn(
+  supabase: SupabaseClient,
+  gameId: string
+): Promise<{ error?: string; skipped?: boolean; idle?: boolean }> {
+  let last: UnoExpiryAttempt = { skipped: true }
+  // the overdue turn the previous attempt asked to be retried for: the retry must not act on a different turn
+  let expectTurn: UnoObservedTurn | undefined
+  // The round (games.session_started_at) the FIRST attempt loaded: a later attempt that finds another round (Play Again + Start
+  // while a claim was lost) answers a conflict instead of acting on that round's turn or deadline with its own version.
+  let expectRound: { startedAt: string | null } | undefined
+  for (let attempt = 0; attempt < UNO_EXPIRY_MAX_ATTEMPTS; attempt++) {
+    last = await expireUnoTurnOnce(
       supabase,
       gameId,
-      session,
-      hands,
-      playerNames,
-      sessionStartedAt,
-      gameDurationSeconds,
-      rules.teamMode
+      expectTurn,
+      attempt > 0,
+      expectRound,
+      (startedAt) => {
+        expectRound ??= { startedAt }
+      },
+      (turn) => {
+        // The FIRST overdue turn any attempt observes is the identity for every later attempt, however that attempt ends (an idle
+        // answer for a not-yet-due replacement included): a later attempt that finds a REPLACEMENT turn overdue is a conflict,
+        // never an expiry of the turn nobody observed. A version-only change keeps the same identity and is still retried.
+        expectTurn ??= turn
+      }
     )
-  ) {
-    return {}
+    if (last.retry && last.turn) expectTurn = last.turn
+    if (last.retry) {
+      last = { skipped: true }
+      continue
+    }
+    if (!last.idle) break
+    // Every idle answer (finished, not due, stale, replaced) checks the whole-game deadline at the moment of answering.
+    const { data: row, error: rowError } = await supabase
+      .from('uno_sessions')
+      .select('phase')
+      .eq('game_id', gameId)
+      .maybeSingle()
+    if (rowError) return { error: internalErrorMessage('uno', rowError) }
+    if (!row) return { skipped: true }
+    if (row.phase === 'finished') break
+    const { data: gameNow, error: gameError } = await supabase
+      .from('games')
+      .select('session_started_at, game_duration_seconds')
+      .eq('id', gameId)
+      .maybeSingle()
+    if (gameError) return { error: internalErrorMessage('uno', gameError) }
+    if (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds)) {
+      last = { skipped: true }
+      continue
+    }
+    // The answer is decided from the LAST read: the turn deadline can pass during the reads above (the attempt checked it
+    // once, before them), and an idle answer for an overdue turn leaves it unexpired until another poke. Read it again at the
+    // moment of answering; an overdue turn goes round again (a conflict once the attempts run out), never idle.
+    const { data: latest, error: latestError } = await supabase
+      .from('uno_sessions')
+      .select('phase, turn_deadline_at')
+      .eq('game_id', gameId)
+      .maybeSingle()
+    if (latestError) return { error: internalErrorMessage('uno', latestError) }
+    if (!latest) return { skipped: true }
+    if (latest.phase === 'finished') break
+    // Both deadlines are rechecked after this last read: the whole-game deadline can run out during it too.
+    if (
+      (latest.turn_deadline_at && new Date(latest.turn_deadline_at as string) <= new Date()) ||
+      (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds))
+    ) {
+      last = { skipped: true }
+      continue
+    }
+    break
+  }
+  const { retry: _retry, turn: _turn, ...answer } = last
+  return answer
+}
+
+async function expireUnoTurnOnce(
+  supabase: SupabaseClient,
+  gameId: string,
+  expectTurn?: UnoObservedTurn,
+  /** a retry: an earlier attempt of this request already observed a round, so a session that is gone now was reset under it */
+  observedRound = false,
+  /** the round the request's first attempt loaded: a different one now is a lost claim (conflict), never an expiry of the new round */
+  expectRound?: { startedAt: string | null },
+  /** called with the round (games.session_started_at) this attempt loaded, once its session exists */
+  onRound?: (startedAt: string | null) => void,
+  /** called with the overdue turn this attempt observed, before it acts on it */
+  onObservedTurn?: (turn: UnoObservedTurn) => void
+): Promise<UnoExpiryAttempt> {
+  const {
+    error: loadError,
+    session,
+    hands,
+    timerSeconds,
+    gameDurationSeconds,
+    sessionStartedAt,
+    rules,
+    playerNames,
+  } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
+  // Play Again cleared the session between this request's attempts: a lost claim (a conflict, as the rechecks answer it), not a
+  // refusal. An initial request with no session keeps 'Session not found'; a failed read above stays an error.
+  if (!session) return observedRound ? { skipped: true } : { error: 'Session not found' }
+  onRound?.(sessionStartedAt)
+  if (expectRound && expectRound.startedAt !== sessionStartedAt) return { skipped: true }
+  if (session.phase === 'finished') return { skipped: true, idle: true }
+
+  // The expiry's own outcome decides the answer: a committed finish is success, a lost claim is a conflict and a failed
+  // write is an error (a null result means the game timer has not run out, so the turn deadline is checked next).
+  const expired = await finalizeIfGameExpired(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    sessionStartedAt,
+    gameDurationSeconds,
+    rules.teamMode
+  )
+  if (expired) {
+    // finished by someone else in the meantime: the round is over, exactly as for a session read as finished
+    if (expired.already) return { skipped: true, idle: true }
+    // A plain lost claim (no error, no round mismatch): a standalone UNO call can commit between this read and the whole-game
+    // finish, moving the version without touching either deadline. The game deadline is still run out, so go round again with
+    // a fresh read (bounded by the attempts) instead of leaving the round active until another request. A session that is gone
+    // or already finished keeps its own answer.
+    if (!expired.won && !expired.error && !expired.roundMismatch) {
+      const { data: now, error: nowError } = await supabase
+        .from('uno_sessions')
+        .select('phase')
+        .eq('game_id', gameId)
+        .maybeSingle()
+      if (nowError) return { error: internalErrorMessage('uno', nowError) }
+      if (!now) return { skipped: true }
+      if (now.phase === 'finished') return { skipped: true, idle: true }
+      return { skipped: true, retry: true }
+    }
+    return finishOutcome(expired)
   }
 
   if (!session.turn_deadline_at || new Date(session.turn_deadline_at as string) > new Date()) {
-    return { skipped: true }
+    return { skipped: true, idle: true }
   }
+
+  // A retry was authorised for ONE overdue turn: if that seat acted after the re-observation and a replacement turn is overdue now, the
+  // delegated version check (which reads the replacement's own version) would not protect the original turn. Answer a conflict
+  // instead (the timer retries against the new version); a retry whose only change is the version carries on.
+  if (
+    expectTurn &&
+    (session.current_turn_index !== expectTurn.index ||
+      session.phase !== expectTurn.phase ||
+      new Date(session.turn_deadline_at as string).getTime() !== expectTurn.deadlineMs)
+  )
+    return { skipped: true }
+
+  onObservedTurn?.({
+    index: session.current_turn_index,
+    phase: session.phase,
+    deadlineMs: new Date(session.turn_deadline_at as string).getTime(),
+  })
 
   const currentId = currentPlayerId(session)
   if (!currentId) return { error: 'No current player' }
+
+  // A delegated move that found the game timer expired ended the round itself: for a turn expiry that is success.
+  // A delegated move that found the round already finished by another finisher is idle (not a lost claim).
+  // A delegated move that reloaded the session and found the round finished before this request's own read (it answers
+  // a refusal such as 'Game is finished'/'No hand swap pending', not a typed outcome) is idle too: when a refusal comes
+  // back, the locked row decides, so a round that is finished now is not an error. A genuine lost claim stays a
+  // conflict (it is `skipped`, not an error) and a failed read keeps the move's own error.
+  const settle = async (
+    pending: Promise<{ error?: string; skipped?: boolean; already?: boolean; stale?: boolean }>
+  ): Promise<UnoExpiryAttempt> => {
+    const result = await pending
+    if (result.error === UNO_TIMES_UP_ERROR) return {}
+    if (result.already) return { skipped: true, idle: true }
+    // A lost claim (skipped without stale) takes the same fresh-state check: an UNO call can commit between the due read and the
+    // delegated write, which leaves the same turn overdue and must be retried here, not left for the next poke.
+    if (result.stale || result.skipped) {
+      // A lost claim only upgrades to a retry or an overdue conflict; where the stale read would answer idle, it keeps its own answer.
+      const idleAnswer: UnoExpiryAttempt = result.stale ? { skipped: true, idle: true } : result
+      // The version moved after the due check. A move, handoff or deadline restart replaced the turn (nothing is due); but a
+      // deadline-preserving write (an UNO call keeps the deadline and does not need the turn) changes the version and leaves
+      // the SAME turn overdue, and a replacement turn can already be overdue itself: neither is idle.
+      const { data: now, error: nowError } = await supabase
+        .from('uno_sessions')
+        .select('phase, turn_deadline_at, current_turn_index')
+        .eq('game_id', gameId)
+        .maybeSingle()
+      if (nowError) return { error: internalErrorMessage('uno', nowError) }
+      // No row at all: Play Again cleared the session after the due check. That is a lost claim (skipped, not idle), never a refusal.
+      if (!now) return { skipped: true }
+      if (now.phase === 'finished') return { skipped: true, idle: true }
+      // A deadline-preserving write (an UNO call) left the SAME seat, phase and deadline observed at the due check, still
+      // overdue: retry the expiry here with a fresh read of that same pair (never hand it to the client, which pokes once per
+      // deadline). A turn that moved on or a different deadline falls through to the answers below.
+      if (
+        now.phase === session.phase &&
+        now.current_turn_index === session.current_turn_index &&
+        session.turn_deadline_at &&
+        now.turn_deadline_at &&
+        new Date(now.turn_deadline_at as string).getTime() === new Date(session.turn_deadline_at as string).getTime() &&
+        new Date(now.turn_deadline_at as string) <= new Date()
+      )
+        return {
+          skipped: true,
+          retry: true,
+          turn: {
+            index: session.current_turn_index,
+            phase: session.phase,
+            deadlineMs: new Date(session.turn_deadline_at as string).getTime(),
+          },
+        }
+      // The turn now in play decides, whichever seat holds it and whatever deadline it carries: one that is already overdue
+      // (the same turn kept by an UNO call, or a replacement whose deadline passed meanwhile) is a conflict (skipped without
+      // idle): the route answers it with HTTP 200 `{ skipped, conflict: true }` and the timer retries against the new version; a turn that is not yet due (or has no
+      // deadline) leaves nothing to do.
+      if (now.turn_deadline_at && new Date(now.turn_deadline_at as string) <= new Date()) return { skipped: true }
+      // The whole-game timer can have run out meanwhile (the fresh turn's deadline hides it): an expired round is not idle.
+      const { data: gameNow, error: gameError } = await supabase
+        .from('games')
+        .select('session_started_at, game_duration_seconds')
+        .eq('id', gameId)
+        .maybeSingle()
+      if (gameError) return { error: internalErrorMessage('uno', gameError) }
+      if (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds))
+        return { skipped: true }
+      // The turn can have changed during the games read above (a Team-Up decider resuming play from the leave-decision pause
+      // sets a fresh deadline that can already be overdue): read the row again at the moment of answering, or the timer reads
+      // idle ("nothing to do") from the earlier snapshot and the overdue turn stays unexpired until another poke.
+      const { data: latest, error: latestError } = await supabase
+        .from('uno_sessions')
+        .select('phase, turn_deadline_at')
+        .eq('game_id', gameId)
+        .maybeSingle()
+      if (latestError) return { error: internalErrorMessage('uno', latestError) }
+      // a session cleared meanwhile is a lost claim, never idle
+      if (!latest) return { skipped: true }
+      if (latest.phase === 'finished') return { skipped: true, idle: true }
+      // Both deadlines are rechecked after this last read (the whole-game deadline can run out during it too).
+      if (
+        (latest.turn_deadline_at && new Date(latest.turn_deadline_at as string) <= new Date()) ||
+        (gameNow && unoGameSessionExpired(gameNow.session_started_at, gameNow.game_duration_seconds))
+      )
+        return { skipped: true }
+      return idleAnswer
+    }
+    // an internal (database) error is returned as it is: a concurrent finish must not turn it into an idle 200
+    if (result.error && result.error !== INTERNAL_ERROR_MESSAGE && result.error !== DB_UPDATING_MESSAGE) {
+      const { data: now, error: phaseError } = await supabase
+        .from('uno_sessions')
+        .select('phase')
+        .eq('game_id', gameId)
+        .maybeSingle()
+      // a failed phase read keeps the move's own error; only a finished round turns a refusal into idle
+      if (!phaseError && now?.phase === 'finished') return { skipped: true, idle: true }
+      // A session cleared by Play Again between the timer's read and the action's reload: the claim was lost, not refused
+      // ('Session not found' stays the answer to a manual request; a failed read keeps the action's own error).
+      if (!phaseError && !now) return { skipped: true }
+    }
+    return result
+  }
 
   const hand = handForPlayer(hands, currentId)
   if (hand.length === 0) {
@@ -3101,58 +4018,94 @@ export async function processUnoExpireTurn(
     const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
     const nextId = session.turn_order[nextIndex]
     if (!nextId || unoHandCount(hands, nextId) === 0) {
-      await finishByLowestHand(supabase, gameId, session, hands, playerNames, 'Nobody left —', rules.teamMode)
-      return {}
+      const ended = await finishByLowestHand(
+        supabase,
+        gameId,
+        session,
+        hands,
+        playerNames,
+        'Nobody left —',
+        rules.teamMode
+      )
+      // a competing finisher won the round in the meantime: idle, exactly as for the game-timer branch above
+      if (ended.already) return { skipped: true, idle: true }
+      return finishOutcome(ended)
     }
     const top = session.top_card
     const matchHint = top ? ` — match ${cardLabel(top)}` : ''
-    await persistSession(
-      supabase,
-      gameId,
-      {
-        current_turn_index: nextIndex,
-        phase: 'playing',
-        status_message: `${playerName(playerNames, nextId)}'s turn${matchHint}`,
-      },
-      timerSeconds,
-      session.updated_at
+    // settle: a lost claim (a stats-only UNO call advanced the version) leaves this handless seat overdue and is retried here
+    return settle(
+      Promise.resolve(
+        persistOutcome(
+          await persistSession(
+            supabase,
+            gameId,
+            {
+              current_turn_index: nextIndex,
+              phase: 'playing',
+              status_message: `${playerName(playerNames, nextId)}'s turn${matchHint}`,
+            },
+            timerSeconds,
+            session.updated_at
+          )
+        )
+      )
     )
-    return {}
   }
 
   if (session.phase === 'choose_color') {
-    return processUnoChoose(supabase, gameId, currentId, dominantColor(hand))
+    return settle(processUnoChoose(supabase, gameId, currentId, dominantColor(hand), session.updated_at))
+  }
+
+  // Colour Roulette is a pending wild, not ordinary play: the top card is a wild with no colour yet, which the playability check
+  // below would accept as a number-card play (and processUnoPlay refuses with 'Resolve the current card first', leaving the turn
+  // overdue forever). No colour yet -> pick one; a colour set -> reveal one card (each expiry reveals one, as each Draw click does).
+  // Both carry the observed version, so the timer cannot act on a replacement turn.
+  if (session.phase === 'color_roulette') {
+    return settle(
+      session.required_color
+        ? processUnoDraw(supabase, gameId, currentId, session.updated_at)
+        : processUnoChoose(supabase, gameId, currentId, dominantColor(hand), session.updated_at)
+    )
   }
 
   if (session.phase === 'challenge_window') {
     // Auto-accept on timeout — the safe default.
-    return processUnoChallenge(supabase, gameId, currentId, false)
+    return settle(processUnoChallenge(supabase, gameId, currentId, false, session.updated_at))
   }
 
   if (session.phase === 'swap_target') {
     // Auto-swap with the first other active player on timeout.
-    const targetId = (session.turn_order ?? []).find((id) => id !== currentId && unoHandCount(hands, id) > 0)
-    if (targetId) return processUnoSwap(supabase, gameId, currentId, targetId)
+    const timeoutLeft = unoLeftPlayerIds(session)
+    const targetId = (session.turn_order ?? []).find(
+      (id) => id !== currentId && !timeoutLeft.includes(id) && unoHandCount(hands, id) > 0
+    )
+    if (targetId) return settle(processUnoSwap(supabase, gameId, currentId, targetId, session.updated_at))
     // No one to swap with — just resume play.
     const direction = session.direction < 0 ? -1 : 1
     const nextIndex = unoNextTurnIndex(session, hands, session.current_turn_index, 1, direction)
-    await persistSession(
-      supabase,
-      gameId,
-      {
-        phase: 'playing',
-        current_turn_index: nextIndex,
-        status_message: `${playerName(playerNames, session.turn_order[nextIndex])}'s turn`,
-      },
-      timerSeconds,
-      session.updated_at
+    return settle(
+      Promise.resolve(
+        persistOutcome(
+          await persistSession(
+            supabase,
+            gameId,
+            {
+              phase: 'playing',
+              current_turn_index: nextIndex,
+              status_message: `${playerName(playerNames, session.turn_order[nextIndex])}'s turn`,
+            },
+            timerSeconds,
+            session.updated_at
+          )
+        )
+      )
     )
-    return {}
   }
 
   // Already drew this turn and idled — keep the card (auto-pass), the safe default.
   if (session.drawn_card_id) {
-    return processUnoPass(supabase, gameId, currentId)
+    return settle(processUnoPass(supabase, gameId, currentId, session.updated_at))
   }
 
   if (hasPlayableCard(hand, session)) {
@@ -3161,35 +4114,68 @@ export async function processUnoExpireTurn(
     const nonWild = playable.filter((c) => !isWildCard(c))
     const pool = nonWild.length > 0 ? nonWild : playable
     const card = [...pool].sort((a, b) => cardPoints(a) - cardPoints(b))[0]!
-    return processUnoPlay(supabase, gameId, currentId, card.id, hand.length - 1 === 1)
+    return settle(
+      processUnoPlay(supabase, gameId, currentId, card.id, hand.length - 1 === 1, {
+        observedVersion: session.updated_at,
+      })
+    )
   }
 
-  return processUnoDraw(supabase, gameId, currentId)
+  return settle(processUnoDraw(supabase, gameId, currentId, session.updated_at))
 }
 
 export async function finishExpiredUnoGame(
   supabase: SupabaseClient,
-  game: Pick<Game, 'id' | 'status' | 'session_started_at' | 'game_duration_seconds' | 'uno_team_mode'>
-): Promise<boolean> {
-  if (game.status !== 'active') return false
-  if (!unoGameSessionExpired(game.session_started_at, game.game_duration_seconds)) return false
+  game: Pick<Game, 'id' | 'status' | 'session_started_at' | 'game_duration_seconds' | 'uno_team_mode' | 'uno_mode'> & {
+    sessions_played?: number | null
+  }
+): Promise<FinishResult> {
+  if (game.status !== 'active') return { won: false }
+  if (!unoGameSessionExpired(game.session_started_at, game.game_duration_seconds)) return { won: false }
 
   const gameId = game.id
-  const [sessionRes, handsRes, playersRes] = await Promise.all([
-    supabase.from('uno_sessions').select('*').eq('game_id', gameId).maybeSingle(),
+  // Session first, hands after: the finish claims with this session's version, so hands that are newer than it make
+  // the claim lose instead of being ranked under an older token.
+  const sessionRes = await supabase.from('uno_sessions').select('*').eq('game_id', gameId).maybeSingle()
+  if (sessionRes.error) return { won: false, error: internalErrorMessage('uno', sessionRes.error) }
+  const session = sessionRes.data as UnoSession | null
+  if (!session) return { won: false }
+  const expiryRound = {
+    sessionStartedAt: game.session_started_at ?? null,
+    sessionsPlayed: game.sessions_played ?? undefined,
+    gameDurationSeconds: game.game_duration_seconds ?? null,
+  }
+  // An already finished round only needs its games-row flip completed (no ranking, no award): the repair needs no hands, so a
+  // failed hand read must not stand in its way.
+  if (session.phase === 'finished') {
+    const repaired = await finishUnoRound(supabase, gameId, session, { patch: {}, round: expiryRound })
+    return repaired.already ? { won: true } : repaired
+  }
+  const [handsRes, playersRes] = await Promise.all([
     supabase.from('uno_player_hands').select('player_id, cards, player_order').eq('game_id', gameId),
     supabase.from('players').select('id, name').eq('game_id', gameId),
   ])
-
-  const session = sessionRes.data as UnoSession | null
-  if (!session) return false
-
+  if (handsRes.error) return { won: false, error: internalErrorMessage('uno', handsRes.error) }
+  if (playersRes.error) return { won: false, error: internalErrorMessage('uno', playersRes.error) }
   const playerNames = new Map<string, string>()
   for (const p of playersRes.data ?? []) playerNames.set(p.id, p.name)
 
   const hands = (handsRes.data as UnoPlayerHand[]) ?? []
-  await finishByLowestHand(supabase, gameId, session, hands, playerNames, "Time's up!", game.uno_team_mode === true)
-  return true
+  const finished = await finishByLowestHand(
+    supabase,
+    gameId,
+    session,
+    hands,
+    playerNames,
+    "Time's up!",
+    // the effective rule: Team-Up is disabled in No Mercy (a lobby can still store the flag), so a No Mercy expiry ranks
+    // INDIVIDUALLY and the same winner scores the series
+    game.uno_team_mode === true && parseUnoMode(game.uno_mode) !== 'no_mercy',
+    // The expiry was decided from THIS snapshot: the finish applies only to that round (not a later rematch).
+    { round: expiryRound }
+  )
+  // An already finished round (another finisher won) only gets its games-row flip completed by the function.
+  return finished.already ? { won: true } : finished
 }
 
 // ── Host mode ─────────────────────────────────────────────────────────────────
@@ -3236,6 +4222,16 @@ export async function removeUnoPlayer(
     const names = new Map<string, string>()
     for (const p of playerRows ?? []) names.set(p.id, p.name)
     const removedName = playerNameArg ?? names.get(playerId) ?? 'A player'
+    // A pending Wild Draw Four played by the leaver: clear the reference with the session write, BEFORE the players delete. Left in
+    // place, the delete's `ON DELETE SET NULL` locks the uno_sessions row and then the trigger touches games, the reverse of
+    // apply_uno_move's games -> session order: an overlapping move deadlocks with the leave. With nothing referencing the
+    // leaver, the delete takes no session lock at all (the same reason uno_pending_player is cleared above).
+    // ACCEPTED LIMIT (U4): the reference is judged from the session this leave READ. A challengeable Wild Draw Four by this leaver that
+    // commits after that read (before the delete below) is not cleared here, so the delete's `ON DELETE SET NULL` can take the
+    // uno_sessions -> games lock order against an overlapping move (HTTP 500 for one of them). Closing it needs a version-guarded
+    // departure (read, retry on a lost version) in the shared leave path, which is outside this slice; the leave's session write is
+    // an unguarded read-modify-write on `dev` too.
+    const leaverWd4Cleared = session.wd4_player_id === playerId ? { wd4_player_id: null } : {}
 
     // ── Team-Up (2v2): keep the leaver's seat in turn_order (teams derive from A-B-A-B
     // parity, which needs 4 seats) and mark them left instead. If their teammate is still
@@ -3258,6 +4254,7 @@ export async function removeUnoPlayer(
       const teamUpdate: Record<string, unknown> = {
         left_player_ids: leftIds,
         uno_pending_player: session.uno_pending_player === playerId ? null : session.uno_pending_player,
+        ...leaverWd4Cleared,
         updated_at: new Date().toISOString(),
       }
 
@@ -3286,7 +4283,7 @@ export async function removeUnoPlayer(
       const { error: teamError } = await supabase.from('uno_sessions').update(teamUpdate).eq('game_id', gameId)
       if (teamError) return { error: internalErrorMessage('uno', teamError) }
       await supabase.from('uno_player_hands').delete().eq('game_id', gameId).eq('player_id', playerId)
-      if (teamUpdate.phase === 'finished') await markGameFinished(supabase, gameId)
+      if (teamUpdate.phase === 'finished') await markGameFinished(supabase, gameId, undefined, { onlyIfActive: true })
       const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
       return { error: error?.message ?? null }
     }
@@ -3302,6 +4299,7 @@ export async function removeUnoPlayer(
       current_turn_index: currentTurnIndex,
       // A removed player might have owed an UNO call — clear it so a ghost never penalises.
       uno_pending_player: session.uno_pending_player === playerId ? null : session.uno_pending_player,
+      ...leaverWd4Cleared,
       updated_at: new Date().toISOString(),
     }
 
@@ -3338,7 +4336,7 @@ export async function removeUnoPlayer(
     if (sessionError) return { error: internalErrorMessage('uno', sessionError) }
 
     await supabase.from('uno_player_hands').delete().eq('game_id', gameId).eq('player_id', playerId)
-    if (finishing) await markGameFinished(supabase, gameId)
+    if (finishing) await markGameFinished(supabase, gameId, undefined, { onlyIfActive: true })
     const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
     return { error: error?.message ?? null }
   }
@@ -3360,8 +4358,9 @@ export async function processUnoTeamLeaveDecision(
   gameId: string,
   playerId: string,
   decision: 'continue' | 'forfeit'
-): Promise<{ error?: string }> {
-  const { session, hands, timerSeconds, playerNames } = await loadGameState(supabase, gameId)
+): Promise<{ error?: string; skipped?: boolean }> {
+  const { error: loadError, session, hands, timerSeconds, playerNames } = await loadGameState(supabase, gameId)
+  if (loadError) return { error: loadError }
   if (!session) return { error: 'Session not found' }
   if (session.phase === 'finished') return { error: 'The round has already ended' }
   if (session.phase !== 'team_leave_decision') return { error: 'No teammate-leave decision pending' }
@@ -3380,24 +4379,17 @@ export async function processUnoTeamLeaveDecision(
     const winNames = [winnerId, winnerMate]
       .filter((id): id is string => !!id && !leftIds.includes(id))
       .map((id) => playerName(playerNames, id))
-    const persisted = await persistSession(
-      supabase,
-      gameId,
-      {
-        phase: 'finished',
+    // The forfeit ends the round in ONE transaction: the session, the games flip and the owed bookkeeping marker.
+    const finished = await finishUnoRound(supabase, gameId, session, {
+      patch: {
         team_decider_id: null,
         winner_player_id: winnerId,
-        turn_deadline_at: null,
         status_message: winNames.length
           ? `${deciderName} forfeited — ${winNames.join(' & ')} win!`
           : `${deciderName} forfeited — game over.`,
       },
-      timerSeconds,
-      session.updated_at
-    )
-    if (persisted.error) return { error: persisted.error }
-    if (persisted.won) await markGameFinished(supabase, gameId)
-    return {}
+    })
+    return finishOutcome(finished)
   }
 
   // Continue solo: resume play. The departed teammate's hand is already gone, so the turn
@@ -3428,6 +4420,5 @@ export async function processUnoTeamLeaveDecision(
     patch.draw_penalty = 0
     patch.draw_penalty_kind = null
   }
-  await persistSession(supabase, gameId, patch, timerSeconds, session.updated_at)
-  return {}
+  return persistOutcome(await persistSession(supabase, gameId, patch, timerSeconds, session.updated_at))
 }

@@ -32,6 +32,7 @@ import { GameTimerBar } from '@/components/games/cards/GameTimerBar'
 import { useGameExpiryTimer } from '@/hooks/useGameExpiryTimer'
 import { useStickyTimer } from '@/components/session/StickyTimerContext'
 import { useTurnExpiryTimer } from '@/hooks/useTurnExpiryTimer'
+import { useToast } from '@/components/ui/Toast'
 import { CrazyEightsRoster } from '@/components/games/cards/CrazyEightsRoster'
 import { UnoCardFace } from '@/components/games/cards/UnoCardFace'
 import { CardHand } from '@/components/games/cards/CardHand'
@@ -68,7 +69,12 @@ import {
 import { getPlayerSession } from '@/lib/secure-session'
 import { playSound } from '@/lib/sounds'
 import { getSupabase } from '@/lib/supabase'
-import { UNO_SESSION_SELECT, isCompleteUnoSessionRow } from '@/lib/supabase-selects'
+import {
+  UNO_SESSION_SELECT,
+  isCompleteUnoSessionRow,
+  isOlderUnoSession,
+  reconcileUnoHands,
+} from '@/lib/supabase-selects'
 import { usePlayerSessionActions } from '@/lib/player-session'
 import { cardHandLeaderboard } from '@/lib/finish-leaderboards'
 import { useUnoQuickChat } from '@/hooks/useUnoQuickChat'
@@ -105,6 +111,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const styles = useThemedStyles(makeStyles)
   const [session, setSession] = useState<UnoSession | null>(null)
   const [hands, setHands] = useState<UnoPlayerHand[]>([])
+  const toast = useToast()
   const [acting, setActing] = useState(false)
   // Authoritative resume token, mirrored to a ref so the hand fetch (defined before the bootstrap
   // resolves the token) can fall back to it. See the fetch + effect below.
@@ -113,6 +120,8 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   // can't read `session` directly (stale closure).
   const sessionRef = useRef<UnoSession | null>(null)
   sessionRef.current = session
+  // Bumped by every realtime hand row (applyHandRow): a reload's hands read that began before a bump is not trusted (reconcileUnoHands).
+  const handsGenRef = useRef(0)
 
   const loadGameState = useCallback(
     async (_game: Game, _players: Player[]): Promise<{ state: UnoSession | null; ok: boolean }> => {
@@ -121,6 +130,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // back in full, everyone else's as `card_count`. In Team-Up mode the caller's teammate's
       // hand also comes back in full (resolved server-side). See src/lib/hand-redaction.ts.
       const session = await getPlayerSession(code)
+      const gen0 = handsGenRef.current
       const [sessionRes, handsRes] = await Promise.all([
         getSupabase().from('uno_sessions').select(UNO_SESSION_SELECT).eq('game_id', code).maybeSingle(),
         // Fall back to the bootstrap-resolved token: this runs BEFORE the player is resolved on
@@ -132,9 +142,26 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
         ),
       ])
       if (sessionRes.error || !handsRes) return { state: null, ok: false }
-      const sessionData = sessionRes.data as UnoSession | null
-      setSession(sessionData)
-      setHands(handsRes.hands ?? [])
+      const fetched = sessionRes.data as UnoSession | null
+      // The session was read before the hands request resolved: a realtime row that landed meanwhile is newer (and schedules
+      // no reload), so a reload must never regress the view to the older turn. Same `updated_at` ordering as applySessionRow.
+      const live = sessionRef.current
+      const stale = isOlderUnoSession(fetched, live)
+      const sessionData = stale ? live : fetched
+      if (sessionData !== live) setSession(sessionData)
+      // The hands read can belong to an older session OR predate a hand row realtime applied while it was pending (even with EQUAL session
+      // versions): discard it and read again; a re-read that is itself overtaken (bounded) keeps the hands on screen.
+      const resumeToken = session?.resumeToken ?? myResumeTokenRef.current ?? undefined
+      const reconciled = await reconcileUnoHands(handsRes, {
+        stale,
+        gen0,
+        gen: () => handsGenRef.current,
+        version: () => sessionRef.current?.updated_at,
+        read: () => postUnoHands(code, { resumeToken }).catch(() => null),
+      })
+      if (!reconciled) return { state: sessionRef.current ?? sessionData, ok: true }
+      const nextHands = reconciled.hands ?? []
+      setHands(nextHands)
       return { state: sessionData, ok: true }
     },
     [gameCode]
@@ -188,7 +215,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const applySessionRow = useCallback((row: Record<string, unknown>): boolean => {
     const next = row as unknown as UnoSession
     const prev = sessionRef.current
-    if (prev && next.updated_at && prev.updated_at && next.updated_at < prev.updated_at) return true
+    if (isOlderUnoSession(next, prev)) return true
     // TOAST-column trap: a partial realtime update carrying null for the piles /
     // turn order would blank the board — fall back to reload for those.
     if (!isCompleteUnoSessionRow(row)) return false
@@ -200,6 +227,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const applyHandRow = useCallback(
     (row: Record<string, unknown>): boolean => {
       const next = row as unknown as UnoPlayerHand
+      handsGenRef.current += 1
       const myPlayerId = bootstrap.myPlayerId
       // Once `cards` is revoked from anon, realtime payloads carry no cards at all. Applying one
       // verbatim to OUR OWN row would blank the hand — and because the out-check is derived from
@@ -376,7 +404,10 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   useTurnExpiryTimer({
     deadlineAt: session?.turn_deadline_at,
     enabled: bootstrap.game?.status === 'active' && session?.phase !== 'finished',
-    onExpire: () => postUnoExpireTurn(bootstrap.code).then(() => bootstrap.load()),
+    // a failed or conflicting expiry (or one that landed while a replacement turn was already overdue) is repeated while the deadline stays past
+    retryWhileOverdue: true,
+    // reload whatever the answer
+    onExpire: () => postUnoExpireTurn(bootstrap.code).finally(() => void bootstrap.load()),
   })
 
   const handCounts = useMemo(() => {
@@ -415,6 +446,11 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     setActing(true)
     try {
       await fn()
+    } catch (err) {
+      // Every caller does `void act(...)`: a rejection (the 409 "Game changed, please try again." of a lost claim, a refused
+      // move) must reach the player, not escape as an unhandled promise rejection. Reload so the board shows what won.
+      toast.error(err instanceof Error ? err.message : 'Something went wrong')
+      void bootstrap.load()
     } finally {
       // Realtime fast-path (applySessionRow / applyHandRow above) merges the
       // server write into local state — no need to burn a full re-fetch here.

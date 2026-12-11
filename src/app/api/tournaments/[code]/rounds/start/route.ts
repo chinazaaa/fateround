@@ -32,7 +32,7 @@ async function reconcileNonWaitingGame(
   admin: SupabaseClient,
   gameId: string,
   tournamentGameId: string
-): Promise<{ proceed: boolean; started?: boolean; error?: string }> {
+): Promise<{ proceed: boolean; started?: boolean; error?: string; failed?: boolean }> {
   const { data: game, error } = await admin.from('games').select('status').eq('id', gameId).maybeSingle()
   if (error) return { proceed: false, error: internalErrorMessage('tournaments/code/rounds/start', error) }
   if (!game || game.status === 'waiting') return { proceed: true }
@@ -46,9 +46,23 @@ async function reconcileNonWaitingGame(
   // winner + eliminations for a head-to-head/group bracket, while
   // resolveKnockoutGroupRoom scores a Scrabble knockout room and runs the field-wide
   // cut once its round is complete — so the round can advance either way.
-  await resolveHeadToHeadMatch(admin, gameId)
-  await resolveKnockoutGroupRoom(admin, gameId)
-  return { proceed: false }
+  // Best-effort, like the finish path (runFinishSideEffects): a scoring-data failure (resolveKnockoutGroupRoom throws
+  // on purpose, so nothing is committed from partial scores) leaves the room unfinished for a later retry; it must not
+  // abort this POST (a 500 would skip the remaining rooms and the round-wide cut).
+  let failed = false
+  for (const [name, resolve] of [
+    ['resolveHeadToHeadMatch', resolveHeadToHeadMatch],
+    ['resolveKnockoutGroupRoom', resolveKnockoutGroupRoom],
+  ] as const) {
+    try {
+      await resolve(admin, gameId)
+    } catch (err) {
+      console.error(`${name} failed for game ${gameId}`, err)
+      failed = true
+    }
+  }
+  // `failed` is reported to the host (the response's `failed` count): the room stays unresolved, so a plain 200 would read as done.
+  return { proceed: false, ...(failed ? { failed: true } : {}) }
 }
 
 /** Deal + start the right group game for a Whot/Scrabble bracket room. */
@@ -155,6 +169,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
     let started = 0
     let waiting = 0
     let resolved = 0
+    let failed = 0
 
     for (const room of roundRooms) {
       const gameId = room.game_id as string
@@ -166,6 +181,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
       if (roomReconcile.error) return NextResponse.json({ error: roomReconcile.error }, { status: 500 })
       if (!roomReconcile.proceed) {
         if (roomReconcile.started) started++
+        if (roomReconcile.failed) failed++
         continue
       }
 
@@ -249,7 +265,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
       await applyKnockoutGroupCut(admin, tournamentId, roundNumber)
     }
 
-    return NextResponse.json({ started, waiting, resolved })
+    return NextResponse.json({ started, waiting, resolved, failed })
   }
 
   const roundMatches = pendingRows.filter((r) => r.round_number === roundNumber && !r.is_bye && r.game_id)
@@ -266,6 +282,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   const sessionStartedAt = new Date().toISOString()
   let started = 0
   let waiting = 0
+  let failed = 0
 
   for (const match of roundMatches) {
     const gameId = match.game_id as string
@@ -276,6 +293,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
     if (matchReconcile.error) return NextResponse.json({ error: matchReconcile.error }, { status: 500 })
     if (!matchReconcile.proceed) {
       if (matchReconcile.started) started++
+      if (matchReconcile.failed) failed++
       continue
     }
 
@@ -322,5 +340,5 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
     started++
   }
 
-  return NextResponse.json({ started, waiting })
+  return NextResponse.json({ started, waiting, failed })
 }

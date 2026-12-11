@@ -30,7 +30,7 @@ GATE_DIR=""
 GATE_PID=""
 GATE_FD_OPEN=0
 GATE_KEY=7770101
-trap 'gate_release; [ -n "$GATE_PID" ] && kill "$GATE_PID" 2>/dev/null || true; [ -n "$GATE_DIR" ] && rm -rf "$GATE_DIR"; cleanup' EXIT
+trap 'gate_release; [ -n "$GATE_PID" ] && kill "$GATE_PID" 2>/dev/null || true; if [ -n "$GATE_DIR" ]; then rm -rf "$GATE_DIR" || true; fi; cleanup' EXIT
 fail() { gate_release; echo "players-join-rules-lock: FAILED - $*" >&2; exit 1; }
 
 # Poll until a query returns a row; gives up after ~10 s.

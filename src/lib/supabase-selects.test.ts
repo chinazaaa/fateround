@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   MONOPOLY_BOARD_NOT_NULL_KEYS,
   MONOPOLY_BOARD_SELECT,
@@ -147,5 +147,115 @@ describe('rummy toast-prone keys', () => {
     // and the pile have to survive a partial payload.
     expect(RUMMY_SESSION_SELECT.split(',')).toContain('draw_count')
     expect(RUMMY_SESSION_SELECT.split(',')).toContain('discard_count')
+  })
+})
+
+describe('isOlderUnoSession', () => {
+  it('is true only for a session strictly older than the one on screen (never regress a reload to an older turn)', async () => {
+    const { isOlderUnoSession } = await import('./supabase-selects')
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.000Z' }, { updated_at: '2026-01-01T00:00:02.000Z' })
+    ).toBe(true)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:02.000Z' }, { updated_at: '2026-01-01T00:00:02.000Z' })
+    ).toBe(false)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:03.000Z' }, { updated_at: '2026-01-01T00:00:02.000Z' })
+    ).toBe(false)
+    // nothing on screen yet, or no row fetched: nothing to regress
+    expect(isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.000Z' }, null)).toBe(false)
+    expect(isOlderUnoSession(null, { updated_at: '2026-01-01T00:00:02.000Z' })).toBe(false)
+    // transports format the same instant differently: ordering is by time, not text ('Z' sorts after '.', '+' before)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.5+00:00' }, { updated_at: '2026-01-01T00:00:01Z' })
+    ).toBe(false)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:01Z' }, { updated_at: '2026-01-01T00:00:01.5+00:00' })
+    ).toBe(true)
+    expect(isOlderUnoSession({ updated_at: '2026-01-01T00:00:01+00:00' }, { updated_at: '2026-01-01T00:00:01Z' })).toBe(
+      false
+    )
+    expect(isOlderUnoSession({ updated_at: 'garbage' }, { updated_at: '2026-01-01T00:00:01Z' })).toBe(false)
+    // the version trigger advances updated_at by >= 1 microsecond: a sub-millisecond difference still orders
+    expect(
+      isOlderUnoSession(
+        { updated_at: '2026-01-01T00:00:01.123001+00:00' },
+        { updated_at: '2026-01-01T00:00:01.123999Z' }
+      )
+    ).toBe(true)
+    expect(
+      isOlderUnoSession(
+        { updated_at: '2026-01-01T00:00:01.123999Z' },
+        { updated_at: '2026-01-01T00:00:01.123001+00:00' }
+      )
+    ).toBe(false)
+    expect(
+      isOlderUnoSession({ updated_at: '2026-01-01T00:00:01.123400Z' }, { updated_at: '2026-01-01T00:00:01.1234+00:00' })
+    ).toBe(false)
+  })
+})
+
+describe('reconcileUnoHands', () => {
+  const opts = (over: Partial<Parameters<typeof import('./supabase-selects').reconcileUnoHands<string>>[1]> = {}) => ({
+    stale: false,
+    gen0: 0,
+    gen: () => 0,
+    version: () => 'v2',
+    read: async () => 'H2',
+    ...over,
+  })
+
+  it('applies the first response when the session is not older and no hand row landed since the reload began', async () => {
+    const { reconcileUnoHands } = await import('./supabase-selects')
+    expect(await reconcileUnoHands('H1', opts())).toBe('H1')
+  })
+
+  it('discards the first response when a hand row landed meanwhile even though the session versions are EQUAL', async () => {
+    const { reconcileUnoHands } = await import('./supabase-selects')
+    expect(await reconcileUnoHands('H1', opts({ gen0: 0, gen: () => 1 }))).toBe('H2')
+  })
+
+  it('discards the first response when the session read was older', async () => {
+    const { reconcileUnoHands } = await import('./supabase-selects')
+    expect(await reconcileUnoHands('H1', opts({ stale: true }))).toBe('H2')
+  })
+
+  it('rejects a re-read that was itself overtaken (bounded) and a failed re-read: the caller keeps the screen', async () => {
+    const { reconcileUnoHands } = await import('./supabase-selects')
+    let n = 0
+    let reads = 0
+    const moving = opts({ stale: true, gen: () => n, read: async () => (n++, reads++, 'Hx') })
+    expect(await reconcileUnoHands('H1', moving)).toBeNull()
+    expect(reads).toBe(3)
+    expect(await reconcileUnoHands('H1', opts({ stale: true, read: async () => null }))).toBeNull()
+  })
+})
+
+describe('createUnoReconcileRetry', () => {
+  it('schedules ONE delayed reload, absorbing repeats, and stops after the cap until a reconciled apply resets it', async () => {
+    const { createUnoReconcileRetry } = await import('./supabase-selects')
+    vi.useFakeTimers()
+    try {
+      const reload = vi.fn()
+      const retry = createUnoReconcileRetry(reload, 1000, 2)
+      retry.schedule()
+      retry.schedule()
+      expect(reload).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1000)
+      expect(reload).toHaveBeenCalledTimes(1)
+      retry.schedule()
+      vi.advanceTimersByTime(1000)
+      expect(reload).toHaveBeenCalledTimes(2)
+      retry.schedule() // capped
+      vi.advanceTimersByTime(5000)
+      expect(reload).toHaveBeenCalledTimes(2)
+      retry.reset()
+      retry.schedule()
+      retry.cancel() // an unmount drops the pending reload
+      vi.advanceTimersByTime(5000)
+      expect(reload).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

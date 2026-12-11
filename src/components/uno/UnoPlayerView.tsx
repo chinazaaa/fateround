@@ -17,11 +17,18 @@ import {
   isDrawPileDepleted,
   parseMultiPlayMode,
   unoTeammateId,
+  unoTeamModeEnabled,
   unoPlayerSharesWin,
   UNO_MIN_PLAYERS,
   UNO_TEAM_PLAYERS,
 } from '@/lib/uno'
-import { UNO_SESSION_SELECT, isCompleteUnoSessionRow } from '@/lib/supabase-selects'
+import {
+  UNO_SESSION_SELECT,
+  isCompleteUnoSessionRow,
+  isOlderUnoSession,
+  reconcileUnoHands,
+  createUnoReconcileRetry,
+} from '@/lib/supabase-selects'
 import { ReplayReadyRing } from '@/components/ReplayReadyRing'
 import { supabase } from '@/lib/supabase'
 import { fetchUnoHands } from '@/lib/hands-client'
@@ -70,17 +77,25 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const sessionRef = useRef<UnoSession | null>(null)
   sessionRef.current = session
   const [hands, setHands] = useState<UnoPlayerHand[]>([])
+  // Bumped by every realtime hand row (applyHandRow): a reload's hands read that began before a bump is not trusted (reconcileUnoHands).
+  const handsGenRef = useRef(0)
   // The authoritative resume token, mirrored to a ref so the hand fetch can use it without a
   // dependency cycle (loadGameState is defined before useGameViewBootstrap resolves the token).
   // It's the fallback when the localStorage session isn't populated yet — see the fetch below.
   const myResumeTokenRef = useRef<string | null>(null)
   const { displayName: roomDisplayName, joinExtras, resolving: resolvingRoomMember } = useRoomMemberJoin(gameCode)
   const [acting, setActing] = useState(false)
+  // A reload whose hands response was discarded with no trustworthy replacement schedules one delayed reconciling reload (see
+  // createUnoReconcileRetry); `load` comes from useGameViewBootstrap below, after loadGameState, hence the ref.
+  const reloadRef = useRef<(() => unknown) | null>(null)
+  const [reconcileRetry] = useState(() => createUnoReconcileRetry(() => reloadRef.current?.()))
+  useEffect(() => () => reconcileRetry.cancel(), [reconcileRetry])
 
   const loadGameState = useCallback(async (): Promise<{ state: UnoSession | null; ok: boolean }> => {
     // Hands come from /api/uno/hands, not the table: other players' `cards` must never reach
     // this client (see lib/hand-redaction.ts). Own cards come back in full, everyone else's as
     // `card_count` — and in Team-Up mode the caller's teammate's hand also comes back in full.
+    const gen0 = handsGenRef.current
     const [sessionRes, handsData] = await Promise.all([
       supabase.from('uno_sessions').select(UNO_SESSION_SELECT).eq('game_id', gameCode).maybeSingle(),
       // Prefer the localStorage session token, falling back to the bootstrap-resolved token via a
@@ -93,14 +108,32 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
         resumeToken: getPlayerSession(gameCode)?.resumeToken ?? myResumeTokenRef.current ?? undefined,
       }),
     ])
-    const sessionData = supabasePollOk(sessionRes) ? (sessionRes.data as UnoSession | null) : null
-    if (sessionData) setSession(sessionData)
+    const fetched = supabasePollOk(sessionRes) ? (sessionRes.data as UnoSession | null) : null
+    // Never regress to an older turn than a realtime row that landed while the hands request was pending.
+    const stale = isOlderUnoSession(fetched, sessionRef.current)
+    const sessionData = stale ? sessionRef.current : fetched
+    if (sessionData && sessionData !== sessionRef.current) setSession(sessionData)
+    // The hands read belongs to the OLDER session and a refetch triggered by the newer row may already have applied newer hands:
+    // discard this response and read the hands again (after the newer row landed).
+    const handsNow = await reconcileUnoHands(handsData, {
+      stale,
+      gen0,
+      gen: () => handsGenRef.current,
+      version: () => sessionRef.current?.updated_at,
+      read: () =>
+        fetchUnoHands(gameCode, {
+          resumeToken: getPlayerSession(gameCode)?.resumeToken ?? myResumeTokenRef.current ?? undefined,
+        }),
+    })
     // null = the fetch failed. Leave the previous hands in place rather than clearing them —
     // an empty hand is meaningful state here ("you are out"), so a transport blip must not
     // masquerade as one.
-    if (handsData) setHands(handsData)
+    if (handsNow) {
+      setHands(handsNow)
+      reconcileRetry.reset()
+    } else if (handsData !== null) reconcileRetry.schedule()
     return { state: sessionData, ok: supabasePollOk(sessionRes) && handsData !== null }
-  }, [gameCode])
+  }, [gameCode, reconcileRetry])
 
   const computeScreen = useCallback((gameData: Game, playerId: string | null): Screen => {
     if (!playerId) {
@@ -137,6 +170,9 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     onJoinError: toastError,
   })
   myResumeTokenRef.current = myResumeToken
+  useEffect(() => {
+    reloadRef.current = load
+  }, [load])
 
   // The first hand fetch (in loadGameState) can run before the player — and thus the resume
   // token — is resolved, which the redaction route answers with our own hand blanked. Re-fetch
@@ -158,7 +194,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const applySessionRow = useCallback((row: Record<string, unknown>): boolean => {
     const next = row as unknown as UnoSession
     const prev = sessionRef.current
-    if (prev && next.updated_at < prev.updated_at) return true
+    if (isOlderUnoSession(next, prev)) return true
     // Realtime UPDATE payloads drop unchanged TOAST-ed columns — once the piles grow,
     // updates that touch only draw_penalty / current_turn_index arrive with
     // draw_pile/discard_pile/turn_order = null. Applying that wipes the session on
@@ -170,9 +206,12 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     sessionRef.current = merged
     return prev != null
   }, [])
+  // The effective Team-Up rule (off in No Mercy), computed once so the hooks below depend on the Boolean, not on `game`.
+  const teamModeEnabled = unoTeamModeEnabled(game)
   const applyHandRow = useCallback(
     (row: Record<string, unknown>): boolean => {
       const next = row as unknown as UnoPlayerHand
+      handsGenRef.current += 1
       // Once `cards` is revoked from anon, realtime payloads carry no cards at all. Applying
       // one verbatim to OUR OWN row would blank the hand — and because `isOut` is derived from
       // an empty hand, it would read as "you are out" mid-game. In Team-Up the same is true of
@@ -181,9 +220,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // either our own or our teammate's redacted row, re-fetch through the authorized route
       // instead of applying the payload.
       const teammateId =
-        game?.uno_team_mode === true && myPlayerId
-          ? unoTeammateId(sessionRef.current?.turn_order ?? [], myPlayerId)
-          : null
+        teamModeEnabled && myPlayerId ? unoTeammateId(sessionRef.current?.turn_order ?? [], myPlayerId) : null
       const isSelfOrTeammate = next.player_id === myPlayerId || next.player_id === teammateId
       if (isSelfOrTeammate && myPlayerId && !Array.isArray(next.cards)) {
         void fetchUnoHands(gameCode, {
@@ -201,7 +238,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
       // is disabled while realtime is connected), so "UNO!" would never show.
       return pushedCardCount(next) !== null
     },
-    [gameCode, myPlayerId, game?.uno_team_mode]
+    [gameCode, myPlayerId, teamModeEnabled]
   )
 
   const connected = useGameTableSync(
@@ -296,8 +333,12 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
         body: JSON.stringify({ gameId: gameCode, resumeToken: myResumeToken, ...body }),
       })
       const data = await res.json()
-      if (!res.ok) toastError(data.error ?? 'Action failed')
-      else {
+      if (!res.ok) {
+        toastError(data.error ?? 'Action failed')
+        // A 409 means the board moved under this action (a lost version compare-and-swap): reload before the retry,
+        // since a missed realtime event on a connected socket would otherwise leave the board stale.
+        if (res.status === 409) await load()
+      } else {
         playUnoActionSound()
         await load()
       }
@@ -353,7 +394,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
 
   // Team-Up: your teammate's hand is visible to you (read-only), never to opponents.
   const partner = useMemo(() => {
-    if (game?.uno_team_mode !== true || !session || !myPlayerId || isWatching) return null
+    if (!teamModeEnabled || !session || !myPlayerId || isWatching) return null
     const mateId = unoTeammateId(session.turn_order ?? [], myPlayerId)
     if (!mateId) return null
     // A teammate who left mid-round is no longer a partner (their seat stays for parity).
@@ -361,7 +402,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     const mateCards = hands.find((h) => h.player_id === mateId)?.cards ?? []
     const mateName = players.find((p) => p.id === mateId)?.name ?? 'Partner'
     return { id: mateId, name: mateName, cards: mateCards }
-  }, [game?.uno_team_mode, session, myPlayerId, isWatching, hands, players])
+  }, [teamModeEnabled, session, myPlayerId, isWatching, hands, players])
 
   // Team-Up quick messages — a partner-private "emote" channel (colours / values /
   // actions). Ephemeral broadcast, only active while a live partner exists.
@@ -466,7 +507,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
                 ? 'Game in progress — join as a viewer (read-only).'
                 : game?.uno_mode === 'no_mercy'
                   ? 'High Stakes · 168-card deck, +6/+10, hand-size knockouts'
-                  : game?.uno_team_mode
+                  : unoTeamModeEnabled(game)
                     ? 'Team-Up · 4 players in 2 teams of 2'
                     : '2–10 players · match colour or number'
             }
@@ -504,7 +545,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
             players={players}
             meId={myPlayerId}
             isHost={false}
-            minPlayers={game?.uno_team_mode ? UNO_TEAM_PLAYERS : UNO_MIN_PLAYERS}
+            minPlayers={unoTeamModeEnabled(game) ? UNO_TEAM_PLAYERS : UNO_MIN_PLAYERS}
             capacityGame={game}
             onToggleReady={(ready) => void toggleReplayReady(ready)}
             onStart={() => {}}
@@ -571,7 +612,7 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
             session?.turn_order ?? [],
             session?.winner_player_id,
             myPlayerId,
-            game?.uno_team_mode === true
+            unoTeamModeEnabled(game)
           ) && (
             <PostWinToCommunity
               gameType="uno"

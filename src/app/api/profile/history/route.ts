@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { internalErrorMessage } from '@/lib/api-errors'
 import { getProfileFromRequest } from '@/lib/identity-server'
 import { getSupabaseAdmin } from '@/lib/supabase-admin'
+import { orderSnapshots } from '@/lib/snapshot-order'
 import { resolveWinners } from '@/lib/trophies/outcome'
 import type { GameType } from '@/types'
 
@@ -118,11 +119,11 @@ export async function GET(req: NextRequest) {
     if (multiSessionIds.length > 0) {
       const { data: snapData } = await admin
         .from('game_snapshots')
-        .select('game_id, snapshot_data')
+        .select('game_id, session_number, snapshot_data')
         .in('game_id', multiSessionIds)
         .order('session_number', { ascending: true })
       if (snapData) {
-        for (const snap of snapData) {
+        for (const snap of orderSnapshots(snapData)) {
           const gid = snap.game_id as string
           const sd = snap.snapshot_data as Record<string, unknown> | null
           const names = (sd?.winnerNames ?? []) as string[]

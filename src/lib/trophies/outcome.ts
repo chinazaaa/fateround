@@ -22,7 +22,7 @@
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { getCompetitiveStandings, isCompetitiveRoomGame } from '@/lib/room-points'
-import { unoTeammateId } from '@/lib/uno'
+import { unoTeammateId, unoTeamModeEnabled } from '@/lib/uno'
 import { mafiaRoleTeam } from '@/lib/mafia'
 import type { MafiaRole } from '@/types'
 import { describeItIndividualLeaderboard, computeDescribeItScores, describeItWinningTeams } from '@/lib/describe-it'
@@ -189,8 +189,8 @@ const TEAM_STANDINGS_GAMES = new Set<string>()
 async function expandUnoTeamWin(supabase: SupabaseClient, gameId: string, winners: string[]): Promise<string[]> {
   if (winners.length !== 1) return winners
   try {
-    const { data: game } = await supabase.from('games').select('uno_team_mode').eq('id', gameId).maybeSingle()
-    if (!game?.uno_team_mode) return winners
+    const { data: game } = await supabase.from('games').select('uno_team_mode, uno_mode').eq('id', gameId).maybeSingle()
+    if (!unoTeamModeEnabled(game)) return winners
 
     const { data: session } = await supabase
       .from('uno_sessions')

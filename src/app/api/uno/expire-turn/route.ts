@@ -1,3 +1,4 @@
+import { actionErrorStatus } from '@/lib/api-errors'
 import { NextRequest, NextResponse } from 'next/server'
 import { parseGameType, isUnoGame } from '@/lib/game-types'
 import { processUnoExpireTurn } from '@/lib/uno'
@@ -25,7 +26,13 @@ export async function POST(req: NextRequest) {
   }
 
   const result = await processUnoExpireTurn(supabase, code)
-  if (result.error) return NextResponse.json({ error: result.error }, { status: 400 })
+  if (result.error) return NextResponse.json({ error: result.error }, { status: actionErrorStatus(result.error) })
+
+  // A lost claim (another request moved or finished the round first) answers 200 `skipped` (with `conflict: true` for clients
+  // that read it), NOT 409: an installed mobile client reloads the game only after a 2xx (its non-2xx path throws before the
+  // reload and the timer does not re-arm for the same deadline), so a 409 would leave it on the stale turn. The web timer
+  // treats a skip as "retry shortly", which is the same reconciliation a conflict needs.
+  if (result.conflict) return NextResponse.json({ ok: true, skipped: true, conflict: true })
 
   return NextResponse.json({ ok: true, skipped: result.skipped ?? false })
 }

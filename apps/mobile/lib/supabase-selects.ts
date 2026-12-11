@@ -138,6 +138,65 @@ export function isCompleteUnoSessionRow(row: Record<string, unknown>): boolean {
   return UNO_SESSION_NOT_NULL_KEYS.every((key) => row[key] != null)
 }
 
+/**
+ * The hands of a reload, reconciled with realtime hand rows that landed while the reload's requests were pending. A response is used
+ * as is only when its session read was not older than the live one AND no hand row was applied since the reload began (`gen0` is the
+ * hand-update generation captured BEFORE the requests): the session read and the hands read are independent requests, so even with
+ * EQUAL session versions the hands read can predate a move whose hand rows realtime already applied, and applying it would restore
+ * the old hands. Otherwise the response is discarded and the hands are read again, accepted only when neither the live session nor
+ * the generation moved during that read (bounded). Resolves null when no trustworthy read exists: the caller keeps what is on screen.
+ */
+export async function reconcileUnoHands<T>(
+  first: T | null,
+  opts: {
+    stale: boolean
+    gen0: number
+    gen: () => number
+    version: () => string | null | undefined
+    read: () => Promise<T | null>
+  }
+): Promise<T | null> {
+  if (!opts.stale && opts.gen() === opts.gen0) return first
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const seen = opts.version()
+    const g = opts.gen()
+    const res = await opts.read()
+    if (!res) return null
+    if (opts.version() === seen && opts.gen() === g) return res
+  }
+  return null
+}
+
+/**
+ * True when `next` is an OLDER version of the session than `prev` (by `updated_at`), so applying it would regress the
+ * view. A reload reads the session before its hands request resolves, so a realtime row that landed in between is
+ * newer and schedules no reload of its own; every apply path uses this one ordering.
+ */
+export function isOlderUnoSession(
+  next: { updated_at?: string | null } | null | undefined,
+  prev: { updated_at?: string | null } | null | undefined
+): boolean {
+  if (!next?.updated_at || !prev?.updated_at) return false
+  // Compare INSTANTS, not text: realtime sends `...:01Z`, PostgREST `...:01.5+00:00`, and an update with zero microseconds omits the
+  // fraction, so the strings do not order like the times. The version trigger advances `updated_at` by >= 1 microsecond and
+  // `Date.parse` truncates to milliseconds, so the fraction is kept to the microsecond. An unparseable stamp is never "older" (the row is applied).
+  const nextUs = unoVersionMicros(next.updated_at)
+  const prevUs = unoVersionMicros(prev.updated_at)
+  return nextUs !== null && prevUs !== null && nextUs < prevUs
+}
+
+/** A timestamptz text as microseconds since the epoch (safe integer until year 2255), or null when it is not one. */
+function unoVersionMicros(stamp: string): number | null {
+  const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)?$/.exec(stamp.trim())
+  if (!m) return null
+  let zone = m[4] ?? 'Z'
+  if (zone !== 'Z')
+    zone = zone.length === 3 ? `${zone}:00` : zone.length === 5 ? `${zone.slice(0, 3)}:${zone.slice(3)}` : zone
+  const sec = Date.parse(`${m[1]}T${m[2]}${zone}`)
+  if (!Number.isFinite(sec)) return null
+  return sec * 1000 + Number((m[3] ?? '').padEnd(6, '0').slice(0, 6))
+}
+
 // `lie_index` is deliberately absent: it is revoked from the anon role (a bulk read of this
 // table handed over every player's lie). This roster read only needs to know WHO submitted;
 // the caller's own row, with its lie, comes from POST /api/two-truths/my-statement.

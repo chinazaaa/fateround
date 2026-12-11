@@ -7,7 +7,7 @@ import { HostGameFinishedActions } from '@/components/host/HostGameFinishedActio
 import { ShareResultsCaptureHeader } from '@/components/ShareResultsCaptureHeader'
 import { ShareResults } from '@/components/ShareResults'
 import { FinishedWinnerHero } from '@/components/FinishedWinner'
-import { buildUnoStandings } from '@/lib/uno'
+import { buildUnoStandings, parseUnoRules } from '@/lib/uno'
 
 export function UnoFinalResultsShareBlock({
   game,
@@ -31,6 +31,9 @@ export function UnoFinalResultsShareBlock({
   lobbyNote?: ReactNode
 }) {
   const captureRef = useRef<HTMLDivElement>(null)
+  // The effective rule, as the finish and the room points apply it: No Mercy keeps a stored uno_team_mode flag but ranks
+  // every seat individually, so the standings, the hero and the share output must not group two winners there.
+  const teamMode = parseUnoRules(game).teamMode
 
   const standings = useMemo(
     () =>
@@ -39,33 +42,53 @@ export function UnoFinalResultsShareBlock({
         players,
         session?.turn_order ?? [],
         session?.finish_order ?? [],
-        game.uno_team_mode === true,
+        teamMode,
         session?.left_player_ids ?? [],
         // No Mercy — knocked-out seats always rank behind live players in the standings.
-        session?.eliminated_player_ids ?? []
+        session?.eliminated_player_ids ?? [],
+        // the winner the round published: a forfeit / leave finish names one with no finish_order entry
+        session?.winner_player_id ?? null
       ),
     [
       hands,
       players,
       session?.turn_order,
       session?.finish_order,
-      game.uno_team_mode,
+      teamMode,
       session?.left_player_ids,
       session?.eliminated_player_ids,
+      session?.winner_player_id,
     ]
   )
 
-  const teamMode = game.uno_team_mode === true
   const winnerPlayerId = session?.winner_player_id ?? null
+  // A finished round that published no winner with every seat knocked out has NO winner: the hero, the highlight and the
+  // share output must not fall back to the rank-1 (eliminated) seat. Without an authoritative result the rank fallback stays.
+  const eliminatedIds = session?.eliminated_player_ids ?? []
+  const noWinner =
+    session?.phase === 'finished' &&
+    !winnerPlayerId &&
+    standings.length > 0 &&
+    standings.every((row) => eliminatedIds.includes(row.playerId))
   // Team-Up: the top two standings are the winning team — show both as the winner.
-  const displayWinner = teamMode
-    ? [standings[0]?.name, standings[1]?.name].filter(Boolean).join(' & ') || null
-    : (winnerName ?? standings.find((row) => row.rank === 1)?.name ?? null)
+  const displayWinner = noWinner
+    ? null
+    : teamMode
+      ? // a teammate who left is not named (the finish names the remaining winner); filter AFTER taking the pair so an
+        // opponent never becomes a winner
+        standings
+          .slice(0, 2)
+          .filter((row) => !(session?.left_player_ids ?? []).includes(row.playerId))
+          .map((row) => row.name)
+          .filter(Boolean)
+          .join(' & ') || null
+      : (winnerName ?? standings.find((row) => row.rank === 1)?.name ?? null)
 
-  const winnerStanding =
-    (winnerPlayerId ? standings.find((row) => row.playerId === winnerPlayerId) : null) ??
-    standings.find((row) => row.rank === 1) ??
-    null
+  const winnerStanding = noWinner
+    ? null
+    : ((winnerPlayerId ? standings.find((row) => row.playerId === winnerPlayerId) : null) ??
+      standings.find((row) => row.rank === 1) ??
+      null)
   const winnerEmptyHand = winnerStanding?.cardCount === 0
 
   return (
@@ -75,6 +98,8 @@ export function UnoFinalResultsShareBlock({
         <FinishedWinnerHero
           winnerName={displayWinner}
           game={game}
+          // a no-winner round is a DRAW: no trophy, no first-place medal
+          {...(noWinner ? { emoji: '🤝', headline: "It's a draw!" } : {})}
           subtitle={
             session?.phase === 'finished' && session.status_message
               ? session.status_message
@@ -91,7 +116,7 @@ export function UnoFinalResultsShareBlock({
         {standings.length > 0 && (
           <div className="space-y-2">
             {standings.map((row) => {
-              const isWinner = winnerPlayerId ? row.playerId === winnerPlayerId : row.rank === 1
+              const isWinner = noWinner ? false : winnerPlayerId ? row.playerId === winnerPlayerId : row.rank === 1
               const isMe = row.playerId === highlightPlayerId
               return (
                 <div
@@ -107,7 +132,7 @@ export function UnoFinalResultsShareBlock({
                       isWinner ? 'text-lg gradient-title' : 'text-base text-faint'
                     }`}
                   >
-                    {MEDALS[row.rank - 1] ?? row.rank}
+                    {noWinner ? row.rank : (MEDALS[row.rank - 1] ?? row.rank)}
                   </span>
                   <div className="min-w-0">
                     <p className={`font-bold truncate ${isWinner ? 'text-[17px]' : 'text-[15px]'}`}>
@@ -149,6 +174,7 @@ export function UnoFinalResultsShareBlock({
             players={players}
             whotStandings={standings}
             whotWinnerName={displayWinner ?? undefined}
+            whotDraw={noWinner}
             primary
           />
         }

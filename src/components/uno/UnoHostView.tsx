@@ -20,6 +20,7 @@ import {
   isDrawPileDepleted,
   parseMultiPlayMode,
   unoTeammateId,
+  unoTeamModeEnabled,
   unoPlayerSharesWin,
   UNO_MIN_PLAYERS,
   UNO_TEAM_PLAYERS,
@@ -27,7 +28,15 @@ import {
 import { supabase } from '@/lib/supabase'
 import { fetchUnoHands } from '@/lib/hands-client'
 import { mergeHandRow, pushedCardCount } from '@/lib/hand-rows'
-import { GAME_SELECT, PLAYER_SELECT, UNO_SESSION_SELECT, isCompleteUnoSessionRow } from '@/lib/supabase-selects'
+import {
+  GAME_SELECT,
+  PLAYER_SELECT,
+  UNO_SESSION_SELECT,
+  isCompleteUnoSessionRow,
+  isOlderUnoSession,
+  reconcileUnoHands,
+  createUnoReconcileRetry,
+} from '@/lib/supabase-selects'
 import { appOrigin } from '@/lib/site'
 import { useHostAutoReady } from '@/hooks/useHostAutoReady'
 import { useHostRemovePlayer } from '@/hooks/useHostRemovePlayer'
@@ -74,6 +83,8 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   const sessionRef = useRef<UnoSession | null>(null)
   sessionRef.current = session
   const [hands, setHands] = useState<UnoPlayerHand[]>([])
+  // Bumped by every realtime hand row (applyHandRow): a reload's hands read that began before a bump is not trusted (reconcileUnoHands).
+  const handsGenRef = useRef(0)
   const [starting, setStarting] = useState(false)
   const [playingAgain, setPlayingAgain] = useState(false)
   const [hostActing, setHostActing] = useState(false)
@@ -91,7 +102,14 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   useApplyGameTheme(game?.theme)
   useScrollHostViewToTop({ gameStatus: game?.status, tab })
 
+  // A reload whose hands response was discarded with no trustworthy replacement schedules one delayed reconciling reload
+  // (see createUnoReconcileRetry); the callback reads `load` through a ref because it is defined by that very reload.
+  const reloadRef = useRef<(() => unknown) | null>(null)
+  const [reconcileRetry] = useState(() => createUnoReconcileRetry(() => reloadRef.current?.()))
+  useEffect(() => () => reconcileRetry.cancel(), [reconcileRetry])
+
   const load = useCallback(async (): Promise<boolean> => {
+    const gen0 = handsGenRef.current
     const [gameRes, plrsRes, sessionRes, handsRes] = await Promise.all([
       supabase.from('games').select(GAME_SELECT).eq('id', gameCode).maybeSingle(),
       supabase.from('players').select(PLAYER_SELECT).eq('game_id', gameCode).order('joined_at'),
@@ -104,10 +122,26 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
     if (!supabasePollOk(gameRes, plrsRes, sessionRes) || handsRes === null) return false
     setGame(gameRes.data)
     setPlayers(plrsRes.data ?? [])
-    setSession(sessionRes.data as UnoSession | null)
-    setHands(handsRes)
+    // never regress to an older turn than a realtime row that landed while the reads were pending
+    const fetched = sessionRes.data as UnoSession | null
+    const stale = isOlderUnoSession(fetched, sessionRef.current)
+    if (!stale) setSession(fetched)
+    const handsNow = await reconcileUnoHands(handsRes, {
+      stale,
+      gen0,
+      gen: () => handsGenRef.current,
+      version: () => sessionRef.current?.updated_at,
+      read: () => fetchUnoHands(gameCode, { hostToken, resumeToken: hostResumeTokenRef.current }),
+    })
+    if (handsNow) {
+      setHands(handsNow)
+      reconcileRetry.reset()
+    } else reconcileRetry.schedule()
     return true
-  }, [gameCode, hostToken])
+  }, [gameCode, hostToken, reconcileRetry])
+  useEffect(() => {
+    reloadRef.current = load
+  }, [load])
 
   useEffect(() => {
     load()
@@ -121,7 +155,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   const applySessionRow = useCallback((row: Record<string, unknown>): boolean => {
     const next = row as unknown as UnoSession
     const prev = sessionRef.current
-    if (prev && next.updated_at < prev.updated_at) return true
+    if (isOlderUnoSession(next, prev)) return true
     // Realtime UPDATE payloads drop unchanged TOAST-ed columns (draw_pile, discard_pile,
     // turn_order once they grow) — arrive as null and would wipe local state, leaving
     // canPlayCard() to read a stale/blank session and every card looks unplayable.
@@ -132,17 +166,19 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
     sessionRef.current = merged
     return prev != null
   }, [])
+  // The effective Team-Up rule (off in No Mercy), computed once so the hooks below depend on the Boolean, not on `game`.
+  const teamModeEnabled = unoTeamModeEnabled(game)
   const applyHandRow = useCallback(
     (row: Record<string, unknown>): boolean => {
       const next = row as unknown as UnoPlayerHand
+      handsGenRef.current += 1
       // The host's OWN row needs the same treatment as the player view gives its own: mergeHandRow
       // spreads the payload, and a redacted one carries no `cards`, so merging it blanks the
       // host's hand until the debounced reload lands. Since Host+Play is the default, that is the
       // common path, not an edge case. Re-fetch through the authorized route instead. Team-Up
       // partner too — the host is allowed to see that hand, and it would blank the same way.
       const hostId = hostPlayerIdRef.current
-      const mateId =
-        game?.uno_team_mode === true && hostId ? unoTeammateId(sessionRef.current?.turn_order ?? [], hostId) : null
+      const mateId = teamModeEnabled && hostId ? unoTeammateId(sessionRef.current?.turn_order ?? [], hostId) : null
       const isHostOrMate = !!hostId && (next.player_id === hostId || next.player_id === mateId)
       if (isHostOrMate && !Array.isArray(next.cards)) {
         void fetchUnoHands(gameCode, {
@@ -168,7 +204,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
       setHands((prev) => mergeHandRow(prev, next))
       return pushedCardCount(next) !== null
     },
-    [gameCode, hostToken, game?.uno_team_mode]
+    [gameCode, hostToken, teamModeEnabled]
   )
 
   const connected = useGameTableSync(
@@ -255,7 +291,11 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
         body: JSON.stringify({ gameId: gameCode, resumeToken: hostResumeToken, ...body }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error ?? 'Action failed')
+      if (!res.ok) {
+        // 409: the board moved under this action (a lost version compare-and-swap); reload before the retry.
+        if (res.status === 409) await load()
+        throw new Error(data.error ?? 'Action failed')
+      }
       playUnoActionSound()
       await load()
     } catch (err) {
@@ -325,7 +365,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   }
 
   const cfg = gameTypeConfig('uno')
-  const teamMode = game?.uno_team_mode === true
+  const teamMode = teamModeEnabled
   const seatedCount = players.filter((p) => p.spectator !== true).length
   // Team-Up needs exactly 4 (2v2); classic UNO needs the usual minimum.
   const canStart = teamMode ? seatedCount === UNO_TEAM_PLAYERS : seatedCount >= UNO_MIN_PLAYERS
@@ -347,7 +387,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
 
   // Team-Up: the host (when playing) sees their teammate's hand read-only.
   const partner = useMemo(() => {
-    if (game?.uno_team_mode !== true || !session || !hostPlayerId || !hostPlays) return null
+    if (!teamModeEnabled || !session || !hostPlayerId || !hostPlays) return null
     const mateId = unoTeammateId(session.turn_order ?? [], hostPlayerId)
     if (!mateId) return null
     // A teammate who left mid-round is no longer a partner (their seat stays for parity).
@@ -355,7 +395,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
     const mateCards = hands.find((h) => h.player_id === mateId)?.cards ?? []
     const mateName = players.find((p) => p.id === mateId)?.name ?? 'Partner'
     return { id: mateId, name: mateName, cards: mateCards }
-  }, [game?.uno_team_mode, session, hostPlayerId, hostPlays, hands, players])
+  }, [teamModeEnabled, session, hostPlayerId, hostPlays, hands, players])
 
   // Team-Up quick messages — a host who plays inside a team gets the same
   // partner-private emote channel as a regular player.
@@ -595,7 +635,7 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
           isHost
           gameCode={gameCode}
           hostToken={hostToken}
-          minPlayers={game?.uno_team_mode ? UNO_TEAM_PLAYERS : UNO_MIN_PLAYERS}
+          minPlayers={unoTeamModeEnabled(game) ? UNO_TEAM_PLAYERS : UNO_MIN_PLAYERS}
           capacityGame={game}
           onToggleReady={() => {}}
           onStart={() => void startGame()}

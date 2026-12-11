@@ -11,6 +11,9 @@ type Row = { data: unknown; error: unknown }
 
 function makeMock(opts: { session: unknown; players: { id: string; name: string }[] }) {
   const sessionUpdates: Record<string, unknown>[] = []
+  const gameUpdates: { vals: Record<string, unknown>; eqs: [string, unknown][] }[] = []
+  // ordered log of the writes that matter for lock order: when the session update COMPLETES and when the players delete STARTS
+  const events: string[] = []
 
   function chain(result: Row): Promise<Row> & Record<string, unknown> {
     const p = Promise.resolve(result) as Promise<Row> & Record<string, unknown>
@@ -32,10 +35,36 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
           return chain({ data: null, error: null })
         },
         update(vals: Record<string, unknown>) {
-          if (table === 'uno_sessions') sessionUpdates.push(vals)
+          if (table === 'uno_sessions') {
+            sessionUpdates.push(vals)
+            // completes on a later tick, so a caller that does not await it lets a later write start first
+            const slow = new Promise<Row>((resolve) =>
+              setTimeout(() => {
+                events.push('session-update-done')
+                resolve({ data: [{ id: 'S' }], error: null })
+              }, 5)
+            ) as Promise<Row> & Record<string, unknown>
+            slow.eq = () => slow
+            slow.select = () => slow
+            return slow
+          }
+          if (table === 'games') {
+            const rec = { vals, eqs: [] as [string, unknown][] }
+            gameUpdates.push(rec)
+            const guarded = (): Promise<Row> & Record<string, unknown> => {
+              const c = chain({ data: [{ id: 'G1' }], error: null })
+              c.eq = (col: string, v: unknown) => {
+                rec.eqs.push([col, v])
+                return guarded()
+              }
+              return c
+            }
+            return guarded()
+          }
           return chain({ data: null, error: null })
         },
         delete() {
+          if (table === 'players') events.push('players-delete-start')
           return chain({ data: null, error: null })
         },
       }
@@ -43,7 +72,7 @@ function makeMock(opts: { session: unknown; players: { id: string; name: string 
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { supabase: supabase as any, sessionUpdates }
+  return { supabase: supabase as any, sessionUpdates, gameUpdates, events }
 }
 
 const players = [
@@ -111,5 +140,38 @@ describe('removeUnoPlayer — finished / eliminated seats do not count as active
     const patch = m.sessionUpdates[0]
     expect(patch.phase).toBe('finished')
     expect(patch.winner_player_id).toBe('X')
+  })
+
+  it('a leave that ends the round only finishes a game that is still ACTIVE (it must not overwrite an earlier finish timestamp)', async () => {
+    const m = makeMock({ session: session({ turn_order: ['X', 'Y'], finish_order: [] }), players })
+    await removeUnoPlayer(m.supabase, 'G1', 'Y', 'Yusuf')
+    expect(m.gameUpdates).toHaveLength(1)
+    expect(m.gameUpdates[0]!.vals.status).toBe('finished')
+    expect(m.gameUpdates[0]!.eqs).toContainEqual(['status', 'active'])
+  })
+})
+
+// The players delete's `ON DELETE SET NULL` on uno_sessions.wd4_player_id locks the session row and then the games row (the
+// activity trigger): the reverse of apply_uno_move's games -> session order. A leaver who played the pending Wild Draw Four
+// must therefore be cleared from the session by the leave's own write, before the delete finds anything to null.
+describe('removeUnoPlayer: a leaver holding the pending Wild Draw Four', () => {
+  it('clears wd4_player_id with the session write, so the players delete takes no session lock', async () => {
+    const m = makeMock({
+      session: session({ phase: 'challenge_window', wd4_player_id: 'Z', turn_order: ['W', 'X', 'Y', 'Z'] }),
+      players,
+    })
+    await removeUnoPlayer(m.supabase, 'G1', 'Z', 'Zola')
+    expect(m.sessionUpdates[0]!.wd4_player_id).toBeNull()
+    // Lock order protected: the session update must complete BEFORE the players delete starts. Otherwise the delete's
+    // ON DELETE SET NULL locks uno_sessions first and the player activity trigger then touches games, the reverse of
+    // apply_uno_move's games -> session order (a deadlock window).
+    expect(m.events.indexOf('players-delete-start')).toBeGreaterThan(m.events.indexOf('session-update-done'))
+    expect(m.events.indexOf('session-update-done')).toBeGreaterThanOrEqual(0)
+  })
+
+  it('leaves the reference alone when another player played it', async () => {
+    const m = makeMock({ session: session({ wd4_player_id: 'X' }), players })
+    await removeUnoPlayer(m.supabase, 'G1', 'Z', 'Zola')
+    expect(m.sessionUpdates[0]).not.toHaveProperty('wd4_player_id')
   })
 })
