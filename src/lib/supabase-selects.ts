@@ -185,6 +185,35 @@ export async function reconcileUnoHands<T>(
 }
 
 /**
+ * Recovery for a reload whose hands response {@link reconcileUnoHands} discarded without a trustworthy replacement (it resolved
+ * null although the response itself had succeeded). A pass that changes only the session produces no hand event, and a connected
+ * active view stops polling, so nothing else would refresh the old hands: schedule ONE delayed reconciling reload (a pending one
+ * absorbs further requests) and give up after `max` consecutive tries, so a hands route that keeps failing cannot loop; `reset`
+ * (a reconciled apply) restarts the count and `cancel` (unmount) drops the pending reload.
+ */
+export function createUnoReconcileRetry(reload: () => unknown, delayMs = 2000, max = 5) {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let tries = 0
+  return {
+    schedule() {
+      if (timer !== null || tries >= max) return
+      tries += 1
+      timer = setTimeout(() => {
+        timer = null
+        void reload()
+      }, delayMs)
+    },
+    reset() {
+      tries = 0
+    },
+    cancel() {
+      if (timer !== null) clearTimeout(timer)
+      timer = null
+    },
+  }
+}
+
+/**
  * True when `next` is an OLDER version of the session than `prev` (by `updated_at`), so applying it would regress the
  * view. A reload reads the session before its hands request resolves, so a realtime row that landed in between is
  * newer and schedules no reload of its own; every apply path uses this one ordering.

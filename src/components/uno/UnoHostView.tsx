@@ -35,6 +35,7 @@ import {
   isCompleteUnoSessionRow,
   isOlderUnoSession,
   reconcileUnoHands,
+  createUnoReconcileRetry,
 } from '@/lib/supabase-selects'
 import { appOrigin } from '@/lib/site'
 import { useHostAutoReady } from '@/hooks/useHostAutoReady'
@@ -101,6 +102,12 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
   useApplyGameTheme(game?.theme)
   useScrollHostViewToTop({ gameStatus: game?.status, tab })
 
+  // A reload whose hands response was discarded with no trustworthy replacement schedules one delayed reconciling reload
+  // (see createUnoReconcileRetry); the callback reads `load` through a ref because it is defined by that very reload.
+  const reloadRef = useRef<(() => unknown) | null>(null)
+  const [reconcileRetry] = useState(() => createUnoReconcileRetry(() => reloadRef.current?.()))
+  useEffect(() => () => reconcileRetry.cancel(), [reconcileRetry])
+
   const load = useCallback(async (): Promise<boolean> => {
     const gen0 = handsGenRef.current
     const [gameRes, plrsRes, sessionRes, handsRes] = await Promise.all([
@@ -126,9 +133,15 @@ export function UnoHostView({ gameCode, hostToken }: { gameCode: string; hostTok
       version: () => sessionRef.current?.updated_at,
       read: () => fetchUnoHands(gameCode, { hostToken, resumeToken: hostResumeTokenRef.current }),
     })
-    if (handsNow) setHands(handsNow)
+    if (handsNow) {
+      setHands(handsNow)
+      reconcileRetry.reset()
+    } else reconcileRetry.schedule()
     return true
-  }, [gameCode, hostToken])
+  }, [gameCode, hostToken, reconcileRetry])
+  useEffect(() => {
+    reloadRef.current = load
+  }, [load])
 
   useEffect(() => {
     load()

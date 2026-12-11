@@ -27,6 +27,7 @@ import {
   isCompleteUnoSessionRow,
   isOlderUnoSession,
   reconcileUnoHands,
+  createUnoReconcileRetry,
 } from '@/lib/supabase-selects'
 import { ReplayReadyRing } from '@/components/ReplayReadyRing'
 import { supabase } from '@/lib/supabase'
@@ -84,6 +85,11 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
   const myResumeTokenRef = useRef<string | null>(null)
   const { displayName: roomDisplayName, joinExtras, resolving: resolvingRoomMember } = useRoomMemberJoin(gameCode)
   const [acting, setActing] = useState(false)
+  // A reload whose hands response was discarded with no trustworthy replacement schedules one delayed reconciling reload (see
+  // createUnoReconcileRetry); `load` comes from useGameViewBootstrap below, after loadGameState, hence the ref.
+  const reloadRef = useRef<(() => unknown) | null>(null)
+  const [reconcileRetry] = useState(() => createUnoReconcileRetry(() => reloadRef.current?.()))
+  useEffect(() => () => reconcileRetry.cancel(), [reconcileRetry])
 
   const loadGameState = useCallback(async (): Promise<{ state: UnoSession | null; ok: boolean }> => {
     // Hands come from /api/uno/hands, not the table: other players' `cards` must never reach
@@ -122,9 +128,12 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     // null = the fetch failed. Leave the previous hands in place rather than clearing them —
     // an empty hand is meaningful state here ("you are out"), so a transport blip must not
     // masquerade as one.
-    if (handsNow) setHands(handsNow)
+    if (handsNow) {
+      setHands(handsNow)
+      reconcileRetry.reset()
+    } else if (handsData !== null) reconcileRetry.schedule()
     return { state: sessionData, ok: supabasePollOk(sessionRes) && handsData !== null }
-  }, [gameCode])
+  }, [gameCode, reconcileRetry])
 
   const computeScreen = useCallback((gameData: Game, playerId: string | null): Screen => {
     if (!playerId) {
@@ -161,6 +170,9 @@ export function UnoPlayerView({ gameCode }: { gameCode: string }) {
     onJoinError: toastError,
   })
   myResumeTokenRef.current = myResumeToken
+  useEffect(() => {
+    reloadRef.current = load
+  }, [load])
 
   // The first hand fetch (in loadGameState) can run before the player — and thus the resume
   // token — is resolved, which the redaction route answers with our own hand blanked. Re-fetch

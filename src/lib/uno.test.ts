@@ -877,7 +877,12 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       const mvDirection = 'direction' in mvPatch ? mvPatch.direction : sess.direction
       if (mvDirection !== 1 && mvDirection !== -1) return invalid('direction')
       const mvOrder = (mvPatch.turn_order ?? sess.turn_order) as string[]
-      const mvSeat = mvOrder[Number(mvPatch.current_turn_index ?? sess.current_turn_index)]
+      // the RESULTING turn index (a supplied one, an explicit null included, else the stored one) must name a seat of the order:
+      // `invalid/turn_index`, judged before the seat is looked up (an omitted key stays valid while the stored index is)
+      const mvIndex = 'current_turn_index' in mvPatch ? mvPatch.current_turn_index : sess.current_turn_index
+      if (typeof mvIndex !== 'number' || !Number.isInteger(mvIndex) || mvIndex < 0 || mvIndex >= mvOrder.length)
+        return invalid('turn_index')
+      const mvSeat = mvOrder[mvIndex]
       const mvSeatWrite = mvWrites.find((w) => w.player_id === mvSeat && 'cards' in w)
       // A CARDS write lands only on a seat that can still hold cards: not a departed seat and a hand row that exists (both judged
       // before any mutation, like the SQL; a stats-only write is exempt)
@@ -913,6 +918,16 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
         ((sess.left_player_ids ?? []) as string[]).includes(mvSeat)
       )
         return invalid('turn_seat_departed')
+      // a REQUIRED stats-only credit (a Wild colour choice) needs its hand row: a gone row is a lost claim, nothing written
+      if (
+        mvWrites.some(
+          (w) =>
+            !('cards' in w) &&
+            w.required === true &&
+            !(tables.uno_player_hands ?? []).some((r) => r.game_id === args.p_game_id && r.player_id === w.player_id)
+        )
+      )
+        return Promise.resolve({ data: { status: 'lost', reason: 'stats_row' }, error: null })
       // a seat this move makes a spectator must not stay on turn: judged for EVERY move, a kept turn included, like the SQL
       if (((args.p_spectator_ids ?? []) as string[]).includes(mvSeat)) return invalid('turn_seat_spectator')
       Object.assign(sess, args.p_session_patch as Row, { updated_at: `${String(sess.updated_at)}+m` })
@@ -1522,6 +1537,16 @@ describe('in-memory apply_uno_move: rejections leave the session version and han
     const r = await w.move({ eliminated_player_ids: ['A'] })
     expect(r.data).toEqual({ status: 'invalid', reason: 'turn_seat_eliminated' })
     untouched(w)
+  })
+
+  it('an explicit null or out-of-range turn index is refused before any write; an omitted one stays valid', async () => {
+    const w = world()
+    expect((await w.move({ current_turn_index: null })).data).toEqual({ status: 'invalid', reason: 'turn_index' })
+    untouched(w)
+    expect((await w.move({ current_turn_index: 3 })).data).toEqual({ status: 'invalid', reason: 'turn_index' })
+    expect((await w.move({ current_turn_index: -1 })).data).toEqual({ status: 'invalid', reason: 'turn_index' })
+    untouched(w)
+    expect((await w.move({ direction: -1 })).data).toEqual({ status: 'applied' })
   })
 
   it('a patch naming the version column is refused before any write (the RPC owns updated_at)', async () => {

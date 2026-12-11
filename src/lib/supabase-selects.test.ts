@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   MONOPOLY_BOARD_NOT_NULL_KEYS,
   MONOPOLY_BOARD_SELECT,
@@ -228,5 +228,34 @@ describe('reconcileUnoHands', () => {
     expect(await reconcileUnoHands('H1', moving)).toBeNull()
     expect(reads).toBe(3)
     expect(await reconcileUnoHands('H1', opts({ stale: true, read: async () => null }))).toBeNull()
+  })
+})
+
+describe('createUnoReconcileRetry', () => {
+  it('schedules ONE delayed reload, absorbing repeats, and stops after the cap until a reconciled apply resets it', async () => {
+    const { createUnoReconcileRetry } = await import('./supabase-selects')
+    vi.useFakeTimers()
+    try {
+      const reload = vi.fn()
+      const retry = createUnoReconcileRetry(reload, 1000, 2)
+      retry.schedule()
+      retry.schedule()
+      expect(reload).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1000)
+      expect(reload).toHaveBeenCalledTimes(1)
+      retry.schedule()
+      vi.advanceTimersByTime(1000)
+      expect(reload).toHaveBeenCalledTimes(2)
+      retry.schedule() // capped
+      vi.advanceTimersByTime(5000)
+      expect(reload).toHaveBeenCalledTimes(2)
+      retry.reset()
+      retry.schedule()
+      retry.cancel() // an unmount drops the pending reload
+      vi.advanceTimersByTime(5000)
+      expect(reload).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

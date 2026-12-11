@@ -1014,7 +1014,13 @@ function settleMissedUno(
 
 // ── Finish helpers ────────────────────────────────────────────────────────────
 /** One hand row's changes in a finish: the cards, the folded stats, or both. */
-type UnoHandWrite = { player_id: string; cards?: UnoCard[]; stats?: Record<string, number> }
+type UnoHandWrite = {
+  player_id: string
+  cards?: UnoCard[]
+  stats?: Record<string, number>
+  /** A stats-only credit that commits only with its move: apply_uno_move answers `lost` when the row is gone (a Wild colour choice). */
+  required?: boolean
+}
 
 /** Merge several writes for the same player (cards from one place, stats from another) into one entry. */
 function mergeHandWrites(writes: UnoHandWrite[]): UnoHandWrite[] {
@@ -3007,7 +3013,7 @@ export async function processUnoChoose(
       timerSeconds,
       session.updated_at,
       // the Wild's colour change is credited in the same transaction as the move
-      { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)) }] }
+      { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
     )
     return persistOutcome(persisted)
   }
@@ -3032,7 +3038,7 @@ export async function processUnoChoose(
       timerSeconds,
       session.updated_at,
       // the Wild's colour change is credited in the same transaction as the move
-      { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)) }] }
+      { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
     )
     return persistOutcome(persisted)
   }
@@ -3058,7 +3064,7 @@ export async function processUnoChoose(
         timerSeconds,
         session.updated_at,
         // the Wild's colour change is credited in the same transaction as the move
-        { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)) }] }
+        { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
       )
       return persistOutcome(persisted)
     }
@@ -3089,7 +3095,7 @@ export async function processUnoChoose(
       timerSeconds,
       session.updated_at,
       // the Wild's colour change is credited in the same transaction as the move
-      { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)) }] }
+      { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
     )
     return persistOutcome(persisted)
   }
@@ -3110,7 +3116,7 @@ export async function processUnoChoose(
     timerSeconds,
     session.updated_at,
     // the Wild's colour change is credited in the same transaction as the move
-    { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)) }] }
+    { hands: [{ player_id: playerId, stats: foldUnoChoose(currentUnoStats(hands, playerId)), required: true }] }
   )
   return persistOutcome(persisted)
 }

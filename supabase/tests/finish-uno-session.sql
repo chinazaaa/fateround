@@ -1368,4 +1368,65 @@ begin
   perform pg_temp.assert_eq('6ca ... and nothing is published', ((pg_temp.g('GZC3')).status, (pg_temp.sess('GZC3')).phase)::text, '(active,playing)');
 end $$;
 
+-- 6cb: review fixes. (a) a non-null top_card is a CARD (an object with a string id), on a move and on a finish; omitted, JSON null and a
+-- valid card stay accepted. (b) a knockout a move or a finish ADDS names a seat of the locked rotation (stored entries are never
+-- re-judged). (c) a REQUIRED stats-only credit (a Wild colour choice) needs its hand row: a gone row is a lost claim and the move is not
+-- applied, while an unmarked credit for a gone row still matches nothing quietly.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GCB1', 10, false);
+  v_f timestamptz := pg_temp.mk('GCB2', 17, false);
+  v_out jsonb;
+begin
+  perform pg_temp.assert_eq('6cb move: an empty-object top_card', public.apply_uno_move('GCB1', v_v, '{"top_card":{}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6cb move: a top_card without a string id', public.apply_uno_move('GCB1', v_v, '{"top_card":{"id":1}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6cb finish: an empty-object top_card', public.finish_uno_session('GCB2', v_f, '{"top_card":{}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('6cb refusals wrote nothing', ((pg_temp.sess('GCB1')).updated_at = v_v and (pg_temp.sess('GCB2')).updated_at = v_f), true);
+  perform pg_temp.assert_eq('6cb move: a valid card, an explicit null and an omitted key stay valid', (
+    public.apply_uno_move('GCB1', v_v, '{"top_card":{"id":"t1","color":"red"}}'::jsonb, '[]'::jsonb)->>'status',
+    public.apply_uno_move('GCB1', (pg_temp.sess('GCB1')).updated_at, '{"top_card":null}'::jsonb, '[]'::jsonb)->>'status',
+    public.apply_uno_move('GCB1', (pg_temp.sess('GCB1')).updated_at, '{}'::jsonb, '[]'::jsonb)->>'status')::text, '(applied,applied,applied)');
+
+  -- (b) a knockout naming nobody in the round
+  v_v := pg_temp.mk('GCB3', 18, true);
+  v_out := public.apply_uno_move('GCB3', v_v, jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(999)::text)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6cb move: an unrelated canonical id is not a knockout', v_out->>'reason', 'eliminated_ids');
+  perform pg_temp.assert_eq('6cb move refusal wrote nothing', (pg_temp.sess('GCB3')).updated_at, v_v);
+  v_out := public.finish_uno_session('GCB3', v_v, jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(999)::text)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6cb finish: an unrelated id is not a knockout', v_out->>'reason', 'eliminated_ids');
+  perform pg_temp.assert_eq('6cb finish refusal wrote nothing', ((pg_temp.sess('GCB3')).updated_at = v_v, (pg_temp.g('GCB3')).status)::text, '(t,active)');
+  -- a seat of the round is a valid knockout; a STORED entry for a player who later left (no longer in the rotation) is kept as it is
+  v_out := public.apply_uno_move('GCB3', v_v, jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(183)::text), 'current_turn_index', 1), '[]'::jsonb);
+  perform pg_temp.assert_eq('6cb move: a seat of the round is a valid knockout', v_out->>'status', 'applied');
+  update public.uno_sessions set eliminated_player_ids = array[pg_temp.pid(183)::text, pg_temp.pid(998)::text] where game_id = 'GCB3';
+  v_out := public.finish_uno_session('GCB3', (pg_temp.sess('GCB3')).updated_at,
+    jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(183)::text, pg_temp.pid(998)::text)), '[]'::jsonb);
+  perform pg_temp.assert_eq('6cb finish: stored entries (a knocked-out player who left) are not re-judged', v_out->>'status', 'finished');
+end $$;
+
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GCB4', 29, false);
+  v_out jsonb;
+  v_req jsonb := jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(291), 'stats', '{"uno_color_changes":1}'::jsonb, 'required', true));
+begin
+  -- the chooser's hand was deleted without a version bump: the required credit matches nothing, so the choice is NOT applied
+  delete from public.uno_player_hands where game_id = 'GCB4' and player_id = pg_temp.pid(291);
+  v_out := public.apply_uno_move('GCB4', v_v, '{"status_message":"chose","current_turn_index":1}'::jsonb, v_req);
+  perform pg_temp.assert_eq('6cb a required credit for a gone hand row is a lost claim', (v_out->>'status', v_out->>'reason')::text, '(lost,stats_row)');
+  perform pg_temp.assert_eq('6cb ... and nothing was applied', ((pg_temp.sess('GCB4')).updated_at = v_v, (pg_temp.sess('GCB4')).status_message)::text, '(t,playing)');
+  -- the same credit WITHOUT the marker (a departed penalty setter's counters) still matches nothing quietly
+  v_out := public.apply_uno_move('GCB4', v_v, '{"status_message":"chose","current_turn_index":1}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(291), 'stats', '{"uno_color_changes":1}'::jsonb)));
+  perform pg_temp.assert_eq('6cb an unmarked credit for a gone row stays optional', v_out->>'status', 'applied');
+  -- a normal choice whose row exists applies atomically with the credit; a non-boolean marker is malformed
+  v_v := pg_temp.mk('GCB5', 30, false);
+  perform pg_temp.assert_eq('6cb a non-boolean marker is a malformed write', public.apply_uno_move('GCB5', v_v, '{}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(301), 'stats', '{}'::jsonb, 'required', 'yes')))->>'reason', 'hand_write');
+  v_out := public.apply_uno_move('GCB5', v_v, '{"status_message":"chose","current_turn_index":1}'::jsonb,
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(301), 'stats', '{"uno_color_changes":1}'::jsonb, 'required', true)));
+  perform pg_temp.assert_eq('6cb a required credit with its row present applies', v_out->>'status', 'applied');
+  perform pg_temp.assert_eq('6cb ... and lands', (select stats->>'uno_color_changes' from public.uno_player_hands where game_id = 'GCB5' and player_id = pg_temp.pid(301)), '1');
+end $$;
+
 rollback;

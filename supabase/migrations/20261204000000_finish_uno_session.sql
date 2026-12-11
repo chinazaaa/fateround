@@ -89,7 +89,10 @@ as $fn$
         and (not (p_payload ? 'left_player_ids') or jsonb_typeof(p_payload->'left_player_ids') = 'array')
         and (not (p_payload ? 'last_play_cards') or jsonb_typeof(p_payload->'last_play_cards') = 'null'
              or (jsonb_typeof(p_payload->'last_play_cards') = 'array' and not public.uno_cards_malformed(p_payload->'last_play_cards')))
-        and (not (p_payload ? 'top_card') or jsonb_typeof(p_payload->'top_card') in ('object', 'null'))
+        -- a non-null top card is a CARD (an object with a string id), judged like a pile entry: a bare `{}` would be copied into the
+        -- discard pile by the next Wild and then rejected there, and with both piles empty the next player could not even draw
+        and (not (p_payload ? 'top_card') or jsonb_typeof(p_payload->'top_card') = 'null'
+             or (jsonb_typeof(p_payload->'top_card') = 'object' and not public.uno_cards_malformed(jsonb_build_array(p_payload->'top_card'))))
         -- the colour columns are CHECK-constrained (uno_sessions_required_color_check, challenge_prev_color): a value outside the
         -- four colours (omitted and JSON null stay accepted) is `invalid` here, not a CHECK violation raised from the session update
         and (not (p_payload ? 'required_color') or jsonb_typeof(p_payload->'required_color') = 'null'
@@ -348,6 +351,19 @@ begin
 
   -- ---- validation (nothing is written until all of it passes) ----
   -- (the top-level payload shape was checked above, before the already-finished repair)
+
+  -- A knockout this finish ADDS to `eliminated_player_ids` names a seat of THIS round (the locked rotation): a later last-card finish
+  -- counts every entry as a knockout worth series points. Entries already stored are kept as they are (a knocked-out player who
+  -- later left is no longer in the rotation), so only additions are judged; a spelling that differs only in case still names its seat.
+  if p_session_patch ? 'eliminated_player_ids'
+     and exists (
+       select 1 from unnest((jsonb_populate_record(v_session, p_session_patch)).eliminated_player_ids) x
+       where x is null
+          or (x <> all (coalesce(v_session.eliminated_player_ids, array[]::text[]))
+              and lower(x) <> all (array(select t::text from unnest(coalesce(v_session.turn_order, array[]::uuid[])) t)))
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'eliminated_ids', 'games_flipped', false);
+  end if;
 
   -- only a CARDS write needs its hand row to exist (locked and re-counted below): a stats-only credit (e.g. a Colour Roulette
   -- caster's) whose hand a concurrent leave already deleted updates zero rows, as it did before this RPC, and must not block a terminal reveal
@@ -720,6 +736,16 @@ begin
          <> coalesce(cardinality(v_next.eliminated_player_ids), 0) then
     return jsonb_build_object('status', 'invalid', 'reason', 'eliminated_duplicate');
   end if;
+  -- ... and every id this move ADDS names a seat of THIS round (the locked rotation), or a later last-card finish would count it as a
+  -- knockout worth series points. Stored entries are never re-judged (a knocked-out player who later left is out of the rotation).
+  if v_next.eliminated_player_ids is distinct from v_session.eliminated_player_ids
+     and exists (
+       select 1 from unnest(v_next.eliminated_player_ids) x
+       where x <> all (coalesce(v_session.eliminated_player_ids, array[]::text[]))
+         and x <> all (array(select t::text from unnest(coalesce(v_session.turn_order, array[]::uuid[])) t))
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'eliminated_ids');
+  end if;
 
   for v_elem in select * from jsonb_array_elements(p_hand_writes) loop
     -- shape first: the element is an object with a well-formed player_id BEFORE any key scan or uuid cast (OR operands have no
@@ -730,10 +756,12 @@ begin
        or (v_elem->>'player_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
       return jsonb_build_object('status', 'invalid', 'reason', 'hand_write');
     end if;
-    if exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats'))
+    -- `required` (a boolean) marks a STATS-ONLY credit that commits only with the move: its hand row must still exist (see below)
+    if exists (select 1 from jsonb_object_keys(v_elem) k where k not in ('player_id', 'cards', 'stats', 'required'))
        or (v_elem ? 'cards' and jsonb_typeof(v_elem->'cards') <> 'array')
        or (v_elem ? 'cards' and public.uno_cards_malformed(v_elem->'cards'))
-       or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object') then
+       or (v_elem ? 'stats' and jsonb_typeof(v_elem->'stats') <> 'object')
+       or (v_elem ? 'required' and jsonb_typeof(v_elem->'required') <> 'boolean') then
       return jsonb_build_object('status', 'invalid', 'reason', 'hand_write');
     end if;
   end loop;
@@ -765,6 +793,20 @@ begin
       ) locked)
      <> (select count(*) from jsonb_array_elements(p_hand_writes) e where e ? 'cards') then
     return jsonb_build_object('status', 'invalid', 'reason', 'hand_write_missing');
+  end if;
+  -- A REQUIRED stats-only credit (a Wild colour choice credits its caster) needs its hand row under lock before the move applies: a
+  -- leave that deleted the row without moving the session version would otherwise let the UPDATE match nothing while the colour
+  -- choice still hands the turn on. A gone row is a lost claim (the caller reads again). Optional credits (a departed penalty
+  -- setter's counters, the standalone UNO call) carry no marker and keep skipping a gone row.
+  if (select count(*) from (
+        select 1 from public.uno_player_hands h
+         where h.game_id = v_id
+           and h.player_id in (select (e->>'player_id')::uuid from jsonb_array_elements(p_hand_writes) e
+                                where not (e ? 'cards') and e->>'required' = 'true')
+         for update
+      ) locked)
+     <> (select count(*) from jsonb_array_elements(p_hand_writes) e where not (e ? 'cards') and e->>'required' = 'true') then
+    return jsonb_build_object('status', 'lost', 'reason', 'stats_row');
   end if;
   -- Every spectator target is a player of THIS game (a NULL element matches no player, so it is rejected by the same test), as
   -- finish_uno_session judges it: an id from another game would update zero rows and the move would still be reported `applied`.

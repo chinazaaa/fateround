@@ -280,11 +280,25 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // finalizer, naturally): it is not ours to label as host-ended.
   // A winner that stayed unverified (the lookup kept failing) is not evidence of "no winner": leave the reason unstamped.
   if (winnerNames.length === 0 && won && !winnerUnverified) {
-    const { error: reasonError } = await admin
+    // A UNO claim is bound to the round it won (generation AND start instant): if Play Again + Start published round B while
+    // this request was still resolving the winner, the reason must not land on B (a later natural finish would then read as
+    // aborted for trophy/streak credit). An unchanged host-ended round still matches and receives it.
+    let reasonUpdate = admin
       .from('games')
       .update({ result_reason: 'host_ended' })
       .eq('id', gameId)
       .is('result_reason', null)
+    if (isUno) {
+      reasonUpdate =
+        game.sessions_played == null
+          ? reasonUpdate.is('sessions_played', null)
+          : reasonUpdate.eq('sessions_played', game.sessions_played)
+      reasonUpdate =
+        game.session_started_at == null
+          ? reasonUpdate.is('session_started_at', null)
+          : reasonUpdate.eq('session_started_at', game.session_started_at)
+    }
+    const { error: reasonError } = await reasonUpdate
     if (reasonError) console.error(`finish-game: result_reason update failed for ${gameId}`, reasonError)
   }
 

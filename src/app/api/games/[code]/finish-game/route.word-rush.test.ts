@@ -6,11 +6,13 @@ import { GAME_CODE, HOST_TOKEN, codeParams, gameRow, jsonRequest, makeSupabaseSt
  * every other finish path: Play Again deletes the rows the bookkeeping reads, so a host finish that ran
  * it untracked would let a replay delete them mid-read.
  */
-const deferred: Promise<unknown>[] = []
+// `after` only QUEUES the callback (as the framework does: it runs once the response is out); a test runs it with `flush`
+const deferred: (() => Promise<unknown>)[] = []
+const flush = () => Promise.all(deferred.map((fn) => fn()))
 vi.mock('next/server', async (importOriginal) => ({
   ...(await importOriginal<typeof import('next/server')>()),
   after: (fn: () => Promise<unknown>) => {
-    deferred.push(fn())
+    deferred.push(fn)
   },
 }))
 vi.mock('server-only', () => ({}))
@@ -23,6 +25,7 @@ let game: Record<string, unknown> = gameRow({ status: 'active', game_type: 'word
 let reread: Record<string, unknown> | null = null
 let gameSelects = 0
 const resultReasonUpdates: unknown[] = []
+const resultReasonFilters: Record<string, unknown>[] = []
 const snapshotInserts: unknown[] = []
 // session_numbers that already have a game_snapshots row; the select answers only for the round it filters on (a select
 // with no session_number filter matches any of them, as the database would)
@@ -43,9 +46,10 @@ let winnerCalls = 0
 let roomStatusAtPush = 'finished'
 const notifyGameEvent = vi.fn(async () => {})
 const supabase = makeSupabaseStub({
-  games: ({ op, payload, selects }) => {
+  games: ({ op, payload, selects, filters }) => {
     if (op === 'update') {
       resultReasonUpdates.push(payload)
+      resultReasonFilters.push({ ...filters })
       return { data: null, error: null }
     }
     // the generation check that follows a UNO winner read is its own select (it must not consume the lost-CAS reread)
@@ -107,6 +111,7 @@ beforeEach(() => {
   gameSelects = 0
   deferred.length = 0
   resultReasonUpdates.length = 0
+  resultReasonFilters.length = 0
   snapshotInserts.length = 0
   existingRounds = []
   existingStartedAt = undefined
@@ -134,16 +139,19 @@ describe('POST /api/games/[code]/finish-game — Word Rush bookkeeping', () => {
 
   it('sends "Game over" while the room is still finished', async () => {
     const res = await post()
-    await Promise.all(deferred)
+    await flush()
     expect(res.status).toBe(200)
     expect(notifyGameEvent).toHaveBeenCalledTimes(1)
   })
 
   it('keeps the 200 but drops "Game over" when a rematch already left the finished state', async () => {
-    roomStatusAtPush = 'active'
     const res = await post()
-    await Promise.all(deferred)
     expect(res.status).toBe(200)
+    // the push is only queued so far: the rematch starts AFTER the route scheduled it and before it runs
+    expect(deferred).toHaveLength(1)
+    expect(notifyGameEvent).not.toHaveBeenCalled()
+    roomStatusAtPush = 'active'
+    await flush()
     expect(notifyGameEvent).not.toHaveBeenCalled()
   })
 
@@ -176,12 +184,28 @@ describe('POST /api/games/[code]/finish-game — Word Rush bookkeeping', () => {
     })
   })
 
+  it('binds host_ended on a UNO round to the generation and start instant of the claim it won', async () => {
+    game = gameRow({
+      status: 'active',
+      game_type: 'uno',
+      session_started_at: '2026-06-01T12:00:00.000Z',
+      sessions_played: 2,
+    })
+    expect((await post()).status).toBe(200)
+    // without these a request that stalled across Play Again + Start would stamp round B
+    expect(resultReasonUpdates).toEqual([{ result_reason: 'host_ended' }])
+    expect(resultReasonFilters[0]).toMatchObject({
+      sessions_played: 2,
+      session_started_at: '2026-06-01T12:00:00.000Z',
+    })
+  })
+
   it('logs a failed "Game over" status check and still drops the push', async () => {
     statusFails = true
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       expect((await post()).status).toBe(200)
-      await Promise.all(deferred)
+      await flush()
       expect(notifyGameEvent).not.toHaveBeenCalled()
       expect(errors.mock.calls.some((c) => String(c[0]).includes('status check failed'))).toBe(true)
     } finally {
@@ -227,7 +251,7 @@ describe('POST /api/games/[code]/finish-game — a lost UNO compare-and-set is n
   beforeEach(() => {
     markGameFinished.mockResolvedValue({ error: null, won: false })
   })
-  const settle = () => Promise.all(deferred)
+  const settle = () => flush()
 
   it('answers "already ended" for the same finished round, with no notification and no host_ended stamp', async () => {
     game = gameRow({ status: 'active', game_type: 'uno', ...round })

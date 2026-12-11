@@ -183,7 +183,20 @@ cleanup() {
     rm -rf "$TMPD" || { echo "cleanup: could not remove the temp directory $TMPD" >&2; [ "$rc" -ne 0 ] || rc=1; }
   fi
   cleanup_fixtures || { [ "$rc" -ne 0 ] || rc=1; }
-  # the namespace is released LAST: until the fixtures are gone no other run can draw this RUN
+  # the namespace is released LAST: until the fixtures are gone no other run can draw this RUN. The holder's backend sleeps in
+  # pg_sleep(3000) and PostgreSQL does not end such a backend when its client goes away, so killing the local psql alone would leave
+  # the reservation (and one connection) behind for up to 50 minutes: the exact backend (pid + start time, as the cleanup above
+  # checks it) is terminated first and the advisory lock is confirmed gone before the client is reaped.
+  if [ -n "$NS_PID" ] && [ -n "${NS_BPID:-}" ]; then
+    psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where pid = ${NS_BPID} and extract(epoch from backend_start)::text = '${NS_BSTART:-}' and datname = current_database() and application_name = 'finns-$RUN'" >/dev/null 2>&1 ||
+      { echo "cleanup: could not terminate the namespace holder backend ${NS_BPID}" >&2; [ "$rc" -ne 0 ] || rc=1; }
+    gone=""
+    for _ in $(seq 1 50); do
+      if [ "$(psqlq -c "select count(*) from pg_locks l where l.locktype = 'advisory' and l.classid = 1179796556 and l.objid = $((16#$RUN)) and l.objsubid = 2 and l.granted" 2>/dev/null)" = "0" ]; then gone=1; break; fi
+      sleep 0.1
+    done
+    [ -n "$gone" ] || { echo "cleanup: the namespace reservation of RUN $RUN is still held after the holder was terminated" >&2; [ "$rc" -ne 0 ] || rc=1; }
+  fi
   [ -n "$NS_PID" ] && { kill "$NS_PID" 2>/dev/null || true; wait "$NS_PID" 2>/dev/null || true; }
   if [ -n "$NS_OUT" ]; then
     rm -f "$NS_OUT" || { echo "cleanup: could not remove $NS_OUT" >&2; [ "$rc" -ne 0 ] || rc=1; }

@@ -37,4 +37,10 @@ describe('orderSnapshots', () => {
     ]
     for (const p of perms) expect(orderSnapshots(p)).toEqual([none, early, late])
   })
+  it('keeps a legacy row with a higher ordinal before a later marked round (the ordinal is not comparable across writers)', () => {
+    const legacy = row(3, 'legacy')
+    const marked = { session_number: 2, snapshot_data: { winnerNames: ['marked'], unoRound: 2, unoStartedAt: null } }
+    expect(orderSnapshots([marked, legacy])).toEqual([legacy, marked])
+    expect(orderSnapshots([legacy, marked])).toEqual([legacy, marked])
+  })
 })

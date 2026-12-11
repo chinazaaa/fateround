@@ -144,6 +144,17 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
       const cards = (seatWrite ? seatWrite.cards : stored?.cards) as unknown[] | undefined
       if (!cards || cards.length === 0) return { status: 'invalid', reason: 'turn_seat_without_hand' }
     }
+    // a REQUIRED stats-only credit (a Wild colour choice) needs its hand row: a gone row is a lost claim, nothing written (the SQL
+    // locks it before the move applies); an unmarked stats-only credit still matches zero rows quietly
+    if (
+      writes.some(
+        (w) =>
+          !('cards' in w) &&
+          w.required === true &&
+          !tables.uno_player_hands.some((r) => r.game_id === sess.game_id && r.player_id === w.player_id)
+      )
+    )
+      return { status: 'lost', reason: 'stats_row' }
     // the resulting turn seat must not be a DEPARTED seat (left_player_ids) nor one this move makes a spectator, judged like the SQL
     // when the move changes the turn or the phase (a stats-only call that keeps both is exempt); checked before any mutation
     const changesTurnOrPhase =
@@ -197,9 +208,14 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
   // like the SQL: a missing GAME and a missing SESSION (Play Again cleared it) are distinct answers; the app maps the latter to a lost claim
   if (!game) return { status: 'invalid', reason: 'game_missing', games_flipped: false }
   if (!session) return { status: 'invalid', reason: 'session_missing', games_flipped: false }
+  // the flip stores the finish instant on the game AND in the bookkeeping marker, and reports it (as the function does), so the
+  // app's identity reread runs against a real `finished_at` instead of skipping on a missing one
+  const FINISHED_AT = '2026-01-01T00:00:00.000Z'
   const flip = (): boolean => {
     if (game.status !== 'active') return false
     game.status = 'finished'
+    game.finished_at = FINISHED_AT
+    game.finish_bookkeeping = { finished_at: FINISHED_AT, attempts: 0 }
     return true
   }
   const round = args.p_round as
@@ -224,8 +240,7 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
   if (session.phase === 'finished') {
     // Only an ACTIVE game is flipped; nothing is rewritten.
     const completed = flip()
-    if (completed) game.finish_bookkeeping = { finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }
-    return { status: 'already_finished', games_flipped: completed }
+    return { status: 'already_finished', games_flipped: completed, ...(completed ? { finished_at: FINISHED_AT } : {}) }
   }
   if (session.updated_at !== args.p_expected_updated_at) return { status: 'lost', games_flipped: false }
   // a `waiting` game has no live round: nothing is published for it
@@ -262,6 +277,16 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
       ? { status: 'lost', reason: 'award_recipient', games_flipped: false }
       : { status: 'invalid', reason: 'series', games_flipped: false }
   }
+  // every spectator target is a player of THIS game, judged before anything is written (the function: `invalid/spectators`); the
+  // repair branch above checks no membership and writes no flags
+  {
+    const sids = (args.p_spectator_ids as string[] | null | undefined) ?? []
+    if (
+      new Set(sids).size !== sids.length ||
+      sids.some((sid) => !tables.players.some((p) => p.id === sid && p.game_id === gameId))
+    )
+      return { status: 'invalid', reason: 'spectators', games_flipped: false }
+  }
   Object.assign(session, args.p_session_patch as Row, { phase: 'finished', turn_deadline_at: null })
   session.updated_at = `${String(args.p_expected_updated_at)}+finished`
   for (const w of args.p_hand_writes as Row[]) {
@@ -275,12 +300,11 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     game.uno_series_scores = totals
   }
   for (const id of (args.p_spectator_ids as string[] | null | undefined) ?? []) {
-    const player = tables.players.find((p) => p.id === id)
+    const player = tables.players.find((p) => p.id === id && p.game_id === gameId)
     if (player) player.spectator = true
   }
   const flipped = flip()
-  if (flipped) game.finish_bookkeeping = { finished_at: '2026-01-01T00:00:00.000Z', attempts: 0 }
-  return { status: 'finished', games_flipped: flipped }
+  return { status: 'finished', games_flipped: flipped, ...(flipped ? { finished_at: FINISHED_AT } : {}) }
 }
 
 function makeDb(
@@ -901,6 +925,40 @@ describe('every Uno finish site is one finish_uno_session call', () => {
       }
       expect(ok.data.status).toBe('finished')
       expect(t.games[0].status).toBe('finished')
+    })
+  })
+
+  describe('the finish fake mirrors the RPC for the spectator list and the finish instant', () => {
+    const args = (t: Tables, spectators: string[] | null) => ({
+      p_game_id: 'G',
+      p_expected_updated_at: t.uno_sessions[0].updated_at,
+      p_session_patch: {},
+      p_hand_writes: [],
+      p_series: null,
+      p_spectator_ids: spectators,
+      p_round: null,
+    })
+    it('a spectator target from another game is rejected before the session or any flag is written', async () => {
+      const t = going({ uno_series_scoring: false })
+      t.players.push({ id: 'X', game_id: 'OTHER', name: 'X' })
+      const before = JSON.stringify(t)
+      const db = makeDb(t)
+      const res = (await db.supabase.rpc('finish_uno_session', args(t, ['A', 'X']))) as {
+        data: { status: string; reason?: string }
+      }
+      expect(res.data).toMatchObject({ status: 'invalid', reason: 'spectators' })
+      expect(JSON.stringify(t)).toBe(before)
+    })
+    it('a flip stores the finish instant on the game and reports the same one the marker carries', async () => {
+      const t = going({ uno_series_scoring: false })
+      const db = makeDb(t)
+      const res = (await db.supabase.rpc('finish_uno_session', args(t, null))) as {
+        data: { games_flipped: boolean; finished_at?: string }
+      }
+      expect(res.data.games_flipped).toBe(true)
+      expect(res.data.finished_at).toBeTruthy()
+      expect(t.games[0].finished_at).toBe(res.data.finished_at)
+      expect((t.games[0].finish_bookkeeping as { finished_at: string }).finished_at).toBe(res.data.finished_at)
     })
   })
 
@@ -2077,6 +2135,26 @@ describe('review round fixes (6170669852): lost claims, delegated expiry, 0-rota
     })
   })
 
+  it("a colour choice whose chooser's hand a leave deleted (version unchanged) is a lost claim, not an applied move", async () => {
+    // the leave's session read failed, so it removed A's hand without touching the session version: the choice still passes the
+    // version check, and its REQUIRED stats credit would match no row. Nothing is committed and the turn is not handed on.
+    const t = going()
+    Object.assign(t.uno_sessions[0], { phase: 'choose_color', pending_wild: 'wild', draw_penalty: 0 })
+    let removed = false
+    const db = makeDb(t, {
+      afterSessionRead: (table) => {
+        if (table !== 'uno_sessions' || removed) return
+        removed = true
+        t.uno_player_hands = t.uno_player_hands.filter((h) => h.player_id !== 'A')
+      },
+    })
+    const rec = recordWrites(db)
+    expect(await processUnoChoose(db.supabase, 'G', 'A', 'blue')).toEqual({ skipped: true })
+    expect(rec.rpcs.filter((c) => c.name === 'apply_uno_move')).toHaveLength(1)
+    expect(rec.rpcs[0].args.p_hand_writes).toEqual([expect.objectContaining({ player_id: 'A', required: true })])
+    expect(t.uno_sessions[0].phase).toBe('choose_color')
+  })
+
   it('a delegated move that finds the round finished by another finisher is idle for the timer, not a conflict', async () => {
     const t = going()
     t.uno_sessions[0].turn_deadline_at = '2020-01-01T00:00:00.000Z'
@@ -2924,6 +3002,21 @@ describe('every UNO processor reports a lost claim as skipped, never as success'
     expect(rec.mutations).toEqual([])
     expect(t.games[0].status).toBe('active')
     expect(t.uno_sessions[0].phase).not.toBe('finished')
+  })
+
+  // The generic case above would also pass if the processor skipped BEFORE submitting anything. An eligible Jump-In must reach the
+  // RPC with the version it read, and only the database reports the claim lost.
+  it('an eligible jump-in submits the stale version to apply_uno_move (the loss comes from the RPC)', async () => {
+    const t = base({ uno_jump_in: true })
+    t.uno_player_hands[1].cards = [num('B1', 'red', 3), num('B2', 'blue', 7)]
+    const t0 = t.uno_sessions[0].updated_at
+    const db = lostClaim(t)
+    const rec = recordWrites(db)
+    expect(await processUnoJumpIn(db.supabase, 'G', 'B', 'B1')).toEqual({ skipped: true })
+    const moves = rec.rpcs.filter((c) => c.name === 'apply_uno_move')
+    expect(moves).toHaveLength(1)
+    expect(moves[0].args.p_expected_updated_at).toBe(t0)
+    expect(t.uno_sessions[0].updated_at).not.toBe(t0)
   })
 
   // The image can go live before migration 20261204000000: every processor answers the retryable "database is updating" line
