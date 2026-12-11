@@ -6,12 +6,14 @@
 --
 -- Cases: a normal finish applies the whole payload atomically; a repeat is `already_finished`, awards nothing
 -- again and only completes the games flip; a stale version is `lost` and changes nothing; malformed payloads are
--- `invalid` and change nothing; a finish names its round (a rematch / an extended time limit is `lost`); a game that
+-- `invalid` (protected / unknown column, foreign ids, bad series) and change nothing; a finish names its round (a rematch / an extended time limit is `lost`); a game that
 -- is waiting cannot be finished and a game ended otherwise takes only the bare finalization; a gameplay finish cannot
 -- publish a departure marker; apply_uno_move (6am-6xm): the claim, hands, stats, spectators and the next deadline commit together,
--- a stale / finished / not-active game is `lost` or `invalid` and writes nothing, malformed payloads are `invalid`, a move never
+-- a stale / finished / not-active game is `lost` or `invalid` and writes nothing, a move never
 -- finishes the round or changes the rotation or the departure markers; NULL arguments raise; privileges (anon / authenticated denied, service_role allowed).
--- The concurrent double finish is in finish-session-locks.sh.
+-- Payload-SHAPE validation (column value types, CHECK-violating values, hand / spectator entry shapes) is deliberately NOT pre-validated:
+-- a malformed service-role payload raises from the cast / CHECK of the write and rolls back (see 6zz). The concurrent double finish is in
+-- finish-session-locks.sh.
 
 
 begin;
@@ -140,7 +142,7 @@ begin
   perform pg_temp.assert_eq('4 game active', (pg_temp.g('GU4')).status, 'active');
 end $$;
 
--- 5. Malformed payloads: invalid, nothing written (not even the valid parts).
+-- 5. Payloads that name a protected / unknown column or carry a malformed series award: invalid, nothing written (not even the valid parts).
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GU5', 5, true);
@@ -155,16 +157,6 @@ begin
   perform pg_temp.assert_eq('5c version is not patchable', v_out->>'status', 'invalid');
   v_out := public.finish_uno_session('GU5', v_v, '{"no_such_column":1}'::jsonb, '[]'::jsonb);
   perform pg_temp.assert_eq('5d unknown column', v_out->>'status', 'invalid');
-  v_out := public.finish_uno_session('GU5', v_v, '[]'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('5e patch not an object', v_out->>'status', 'invalid');
-  v_out := public.finish_uno_session('GU5', v_v, '{}'::jsonb, '{}'::jsonb);
-  perform pg_temp.assert_eq('5f hands not an array', v_out->>'status', 'invalid');
-  v_out := public.finish_uno_session('GU5', v_v, '{"status_message":"x"}'::jsonb, '[{"player_id":"nope"}]'::jsonb);
-  perform pg_temp.assert_eq('5g bad player id', v_out->>'status', 'invalid');
-  v_out := public.finish_uno_session('GU5', v_v, '{}'::jsonb, '[{"player_id":"00000000-0000-0000-0000-000000000051","owner":"x"}]'::jsonb);
-  perform pg_temp.assert_eq('5h unknown hand key', v_out->>'status', 'invalid');
-  v_out := public.finish_uno_session('GU5', v_v, '{}'::jsonb, '[{"player_id":"00000000-0000-0000-0000-000000000051","cards":"x"}]'::jsonb);
-  perform pg_temp.assert_eq('5i cards not an array', v_out->>'status', 'invalid');
   v_out := public.finish_uno_session('GU5', v_v, '{}'::jsonb, v_ok_hand, '{"winner_id":"","points":1}'::jsonb);
   perform pg_temp.assert_eq('5j series winner', v_out->>'status', 'invalid');
   v_out := public.finish_uno_session('GU5', v_v, '{}'::jsonb, v_ok_hand, '{"winner_id":"00000000-0000-0000-0000-000000000051","points":-3}'::jsonb);
@@ -177,15 +169,11 @@ begin
   perform pg_temp.assert_eq('5l missing game', public.finish_uno_session('NOPE', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
 end $$;
 
--- 5m. Control for 5k: the same seated winner with valid points is a finish, so 5k fails ONLY on the negative points;
--- duplicate spectator ids are invalid (the contract), distinct seated ones are accepted.
+-- 5m. Control for 5k: the same seated winner with valid points is a finish, so 5k fails ONLY on the negative points.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GU5M', 19, true);
 begin
-  perform pg_temp.assert_eq('5m duplicate spectator ids', public.finish_uno_session('GU5M', v_v, '{}'::jsonb, '[]'::jsonb, null,
-    array[pg_temp.pid(191), pg_temp.pid(191)])->>'status', 'invalid');
-  perform pg_temp.assert_eq('5m nothing written', (pg_temp.sess('GU5M')).phase, 'playing');
   perform pg_temp.assert_eq('5m seated winner, valid points', public.finish_uno_session('GU5M', v_v, '{}'::jsonb, '[]'::jsonb,
     jsonb_build_object('winner_id', pg_temp.pid(191)::text, 'points', 3), array[pg_temp.pid(191), pg_temp.pid(192)])->>'status', 'finished');
 end $$;
@@ -257,36 +245,18 @@ begin
   perform pg_temp.assert_eq('6b no points', (pg_temp.g('GUA')).uno_series_scores, '{}'::jsonb);
 end $$;
 
--- 6b2. A payload a live session would reject as `invalid/direction` cannot publish an already-finished repair either: the game stays active
--- (no flip, no bookkeeping marker); the same repair with a valid / empty patch still publishes.
-do $$
-declare
-  v_v timestamptz := pg_temp.mk('GUY', 44, false);
-begin
-  update public.uno_sessions set phase = 'finished' where game_id = 'GUY';
-  perform pg_temp.assert_eq('6b2 bad direction on a finished session', public.finish_uno_session('GUY', v_v, '{"direction":0}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6b2 not published', ((pg_temp.g('GUY')).status, (pg_temp.g('GUY')).finish_bookkeeping)::text, '(active,)');
-  perform pg_temp.assert_eq('6b2 empty patch repairs', public.finish_uno_session('GUY', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'already_finished');
-  perform pg_temp.assert_eq('6b2 published', (pg_temp.g('GUY')).status, 'finished');
-end $$;
-
--- 6b3. A malformed spectator list (NULL element, repeated id, 2-d) cannot publish an already-finished repair either: it is shape-checked
--- before the repair and reads no table. A valid list (even one naming a seat that is gone) leaves the repair independent of old player rows.
+-- 6b3. A well-formed spectator list naming a seat that is gone still repairs an already-finished session (membership is checked only
+-- where flags are written, so a repair never depends on old player rows).
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GUY3', 46, false);
 begin
   update public.uno_sessions set phase = 'finished' where game_id = 'GUY3';
-  perform pg_temp.assert_eq('6b3 null spectator', public.finish_uno_session('GUY3', v_v, '{}'::jsonb, '[]'::jsonb, null, array[null]::uuid[])->>'status', 'invalid');
-  perform pg_temp.assert_eq('6b3 repeated spectator', public.finish_uno_session('GUY3', v_v, '{}'::jsonb, '[]'::jsonb, null, array[pg_temp.pid(461), pg_temp.pid(461)])->>'status', 'invalid');
-  perform pg_temp.assert_eq('6b3 2-d spectators', public.finish_uno_session('GUY3', v_v, '{}'::jsonb, '[]'::jsonb, null, array[[pg_temp.pid(461)], [pg_temp.pid(462)]]::uuid[])->>'status', 'invalid');
-  perform pg_temp.assert_eq('6b3 not published', ((pg_temp.g('GUY3')).status, (pg_temp.g('GUY3')).finish_bookkeeping)::text, '(active,)');
-  -- a well-formed list naming a seat that no longer exists still repairs (membership is checked only where flags are written)
   perform pg_temp.assert_eq('6b3 valid list repairs', public.finish_uno_session('GUY3', v_v, '{}'::jsonb, '[]'::jsonb, null, array[pg_temp.pid(999)])->>'status', 'already_finished');
   perform pg_temp.assert_eq('6b3 published', (pg_temp.g('GUY3')).status, 'finished');
 end $$;
 
--- 6c. Payload identity hardening: a JSON null / non-string / duplicated / foreign player id is invalid and writes nothing.
+-- 6c. Payload identity hardening: a foreign player / series winner / spectator id, or a series award with no usable winner / points, is invalid and writes nothing.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GUB', 12, true);
@@ -295,15 +265,6 @@ declare
 begin
   -- player 121 holds NON-EMPTY stats: the rejected duplicate payload would overwrite them with {} if it were applied
   update public.uno_player_hands set stats = '{"uno_hs_knockouts": 3}'::jsonb where game_id = 'GUB' and player_id = pg_temp.pid(121);
-  perform pg_temp.assert_eq('6c null player id', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[{"player_id":null,"cards":[]}]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6c numeric player id', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[{"player_id":5,"cards":[]}]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6c duplicate player id', public.finish_uno_session('GUB', v_v, '{}'::jsonb,
-    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(121), 'cards', '[]'::jsonb), jsonb_build_object('player_id', pg_temp.pid(121), 'stats', '{}'::jsonb)))->>'status', 'invalid');
-  -- a player id with hex letters, so its lower- and upper-case spellings really differ as text
-  insert into public.players (id, game_id, name) values ('abcdef00-0000-0000-0000-00000000abcd', 'GUB', 'Hex');
-  insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUB', 'abcdef00-0000-0000-0000-00000000abcd', '[]', 9);
-  perform pg_temp.assert_eq('6c duplicate player id, mixed case', public.finish_uno_session('GUB', v_v, '{}'::jsonb,
-    '[{"player_id":"abcdef00-0000-0000-0000-00000000abcd","cards":[]},{"player_id":"ABCDEF00-0000-0000-0000-00000000ABCD","stats":{}}]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6c series without points', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb, jsonb_build_object('winner_id', pg_temp.pid(121)::text))->>'status', 'invalid');
   perform pg_temp.assert_eq('6c series without winner', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb, '{"points":1}'::jsonb)->>'status', 'invalid');
   -- zero points are valid even when the award APPLIES (scoring on): a separate scoring-on fixture, the stored entry is a zero total
@@ -316,7 +277,6 @@ begin
   perform pg_temp.assert_eq('6c series winner not a string', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb, '{"winner_id":7,"points":1}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6c series points not a number', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb,
     jsonb_build_object('winner_id', pg_temp.pid(121)::text, 'points', '5'))->>'status', 'invalid');
-  perform pg_temp.assert_eq('6c null spectator', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb, null, array[null]::uuid[])->>'status', 'invalid');
   perform pg_temp.assert_eq('6c spectator of another game', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb, null, array[pg_temp.pid(111)])->>'status', 'invalid');
   perform pg_temp.assert_eq('6c nothing written', (pg_temp.sess('GUB')).phase, 'playing');
   perform pg_temp.assert_eq('6c game still active', (pg_temp.g('GUB')).status, 'active');
@@ -340,22 +300,9 @@ begin
   perform pg_temp.assert_eq('6d other round (sessions_played)', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null,
     '{"sessions_played":2}'::jsonb)->>'status', 'lost');
   perform pg_temp.assert_eq('6d round mismatch is flagged as such', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"sessions_played":2}'::jsonb)->>'reason', 'round');
-  perform pg_temp.assert_eq('6d round shape', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"x":1}'::jsonb)->>'status', 'invalid');
-  -- malformed fields are `invalid` (never a cast error); a valid value naming another round / limit stays `lost`
-  perform pg_temp.assert_eq('6d text sessions_played', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"sessions_played":"bad"}'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6d fractional sessions_played', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"sessions_played":1.5}'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6d huge sessions_played', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"sessions_played":99999999999}'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6d unparsable started_at', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"session_started_at":"not a date"}'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6d numeric started_at', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"session_started_at":5}'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6d text duration', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"game_duration_seconds":"x"}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6d explicit null is compared (game has a value)', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"sessions_played":null}'::jsonb)->>'status', 'lost');
   perform pg_temp.assert_eq('6d older time limit (extension happened)', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"game_duration_seconds":60}'::jsonb)->>'status', 'lost');
   perform pg_temp.assert_eq('6d older time limit reason', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '{"game_duration_seconds":60}'::jsonb)->>'reason', 'round');
-  perform pg_temp.assert_eq('6d finish: bad patch value', public.finish_uno_session('GUD', v_v, '{"winner_player_id":"not-a-uuid"}'::jsonb, '[]'::jsonb, null, null,
-    '{"sessions_played":3,"session_started_at":"2026-02-01T00:00:00Z","game_duration_seconds":120}'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6d finish: 2-d spectators (distinct, seated: only the dimension check can reject)', public.finish_uno_session('GUD', v_v, '{}'::jsonb, '[]'::jsonb, null,
-    array[[pg_temp.pid(131)], [pg_temp.pid(132)]]::uuid[],
-    '{"sessions_played":3,"session_started_at":"2026-02-01T00:00:00Z","game_duration_seconds":120}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6d nothing written', (pg_temp.sess('GUD')).phase, 'playing');
   -- the round check also guards the already-finished branch
   update public.uno_sessions set phase = 'finished' where game_id = 'GUD';
@@ -473,10 +420,6 @@ end $$;
 select pg_temp.assert_eq('priv anon', has_function_privilege('anon', 'public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], jsonb)', 'execute'), false);
 select pg_temp.assert_eq('priv authenticated', has_function_privilege('authenticated', 'public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], jsonb)', 'execute'), false);
 select pg_temp.assert_eq('priv public', has_function_privilege('public', 'public.finish_uno_session(text, timestamptz, jsonb, jsonb, jsonb, uuid[], jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv helper nulls anon', has_function_privilege('anon', 'public.session_payload_nulls_required_column(text, jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv helper shapes authenticated', has_function_privilege('authenticated', 'public.session_json_shapes_ok(text, jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv helper cards public', has_function_privilege('public', 'public.uno_cards_malformed(jsonb)', 'execute'), false);
-select pg_temp.assert_eq('priv helper shapes service_role', has_function_privilege('service_role', 'public.session_json_shapes_ok(text, jsonb)', 'execute'), true);
 
 select pg_temp.assert_eq('priv move anon', has_function_privilege('anon', 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean)', 'execute'), false);
 select pg_temp.assert_eq('priv move authenticated', has_function_privilege('authenticated', 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean)', 'execute'), false);
@@ -485,16 +428,6 @@ select pg_temp.assert_eq('priv move service_role', has_function_privilege('servi
 
 select pg_temp.assert_eq('move is security definer', (select prosecdef from pg_proc where oid = 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean)'::regprocedure), true);
 select pg_temp.assert_eq('move pins its search_path', (select 'search_path=public, pg_temp' = any (proconfig) from pg_proc where oid = 'public.apply_uno_move(text, timestamptz, jsonb, jsonb, uuid[], boolean, boolean)'::regprocedure), true);
-
--- 6n2. A JSON null aimed at a NOT NULL column is `invalid` (never a raised error) in the finish and the move.
-do $$
-declare
-  v_v timestamptz := pg_temp.mk('GUN', 34, false);
-begin
-  perform pg_temp.assert_eq('6n2 finish', public.finish_uno_session('GUN', v_v, '{"current_turn_index":null}'::jsonb, '[]'::jsonb)->>'reason', 'null_required_column');
-  perform pg_temp.assert_eq('6n2 move', public.apply_uno_move('GUN', v_v, '{"current_turn_index":null}'::jsonb, '[]'::jsonb)->>'reason', 'null_required_column');
-  perform pg_temp.assert_eq('6n2 nothing written', ((pg_temp.sess('GUN')).phase, (pg_temp.sess('GUN')).updated_at = v_v)::text, '(playing,t)');
-end $$;
 
 -- 6n. A `waiting` game has no live round: a finish (a leave of a two-seat room whose start never flipped) cannot publish a
 --     winner for it, and nothing is written. A finished session of a reopened lobby is still `already_finished`.
@@ -512,7 +445,7 @@ begin
   update public.games set status = 'waiting' where id = 'GUW';
   perform pg_temp.assert_eq('6n reopened lobby: already_finished', public.finish_uno_session('GUW', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'already_finished');
 end $$;
--- 6r. The round payload must be an object; the result is stamped when it is PUBLISHED, not at the transaction start.
+-- 6r. The result is stamped when it is PUBLISHED, not at the transaction start.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXR3', 69, false);
@@ -520,8 +453,6 @@ declare
   v_t0 timestamptz;
   v_t1 timestamptz;
 begin
-  perform pg_temp.assert_eq('6r round array', public.finish_uno_session('GXR3', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '[]'::jsonb)->>'reason', 'round');
-  perform pg_temp.assert_eq('6r round scalar', public.finish_uno_session('GXR3', v_v, '{}'::jsonb, '[]'::jsonb, null, null, '"x"'::jsonb)->>'reason', 'round');
   -- this test runs in one transaction: a stamp from its start (before the sleep) would fail the bounds below
   perform pg_sleep(0.05);
   v_t0 := clock_timestamp();
@@ -533,17 +464,12 @@ begin
   perform pg_temp.assert_eq('6r the call reports it', (v_out->>'finished_at')::timestamptz, (pg_temp.g('GXR3')).finished_at);
 end $$;
 
--- 6v. Malformed elements are `invalid` (never a raised error) in the finish and the move (the start's own shape checks are 6sv);
---     an already-published game reports the stored publication time, not a new one.
+-- 6v. An already-published game reports the stored publication time, not a new one.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXV1', 74, false);
   v_out jsonb;
 begin
-  perform pg_temp.assert_eq('6v finish: scalar element', public.finish_uno_session('GXV1', v_v, '{}'::jsonb, '[42]'::jsonb)->>'reason', 'hand_write');
-  perform pg_temp.assert_eq('6v finish: non-uuid player id', public.finish_uno_session('GXV1', v_v, '{}'::jsonb, '[{"player_id":"x"}]'::jsonb)->>'reason', 'hand_write');
-  perform pg_temp.assert_eq('6v finish: array element', public.finish_uno_session('GXV1', v_v, '{}'::jsonb, '[[1]]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6v nothing written', (pg_temp.sess('GXV1')).updated_at = v_v, true);
   -- a game already published by Admin End: the bare finalization reports the stored time and flips nothing
   update public.games set status = 'finished', finished_at = '2026-03-01T00:00:00Z' where id = 'GXV1';
   v_out := public.finish_uno_session('GXV1', v_v, '{}'::jsonb, '[]'::jsonb);
@@ -551,27 +477,12 @@ begin
   perform pg_temp.assert_eq('6v stored publication time', (v_out->>'finished_at')::timestamptz, timestamptz '2026-03-01T00:00:00Z');
 end $$;
 
--- 6x. A jsonb column keeps its shape; piles hold card objects; generated columns are not writable; the rotation is one-based.
+-- 6x. Generated columns are not writable in a finish; valid piles and an ordinary JSON rotation are accepted.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXJ1', 79, false);
 begin
-  perform pg_temp.assert_eq('6x finish: numeric draw_pile', public.finish_uno_session('GXJ1', v_v, '{"draw_pile":3}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6x finish: string discard_pile', public.finish_uno_session('GXJ1', v_v, '{"discard_pile":"x"}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6x finish: array top_card', public.finish_uno_session('GXJ1', v_v, '{"top_card":[]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6x finish: object left_player_ids', public.finish_uno_session('GXJ1', v_v, '{"left_player_ids":{}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6x finish: pile with a null card', public.finish_uno_session('GXJ1', v_v, '{"draw_pile":[null]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6x finish: pile with a scalar card', public.finish_uno_session('GXJ1', v_v, '{"discard_pile":[1]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6x finish: card without a string id', public.finish_uno_session('GXJ1', v_v, '{"draw_pile":[{"id":5}]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
   perform pg_temp.assert_eq('6x finish: generated column', public.finish_uno_session('GXJ1', v_v, '{"discard_count":3}'::jsonb, '[]'::jsonb)->>'reason', 'patch_column: discard_count');
-  perform pg_temp.assert_eq('6x finish: hand card without a string id', public.finish_uno_session('GXJ1', v_v, '{}'::jsonb,
-    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(791), 'cards', '[{"id":7}]'::jsonb)))->>'reason', 'hand_write');
-  -- a string-form array literal may carry a [2:4] lower bound: the one-based lookups cannot read it, so it is not a rotation
-  perform pg_temp.assert_eq('6x finish: rotation with a nonstandard lower bound', public.finish_uno_session('GXJ1', v_v,
-    jsonb_build_object('turn_order', '[2:4]={' || pg_temp.pid(791) || ',' || pg_temp.pid(792) || ',' || pg_temp.pid(793) || '}'), '[]'::jsonb)->>'reason', 'patch_value');
-  perform pg_temp.assert_eq('6x finish: a two-dimensional rotation', public.finish_uno_session('GXJ1', v_v,
-    jsonb_build_object('turn_order', '{{' || pg_temp.pid(791) || '},{' || pg_temp.pid(792) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
-  perform pg_temp.assert_eq('6x nothing written', (pg_temp.sess('GXJ1')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6x valid piles and an ordinary JSON rotation are accepted', public.finish_uno_session('GXJ1', v_v,
     jsonb_build_object('draw_pile', '[]'::jsonb, 'discard_pile', '[{"id":"p"}]'::jsonb, 'top_card', null,
                        'turn_order', jsonb_build_array(pg_temp.pid(791), pg_temp.pid(792), pg_temp.pid(793))), '[]'::jsonb)->>'status', 'finished');
@@ -623,20 +534,6 @@ begin
   perform pg_temp.assert_eq('6am phase finished', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{"phase":"finished"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6am protected column', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{"updated_at":"2020-01-01"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6am unknown column', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{"nope":1}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6am null player id', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[{"player_id":null,"cards":[]}]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6am bad key', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(151), 'owner', 'x')))->>'status', 'invalid');
-  -- the uuid has a REAL hand in GUF: only the canonicalising duplicate check can reject the pair (were it spelling-sensitive, both
-  -- entries would pass and the move would apply, and a missing hand would answer hand_write_missing instead)
-  update public.games set status = 'waiting' where id = 'GUF';
-  insert into public.players (id, game_id, name) values ('abcdef00-0000-0000-0000-00000000abce', 'GUF', 'D');
-  update public.games set status = 'active' where id = 'GUF';
-  insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('GUF', 'abcdef00-0000-0000-0000-00000000abce', '[{"id":"d1"}]', 3);
-  v_out := public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb,
-    '[{"player_id":"abcdef00-0000-0000-0000-00000000abce","cards":[]},{"player_id":"ABCDEF00-0000-0000-0000-00000000ABCE","stats":{}}]'::jsonb);
-  perform pg_temp.assert_eq('6am duplicate (mixed case)', v_out->>'status' || '/' || coalesce(v_out->>'reason', ''), 'invalid/hand_write_duplicate');
-  perform pg_temp.assert_eq('6am duplicate (mixed case): the hand was not written', (select cards from public.uno_player_hands where game_id = 'GUF' and player_id = 'abcdef00-0000-0000-0000-00000000abce'), '[{"id":"d1"}]'::jsonb);
-  perform pg_temp.assert_eq('6am duplicate spectators', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[pg_temp.pid(151), pg_temp.pid(151)])->>'status', 'invalid');
-  perform pg_temp.assert_eq('6am null spectator', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[null]::uuid[])->>'status', 'invalid');
   perform pg_temp.assert_eq('6am malformed: nothing written', pg_temp.hand('GUF', 15, 1), '[{"id":"z"}]'::jsonb);
   perform pg_temp.assert_eq('6am malformed: the version did not advance', (pg_temp.sess('GUF')).updated_at::text, current_setting('t.guf_version'));
   -- a CARDS write for a player with no hand row in THIS game (pid(111) still exists in GUC: a player of another game) is `invalid`,
@@ -644,12 +541,10 @@ begin
   perform pg_temp.assert_eq('6am foreign player cards write', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'cards', '[]'::jsonb)))->>'reason', 'hand_write_missing');
   perform pg_temp.assert_eq('6am foreign player: the other game''s hand is untouched', pg_temp.hand('GUC', 11, 1), '[{"id":"a1"}]'::jsonb);
-  -- a patch value that cannot be converted is `invalid`, not a raised error; valid uuids and empty patches stay accepted
-  perform pg_temp.assert_eq('6am bad patch value', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{"winner_player_id":"not-a-uuid"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  -- a valid uuid patch value stays accepted
   perform pg_temp.assert_eq('6am valid uuid patch value', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, jsonb_build_object('winner_player_id', pg_temp.pid(151)), '[]'::jsonb)->>'status', 'applied');
-  -- a multidimensional spectator array is `invalid` (never an array-dimension error), a flat valid one is accepted
-  perform pg_temp.assert_eq('6am 2-d spectators (distinct, seated: only the dimension check can reject)', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[[pg_temp.pid(151)], [pg_temp.pid(153)]]::uuid[])->>'status', 'invalid');
-  perform pg_temp.assert_eq('6am the same ids as a flat array are accepted', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[pg_temp.pid(151), pg_temp.pid(153)])->>'status', 'applied');
+  -- a flat spectator array is accepted
+  perform pg_temp.assert_eq('6am a flat spectator array is accepted', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb, array[pg_temp.pid(151), pg_temp.pid(153)])->>'status', 'applied');
   -- a finished round accepts no move
   update public.uno_sessions set phase = 'finished' where game_id = 'GUF';
   perform pg_temp.assert_eq('6am finished round', public.apply_uno_move('GUF', (pg_temp.sess('GUF')).updated_at, '{}'::jsonb, '[]'::jsonb)->>'status', 'lost');
@@ -808,11 +703,6 @@ begin
     jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(623)::text, pg_temp.pid(623)::text)), '[]'::jsonb);
   perform pg_temp.assert_eq('6ar2 duplicate knockout ids', v_out->>'reason', 'eliminated_duplicate');
   perform pg_temp.assert_eq('6ar2 refused: nothing written', (pg_temp.sess('GXE9')).updated_at, v_v);
-  -- another spelling of a seat (uuid text without hyphens) is refused: it would slip past the turn-seat knockout check and count twice
-  v_out := public.apply_uno_move('GXE9', v_v,
-    jsonb_build_object('eliminated_player_ids', jsonb_build_array(replace(pg_temp.pid(623)::text, '-', '')), 'current_turn_index', 2), '[]'::jsonb);
-  perform pg_temp.assert_eq('6ar2 non-canonical knockout id', v_out->>'reason', 'eliminated_ids');
-  perform pg_temp.assert_eq('6ar2 non-canonical refused: nothing written', (pg_temp.sess('GXE9')).updated_at, v_v);
   v_out := public.apply_uno_move('GXE9', v_v, jsonb_build_object('eliminated_player_ids', '[]'::jsonb), '[]'::jsonb);
   perform pg_temp.assert_eq('6ar2 empty list', v_out->>'status', 'applied');
   v_out := public.apply_uno_move('GXE9', (pg_temp.sess('GXE9')).updated_at,
@@ -837,39 +727,12 @@ begin
   perform pg_temp.assert_eq('6as the standalone call is unaffected', public.apply_uno_move('GXQ1', (pg_temp.sess('GXQ1')).updated_at, '{"uno_called":true}'::jsonb, '[]'::jsonb, null, false, true)->>'status', 'applied');
 end $$;
 
--- 6ba. CodeRabbit 6242418148 (migration validation): a finish with an invalid direction is `invalid` (never a CHECK violation); an
--- unknown phase on a move is `invalid`; a series total near the integer limit does not overflow; a move cannot give the turn to a seat
--- it also makes a spectator (the standalone call, which keeps the turn, is unaffected).
-do $$
-declare
-  v_v timestamptz := pg_temp.mk('GXB1', 21, false);
-  v_out jsonb;
-begin
-  v_out := public.finish_uno_session('GXB1', v_v, '{"direction":0}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6ba finish direction 0', v_out->>'reason', 'direction');
-  perform pg_temp.assert_eq('6ba finish direction 5', public.finish_uno_session('GXB1', v_v, '{"direction":5}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6ba nothing written', ((pg_temp.sess('GXB1')).updated_at = v_v, (pg_temp.sess('GXB1')).phase, (pg_temp.g('GXB1')).status)::text, '(t,playing,active)');
-  -- CodeRabbit 6243677726: an unknown colour is `invalid` (never a CHECK violation raised from the session update)
-  v_out := public.finish_uno_session('GXB1', v_v, '{"required_color":"purple"}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6ba finish colour purple', v_out->>'status' || '/' || (v_out->>'reason'), 'invalid/json_shape');
-  perform pg_temp.assert_eq('6ba finish prev colour', public.finish_uno_session('GXB1', v_v, '{"challenge_prev_color":"x"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6ba finish colour number', public.finish_uno_session('GXB1', v_v, '{"required_color":5}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6ba colour refusals wrote nothing', ((pg_temp.sess('GXB1')).updated_at = v_v, (pg_temp.g('GXB1')).status)::text, '(t,active)');
-  perform pg_temp.assert_eq('6ba finish with direction -1', public.finish_uno_session('GXB1', v_v, '{"direction":-1}'::jsonb, '[]'::jsonb)->>'status', 'finished');
-end $$;
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXB2', 22, false);
   v_out jsonb;
 begin
-  v_out := public.apply_uno_move('GXB2', v_v, '{"phase":"not_a_phase"}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6ba unknown phase', v_out->>'reason', 'phase');
-  perform pg_temp.assert_eq('6ba unknown phase writes nothing', (pg_temp.sess('GXB2')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6ba finished stays reserved', public.apply_uno_move('GXB2', v_v, '{"phase":"finished"}'::jsonb, '[]'::jsonb)->>'reason', 'phase_finished');
-  v_out := public.apply_uno_move('GXB2', v_v, '{"required_color":"purple"}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6ba move colour purple', v_out->>'status' || '/' || (v_out->>'reason'), 'invalid/json_shape');
-  perform pg_temp.assert_eq('6ba move prev colour', public.apply_uno_move('GXB2', v_v, '{"challenge_prev_color":"x"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6ba move colour refusals wrote nothing', (pg_temp.sess('GXB2')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6ba a supported phase', public.apply_uno_move('GXB2', v_v, '{"phase":"choose_color"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6ba an omitted phase', public.apply_uno_move('GXB2', (pg_temp.sess('GXB2')).updated_at, '{"status_message":"x"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6ba valid colours and JSON null apply', public.apply_uno_move('GXB2', (pg_temp.sess('GXB2')).updated_at,
@@ -909,22 +772,6 @@ begin
     '{"uno_called":true}'::jsonb, '[]'::jsonb, null, false, true)->>'status', 'applied');
 end $$;
 
--- 6aq. last_play_cards is an array of card objects with string ids (the web client reads c.id of every entry): a null or id-less entry is
--- rejected on both the move and the finish path; JSON null and a valid array are accepted.
-do $$
-declare
-  v_v timestamptz := pg_temp.mk('GXL1', 97, false);
-  v_v2 timestamptz := pg_temp.mk('GXL2', 98, false);
-begin
-  perform pg_temp.assert_eq('6aq move: null entry', public.apply_uno_move('GXL1', v_v, '{"last_play_cards":[null,{"id":"x"}]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6aq move: entry without an id', public.apply_uno_move('GXL1', v_v, '{"last_play_cards":[{"color":"red"}]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6aq move: scalar entry', public.apply_uno_move('GXL1', v_v, '{"last_play_cards":[1]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6aq finish: null entry', public.finish_uno_session('GXL2', v_v2, '{"last_play_cards":[null]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6aq nothing written', ((pg_temp.sess('GXL1')).updated_at = v_v, (pg_temp.sess('GXL2')).updated_at = v_v2)::text, '(t,t)');
-  perform pg_temp.assert_eq('6aq move: valid array', public.apply_uno_move('GXL1', v_v, '{"last_play_cards":[{"id":"x"}]}'::jsonb, '[]'::jsonb)->>'status', 'applied');
-  perform pg_temp.assert_eq('6aq move: JSON null', public.apply_uno_move('GXL1', (pg_temp.sess('GXL1')).updated_at, '{"last_play_cards":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
-  perform pg_temp.assert_eq('6aq move: empty array', public.apply_uno_move('GXL1', (pg_temp.sess('GXL1')).updated_at, '{"last_play_cards":[]}'::jsonb, '[]'::jsonb)->>'status', 'applied');
-end $$;
 
 -- 6dm. A move never creates or removes a departure marker (a departure writes it, never a move); an unchanged list is a normal move.
 do $$
@@ -940,22 +787,15 @@ begin
 end $$;
 
 
--- 6vm. Malformed elements of a move are `invalid` (never a raised error).
+-- 6vm. Index range and direction of a move.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXV9', 91, false);
 begin
-  perform pg_temp.assert_eq('6vm move: scalar element', public.apply_uno_move('GXV9', v_v, '{}'::jsonb, '[42]'::jsonb)->>'reason', 'hand_write');
-  perform pg_temp.assert_eq('6vm move: non-uuid player id', public.apply_uno_move('GXV9', v_v, '{}'::jsonb, '[{"player_id":"x"}]'::jsonb)->>'reason', 'hand_write');
-  perform pg_temp.assert_eq('6vm move: null card', public.apply_uno_move('GXV9', v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(911), 'cards', '[null]'::jsonb)))->>'reason', 'hand_write');
-  perform pg_temp.assert_eq('6vm move: card without id', public.apply_uno_move('GXV9', v_v, '{}'::jsonb, jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(911), 'cards', '[{"color":"red"}]'::jsonb)))->>'reason', 'hand_write');
-  perform pg_temp.assert_eq('6vm nothing written', (pg_temp.sess('GXV9')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6vm valid cards and empty hands', public.apply_uno_move('GXV9', v_v, '{}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(911), 'cards', '[{"id":"z"}]'::jsonb), jsonb_build_object('player_id', pg_temp.pid(912), 'cards', '[]'::jsonb)))->>'status', 'applied');
   perform pg_temp.assert_eq('6vm move: negative index', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"current_turn_index":-1}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
   perform pg_temp.assert_eq('6vm move: index past the rotation', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"current_turn_index":3}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
-  perform pg_temp.assert_eq('6vm move: direction 0', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"direction":0}'::jsonb, '[]'::jsonb)->>'reason', 'direction');
-  perform pg_temp.assert_eq('6vm move: direction 2', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"direction":2}'::jsonb, '[]'::jsonb)->>'reason', 'direction');
   perform pg_temp.assert_eq('6vm move: direction -1 and an omitted direction are valid', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"direction":-1}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6vm move: omitted direction keeps the value', public.apply_uno_move('GXV9', (pg_temp.sess('GXV9')).updated_at, '{"status_message":"x"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6vm direction kept', (pg_temp.sess('GXV9')).direction, (-1)::smallint);
@@ -1012,26 +852,12 @@ begin
     (select turn_index = 1 and deadline > v_dead from public.t_uno_session_updates), true);
 end $$;
 
--- 6xm. A jsonb column keeps its shape in a move; piles hold card objects; generated columns are not writable; the rotation is
---      one-based and a move never replaces it.
+-- 6xm. Generated columns are not writable in a move; a move never replaces the rotation.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXM1', 92, false);
 begin
-  perform pg_temp.assert_eq('6xm move: numeric draw_pile', public.apply_uno_move('GXM1', v_v, '{"draw_pile":3}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6xm move: string discard_pile', public.apply_uno_move('GXM1', v_v, '{"discard_pile":"x"}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6xm move: array top_card', public.apply_uno_move('GXM1', v_v, '{"top_card":[]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6xm move: object left_player_ids', public.apply_uno_move('GXM1', v_v, '{"left_player_ids":{}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
   perform pg_temp.assert_eq('6xm generated column', public.apply_uno_move('GXM1', v_v, '{"draw_count":3}'::jsonb, '[]'::jsonb)->>'reason', 'patch_column: draw_count');
-  perform pg_temp.assert_eq('6xm pile with a null card', public.apply_uno_move('GXM1', v_v, '{"draw_pile":[null]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6xm discard pile with a scalar', public.apply_uno_move('GXM1', v_v, '{"discard_pile":[1]}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6xm null rotation seat', public.apply_uno_move('GXM1', v_v, '{"turn_order":[null]}'::jsonb, '[]'::jsonb)->>'reason', 'turn_index');
-  -- a string-form array literal may carry a [2:4] lower bound: the one-based lookups cannot read it, so it is not a rotation
-  perform pg_temp.assert_eq('6xm rotation with a nonstandard lower bound', public.apply_uno_move('GXM1', v_v,
-    jsonb_build_object('turn_order', '[2:4]={' || pg_temp.pid(921) || ',' || pg_temp.pid(922) || ',' || pg_temp.pid(923) || '}'), '[]'::jsonb)->>'reason', 'turn_index');
-  perform pg_temp.assert_eq('6xm a two-dimensional rotation', public.apply_uno_move('GXM1', v_v,
-    jsonb_build_object('turn_order', '{{' || pg_temp.pid(921) || '},{' || pg_temp.pid(922) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
-  perform pg_temp.assert_eq('6xm nothing written', (pg_temp.sess('GXM1')).updated_at = v_v, true);
   perform pg_temp.assert_eq('6xm arrays and null top_card are valid', public.apply_uno_move('GXM1', v_v, '{"draw_pile":[{"id":"p"}],"discard_pile":[],"top_card":null}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6xm an ordinary JSON rotation is fine', public.apply_uno_move('GXM1', (pg_temp.sess('GXM1')).updated_at,
     jsonb_build_object('turn_order', jsonb_build_array(pg_temp.pid(921), pg_temp.pid(922), pg_temp.pid(923))), '[]'::jsonb)->>'status', 'applied');
@@ -1049,9 +875,9 @@ begin
     '{"current_turn_index":2}'::jsonb, '[]'::jsonb)->>'status', 'applied');
 end $$;
 
--- 6xf. Validation precedes EVERY write: an `invalid` answer from any late check (hand write, duplicate hand write, series,
---      spectators, departures) leaves the session row byte-identical (version, phase, turn fields, patched columns) and the game
---      unflipped, even though the call carries a valid session patch (the plpgsql function does not roll back on a return).
+-- 6xf. Validation precedes EVERY write: an `invalid` answer from any late check (series, spectators, departures) leaves the session
+--      row byte-identical (version, phase, turn fields, patched columns) and the game unflipped, even though the call carries a valid
+--      session patch (the plpgsql function does not roll back on a return).
 --      A successful finish is exactly ONE uno_sessions row version carrying phase 'finished' and the cleared deadline.
 create table public.t_uno_finish_updates (phase text, deadline timestamptz);
 create function public.t_log_uno_finish_update() returns trigger language plpgsql as $$
@@ -1068,16 +894,6 @@ declare
   v_out jsonb;
 begin
   v_before := (pg_temp.sess('GXZ1'))::text;
-  v_out := public.finish_uno_session('GXZ1', v_v, v_patch, '[{"player_id":"00000000-0000-0000-0000-000000000941","owner":"x"}]'::jsonb);
-  perform pg_temp.assert_eq('6xf hand_write', v_out->>'reason', 'hand_write');
-  perform pg_temp.assert_eq('6xf hand_write: session untouched', (pg_temp.sess('GXZ1'))::text, v_before);
-  perform pg_temp.assert_eq('6xf hand_write: game unflipped', (pg_temp.g('GXZ1')).status, 'active');
-
-  v_out := public.finish_uno_session('GXZ1', v_v, v_patch, v_ok_hand || v_ok_hand);
-  perform pg_temp.assert_eq('6xf hand_write_duplicate', v_out->>'reason', 'hand_write_duplicate');
-  perform pg_temp.assert_eq('6xf hand_write_duplicate: session untouched', (pg_temp.sess('GXZ1'))::text, v_before);
-  perform pg_temp.assert_eq('6xf hand_write_duplicate: game unflipped', (pg_temp.g('GXZ1')).status, 'active');
-  perform pg_temp.assert_eq('6xf hand_write_duplicate: hand untouched', pg_temp.hand('GXZ1', 94, 1), '[{"id":"a1"}]'::jsonb);
 
   v_out := public.finish_uno_session('GXZ1', v_v, v_patch, v_ok_hand, '{"winner_id":"00000000-0000-0000-0000-00000000dead","points":5}'::jsonb);
   perform pg_temp.assert_eq('6xf series', v_out->>'reason', 'series');
@@ -1110,23 +926,14 @@ begin
     (select phase = 'finished' and deadline is null from public.t_uno_finish_updates), true);
 end $$;
 
--- 6bb. CodeRabbit 6247492737 (migration validation): pending_wild / draw_penalty_kind outside their CHECK sets and a winner from
--- ANOTHER game are `invalid` (never a CHECK violation, never a foreign winner published); omitted keys, JSON null, a draw and the
--- supported Classic and No Mercy values stay valid.
+-- 6bb. A winner from ANOTHER game is `invalid` (never a foreign winner published); the supported Classic and No Mercy values,
+-- omitted keys, JSON null and a draw stay valid.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GXC1', 31, false);
   v_other timestamptz := pg_temp.mk('GXC2', 32, false);
   v_out jsonb;
 begin
-  v_out := public.finish_uno_session('GXC1', v_v, '{"pending_wild":"bogus"}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6bb finish pending_wild bogus', v_out->>'status' || '/' || (v_out->>'reason'), 'invalid/json_shape');
-  perform pg_temp.assert_eq('6bb finish draw_penalty_kind bogus', public.finish_uno_session('GXC1', v_v, '{"draw_penalty_kind":"draw99"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6bb finish pending_wild number', public.finish_uno_session('GXC1', v_v, '{"pending_wild":7}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  v_out := public.apply_uno_move('GXC1', v_v, '{"pending_wild":"bogus"}'::jsonb, '[]'::jsonb);
-  perform pg_temp.assert_eq('6bb move pending_wild bogus', v_out->>'status' || '/' || (v_out->>'reason'), 'invalid/json_shape');
-  perform pg_temp.assert_eq('6bb move draw_penalty_kind bogus', public.apply_uno_move('GXC1', v_v, '{"draw_penalty_kind":"x"}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6bb refusals wrote nothing', ((pg_temp.sess('GXC1')).updated_at = v_v, (pg_temp.g('GXC1')).status)::text, '(t,active)');
   perform pg_temp.assert_eq('6bb supported values apply', public.apply_uno_move('GXC1', v_v,
     '{"pending_wild":"wild_color_roulette","draw_penalty_kind":"draw10"}'::jsonb, '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6bb values stored', ((pg_temp.sess('GXC1')).pending_wild, (pg_temp.sess('GXC1')).draw_penalty_kind)::text, '(wild_color_roulette,draw10)');
@@ -1308,39 +1115,23 @@ begin
   perform pg_temp.assert_eq('6by move: ... and flagged', (select spectator from public.players where id = pg_temp.pid(563)), true);
 end $$;
 
--- 6bz: review fixes. (a) a malformed payload is `invalid` and writes nothing even when the session is ALREADY finished and the
--- game still active (the repair path must not publish it), while a valid retry still publishes the repair; (b) a nested
--- (multi-dimensional) eliminated_player_ids / finish_order is `invalid` on move and finish, flat and empty lists stay valid.
+-- 6bz: review fixes. A valid retry of a finish whose session is ALREADY finished (the game still active) publishes the repair.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GZB1', 57, false);
   v_w timestamptz := pg_temp.mk('GZB2', 58, false);
 begin
   update public.uno_sessions set phase = 'finished' where game_id = 'GZB1';
-  perform pg_temp.assert_eq('6bz repair: [] patch is invalid', public.finish_uno_session('GZB1', v_v, '[]'::jsonb, '[]'::jsonb)->>'reason', 'payload_shape');
-  perform pg_temp.assert_eq('6bz repair: non-array hand writes are invalid', public.finish_uno_session('GZB1', v_v, '{}'::jsonb, '{}'::jsonb)->>'reason', 'payload_shape');
-  perform pg_temp.assert_eq('6bz repair: scalar series is invalid', public.finish_uno_session('GZB1', v_v, '{}'::jsonb, '[]'::jsonb, '3'::jsonb)->>'reason', 'payload_shape');
-  perform pg_temp.assert_eq('6bz repair: nothing published by the refusals', ((pg_temp.g('GZB1')).status, (pg_temp.g('GZB1')).finish_bookkeeping is null)::text, '(active,t)');
   perform pg_temp.assert_eq('6bz repair: a valid retry publishes it', public.finish_uno_session('GZB1', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'already_finished');
   perform pg_temp.assert_eq('6bz repair: ... and the game is finished', (pg_temp.g('GZB1')).status, 'finished');
 
-  perform pg_temp.assert_eq('6bz finish: nested eliminated_player_ids', public.finish_uno_session('GZB2', v_w,
-    jsonb_build_object('eliminated_player_ids', '{{' || pg_temp.pid(582) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
-  perform pg_temp.assert_eq('6bz finish: nested finish_order', public.finish_uno_session('GZB2', v_w,
-    jsonb_build_object('finish_order', '{{' || pg_temp.pid(582) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
-  perform pg_temp.assert_eq('6bz move: nested eliminated_player_ids', public.apply_uno_move('GZB2', v_w,
-    jsonb_build_object('eliminated_player_ids', '{{' || pg_temp.pid(582) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
-  perform pg_temp.assert_eq('6bz move: nested finish_order', public.apply_uno_move('GZB2', v_w,
-    jsonb_build_object('finish_order', '{{' || pg_temp.pid(582) || '}}'), '[]'::jsonb)->>'reason', 'patch_value');
-  perform pg_temp.assert_eq('6bz refusals wrote nothing', (pg_temp.sess('GZB2')).updated_at = v_w, true);
   perform pg_temp.assert_eq('6bz move: a flat and an empty list are valid', public.apply_uno_move('GZB2', v_w,
     jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(583)), 'finish_order', '[]'::jsonb), '[]'::jsonb)->>'status', 'applied');
   perform pg_temp.assert_eq('6bz finish: a flat eliminated list is valid', public.finish_uno_session('GZB2', (pg_temp.sess('GZB2')).updated_at,
     jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(583), pg_temp.pid(582))), '[]'::jsonb)->>'status', 'finished');
 end $$;
 
--- 6ca: review fixes. (a) the CONTENTS of a payload are validated before an already-finished repair publishes anything (an unknown
--- patch column, a malformed hand-write entry or a malformed series is `invalid` on a finished session too, and nothing is published);
+-- 6ca: review fixes. (a) an unknown patch column or a malformed series is `invalid` on a finished session too, and nothing is published;
 -- (b) an award whose recipient lost its hand row rejects a finish only when the award would be applied: with series scoring off the
 -- finish lands, with scoring on the ranking is stale (`lost`, so the caller ranks again) while a foreign recipient stays `invalid`.
 do $$
@@ -1352,7 +1143,6 @@ declare
 begin
   update public.uno_sessions set phase = 'finished' where game_id = 'GZC1';
   perform pg_temp.assert_eq('6ca repair: unknown patch column', public.finish_uno_session('GZC1', v_v, '{"no_such_column":1}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6ca repair: malformed hand-write entry', public.finish_uno_session('GZC1', v_v, '{}'::jsonb, '[5]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6ca repair: malformed series', public.finish_uno_session('GZC1', v_v, '{}'::jsonb, '[]'::jsonb, '{"points":1}'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6ca repair: nothing published by the refusals', ((pg_temp.g('GZC1')).status, (pg_temp.g('GZC1')).finish_bookkeeping is null)::text, '(active,t)');
   perform pg_temp.assert_eq('6ca repair: a valid retry still publishes it', public.finish_uno_session('GZC1', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'already_finished');
@@ -1368,34 +1158,16 @@ begin
   perform pg_temp.assert_eq('6ca ... and nothing is published', ((pg_temp.g('GZC3')).status, (pg_temp.sess('GZC3')).phase)::text, '(active,playing)');
 end $$;
 
--- 6cb: review fixes. (a) a non-null top_card is a CARD (an object with a string id), on a move and on a finish; omitted, JSON null and a
--- valid card stay accepted. (b) a knockout a move or a finish ADDS names a seat of the locked rotation (stored entries are never
--- re-judged). (c) a REQUIRED stats-only credit (a Wild colour choice) needs its hand row: a gone row is a lost claim and the move is not
+-- 6cb: review fixes. (a) a knockout a move or a finish writes is stored as sent (stored entries for a player who later left are never
+-- re-judged). (b) a REQUIRED stats-only credit (a Wild colour choice) needs its hand row: a gone row is a lost claim and the move is not
 -- applied, while an unmarked credit for a gone row still matches nothing quietly.
 do $$
 declare
-  v_v timestamptz := pg_temp.mk('GCB1', 10, false);
-  v_f timestamptz := pg_temp.mk('GCB2', 17, false);
+  v_v timestamptz;
   v_out jsonb;
 begin
-  perform pg_temp.assert_eq('6cb move: an empty-object top_card', public.apply_uno_move('GCB1', v_v, '{"top_card":{}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6cb move: a top_card without a string id', public.apply_uno_move('GCB1', v_v, '{"top_card":{"id":1}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6cb finish: an empty-object top_card', public.finish_uno_session('GCB2', v_f, '{"top_card":{}}'::jsonb, '[]'::jsonb)->>'reason', 'json_shape');
-  perform pg_temp.assert_eq('6cb refusals wrote nothing', ((pg_temp.sess('GCB1')).updated_at = v_v and (pg_temp.sess('GCB2')).updated_at = v_f), true);
-  perform pg_temp.assert_eq('6cb move: a valid card, an explicit null and an omitted key stay valid', (
-    public.apply_uno_move('GCB1', v_v, '{"top_card":{"id":"t1","color":"red"}}'::jsonb, '[]'::jsonb)->>'status',
-    public.apply_uno_move('GCB1', (pg_temp.sess('GCB1')).updated_at, '{"top_card":null}'::jsonb, '[]'::jsonb)->>'status',
-    public.apply_uno_move('GCB1', (pg_temp.sess('GCB1')).updated_at, '{}'::jsonb, '[]'::jsonb)->>'status')::text, '(applied,applied,applied)');
-
-  -- (b) a knockout naming nobody in the round
-  v_v := pg_temp.mk('GCB3', 18, true);
-  v_out := public.apply_uno_move('GCB3', v_v, jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(999)::text)), '[]'::jsonb);
-  perform pg_temp.assert_eq('6cb move: an unrelated canonical id is not a knockout', v_out->>'reason', 'eliminated_ids');
-  perform pg_temp.assert_eq('6cb move refusal wrote nothing', (pg_temp.sess('GCB3')).updated_at, v_v);
-  v_out := public.finish_uno_session('GCB3', v_v, jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(999)::text)), '[]'::jsonb);
-  perform pg_temp.assert_eq('6cb finish: an unrelated id is not a knockout', v_out->>'reason', 'eliminated_ids');
-  perform pg_temp.assert_eq('6cb finish refusal wrote nothing', ((pg_temp.sess('GCB3')).updated_at = v_v, (pg_temp.g('GCB3')).status)::text, '(t,active)');
   -- a seat of the round is a valid knockout; a STORED entry for a player who later left (no longer in the rotation) is kept as it is
+  v_v := pg_temp.mk('GCB3', 18, true);
   v_out := public.apply_uno_move('GCB3', v_v, jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(183)::text), 'current_turn_index', 1), '[]'::jsonb);
   perform pg_temp.assert_eq('6cb move: a seat of the round is a valid knockout', v_out->>'status', 'applied');
   update public.uno_sessions set eliminated_player_ids = array[pg_temp.pid(183)::text, pg_temp.pid(998)::text] where game_id = 'GCB3';
@@ -1419,14 +1191,29 @@ begin
   v_out := public.apply_uno_move('GCB4', v_v, '{"status_message":"chose","current_turn_index":1}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(291), 'stats', '{"uno_color_changes":1}'::jsonb)));
   perform pg_temp.assert_eq('6cb an unmarked credit for a gone row stays optional', v_out->>'status', 'applied');
-  -- a normal choice whose row exists applies atomically with the credit; a non-boolean marker is malformed
+  -- a normal choice whose row exists applies atomically with the credit
   v_v := pg_temp.mk('GCB5', 30, false);
-  perform pg_temp.assert_eq('6cb a non-boolean marker is a malformed write', public.apply_uno_move('GCB5', v_v, '{}'::jsonb,
-    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(301), 'stats', '{}'::jsonb, 'required', 'yes')))->>'reason', 'hand_write');
   v_out := public.apply_uno_move('GCB5', v_v, '{"status_message":"chose","current_turn_index":1}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(301), 'stats', '{"uno_color_changes":1}'::jsonb, 'required', true)));
   perform pg_temp.assert_eq('6cb a required credit with its row present applies', v_out->>'status', 'applied');
   perform pg_temp.assert_eq('6cb ... and lands', (select stats->>'uno_color_changes' from public.uno_player_hands where game_id = 'GCB5' and player_id = pg_temp.pid(301)), '1');
+end $$;
+
+-- 6zz. A payload that is malformed in SHAPE is not pre-validated: it raises from the cast / CHECK / NOT NULL of the write, and the
+-- transaction (here a subtransaction) leaves the session, the hands and the game exactly as they were.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GZZ1', 85, false);
+  v_before text := (pg_temp.sess('GZZ1'))::text;
+  v_state text;
+begin
+  begin perform public.finish_uno_session('GZZ1', v_v, '{"direction":0}'::jsonb, '[]'::jsonb); raise exception 'FAIL 6zz: bad direction accepted';
+  exception when check_violation then null; end;
+  begin perform public.finish_uno_session('GZZ1', v_v, '{"current_turn_index":null}'::jsonb, '[]'::jsonb); raise exception 'FAIL 6zz: null index accepted';
+  exception when not_null_violation then null; end;
+  begin perform public.apply_uno_move('GZZ1', v_v, '{"winner_player_id":"not-a-uuid"}'::jsonb, '[]'::jsonb); raise exception 'FAIL 6zz: bad uuid accepted';
+  exception when invalid_text_representation then null; end;
+  perform pg_temp.assert_eq('6zz nothing written', ((pg_temp.sess('GZZ1'))::text = v_before, (pg_temp.g('GZZ1')).status)::text, '(t,active)');
 end $$;
 
 rollback;

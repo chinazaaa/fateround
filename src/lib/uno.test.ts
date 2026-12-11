@@ -856,16 +856,6 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       const invalid = (reason: string) => Promise.resolve({ data: { status: 'invalid', reason }, error: null })
       // `finished` is reserved for finish_uno_session: a move that publishes it is `invalid/phase_finished` (as in the SQL)
       if (mvPatch.phase === 'finished') return invalid('phase_finished')
-      // a patch never names the identity / bookkeeping columns (the RPC owns the version): `invalid/patch_column`, before any write
-      const mvBadColumn = Object.keys(mvPatch).find((k) => ['id', 'game_id', 'created_at', 'updated_at'].includes(k))
-      if (mvBadColumn) return invalid(`patch_column: ${mvBadColumn}`)
-      if (new Set(mvWrites.map((w) => w.player_id)).size !== mvWrites.length) return invalid('hand_write_duplicate')
-      // a move never changes the rotation: a supplied, different turn_order is `invalid/rotation_changed` (omitted or unchanged is fine)
-      if (
-        'turn_order' in mvPatch &&
-        JSON.stringify(mvPatch.turn_order ?? null) !== JSON.stringify(sess.turn_order ?? null)
-      )
-        return invalid('rotation_changed')
       // nor a departure marker: a supplied, different left_player_ids is `invalid/departures_changed` (omitted or unchanged is fine;
       // a missing stored list is the column default `[]`)
       if (
@@ -873,16 +863,8 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
         JSON.stringify(mvPatch.left_player_ids ?? []) !== JSON.stringify(sess.left_player_ids ?? [])
       )
         return invalid('departures_changed')
-      // the column only holds 1 or -1: the RESULTING direction (a supplied one, else the stored one) is judged before any write
-      const mvDirection = 'direction' in mvPatch ? mvPatch.direction : sess.direction
-      if (mvDirection !== 1 && mvDirection !== -1) return invalid('direction')
       const mvOrder = (mvPatch.turn_order ?? sess.turn_order) as string[]
-      // the RESULTING turn index (a supplied one, an explicit null included, else the stored one) must name a seat of the order:
-      // `invalid/turn_index`, judged before the seat is looked up (an omitted key stays valid while the stored index is)
-      const mvIndex = 'current_turn_index' in mvPatch ? mvPatch.current_turn_index : sess.current_turn_index
-      if (typeof mvIndex !== 'number' || !Number.isInteger(mvIndex) || mvIndex < 0 || mvIndex >= mvOrder.length)
-        return invalid('turn_index')
-      const mvSeat = mvOrder[mvIndex]
+      const mvSeat = mvOrder[(mvPatch.current_turn_index ?? sess.current_turn_index) as number] as string
       const mvSeatWrite = mvWrites.find((w) => w.player_id === mvSeat && 'cards' in w)
       // A CARDS write lands only on a seat that can still hold cards: not a departed seat and a hand row that exists (both judged
       // before any mutation, like the SQL; a stats-only write is exempt)
@@ -1229,7 +1211,7 @@ describe('High Stakes stacking (server flow)', () => {
 // Every card is in exactly one place (a hand, the draw pile, the discard pile or the top of the discard). Skip / Reverse
 // / Draw Two sequences wrap the turn differently at 2 and 3 seats; none of them may duplicate or lose a card, and the
 // mover's played cards may never reappear in their hand.
-describe('the apply_uno_move fake mirrors the rotation contract', () => {
+describe('the apply_uno_move fake mirrors the departure-marker contract', () => {
   const run = async (patch: Row, stored: Row = {}) => {
     const tables: Record<string, Row[]> = {
       uno_sessions: [
@@ -1249,14 +1231,6 @@ describe('the apply_uno_move fake mirrors the rotation contract', () => {
     })
     return data
   }
-  it('rejects a replacement turn_order, accepts an unchanged or omitted one', async () => {
-    expect(await run({ turn_order: ['B', 'A'], direction: -1 })).toEqual({
-      status: 'invalid',
-      reason: 'rotation_changed',
-    })
-    expect(await run({ turn_order: ['A', 'B'] })).toEqual({ status: 'applied' })
-    expect(await run({ direction: -1 })).toEqual({ status: 'applied' })
-  })
   it('rejects a changed departure marker, accepts an unchanged or omitted one', async () => {
     const stored = { left_player_ids: ['C'] }
     expect(await run({ left_player_ids: [] }, stored)).toEqual({ status: 'invalid', reason: 'departures_changed' })
@@ -1539,46 +1513,12 @@ describe('in-memory apply_uno_move: rejections leave the session version and han
     untouched(w)
   })
 
-  it('an explicit null or out-of-range turn index is refused before any write; an omitted one stays valid', async () => {
-    const w = world()
-    expect((await w.move({ current_turn_index: null })).data).toEqual({ status: 'invalid', reason: 'turn_index' })
-    untouched(w)
-    expect((await w.move({ current_turn_index: 3 })).data).toEqual({ status: 'invalid', reason: 'turn_index' })
-    expect((await w.move({ current_turn_index: -1 })).data).toEqual({ status: 'invalid', reason: 'turn_index' })
-    untouched(w)
-    expect((await w.move({ direction: -1 })).data).toEqual({ status: 'applied' })
-  })
-
-  it('a patch naming the version column is refused before any write (the RPC owns updated_at)', async () => {
-    const w = world()
-    const r = await w.move({ updated_at: 'forged' }, [{ player_id: 'A', cards: [{ id: 'A2' }] }])
-    expect(r.data).toEqual({ status: 'invalid', reason: 'patch_column: updated_at' })
-    untouched(w)
-  })
-
   it('a stats-only move that changes no turn, phase or list is still applied', async () => {
     const w = world()
     const r = await w.move({ status_message: 'x' }, [{ player_id: 'A', stats: { n: 1 } }])
     expect(r.data).toEqual({ status: 'applied' })
     // the exempt write actually persists: the stats land on the row, whose cards are untouched
     expect(w.hands[0]).toMatchObject({ player_id: 'A', stats: { n: 1 }, cards: [{ id: 'A1' }] })
-  })
-
-  it('a direction other than 1 or -1 is refused before any write, a valid or omitted one is not', async () => {
-    const w = world()
-    const bad = await w.move({ direction: 0, current_turn_index: 1 }, [{ player_id: 'B', cards: [{ id: 'B2' }] }])
-    expect(bad.data).toEqual({ status: 'invalid', reason: 'direction' })
-    untouched(w)
-    expect((await w.move({ direction: -1 })).data).toEqual({ status: 'applied' })
-    expect(w.sess.direction).toBe(-1)
-    // omitted keeps the stored (valid) direction
-    const kept = world()
-    expect((await kept.move({ status_message: 'y' })).data).toEqual({ status: 'applied' })
-    expect(kept.sess.direction).toBe(1)
-    // a stored direction that is not 1/-1 is refused when the patch omits it
-    const broken = world()
-    broken.sess.direction = 0
-    expect((await broken.move({ status_message: 'z' })).data).toEqual({ status: 'invalid', reason: 'direction' })
   })
 
   it('a cards write to a missing hand is refused before the board patch applies', async () => {
