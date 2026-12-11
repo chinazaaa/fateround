@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { parseGameType, isScrabbleGame } from '@/lib/game-types'
 import { finishExpiredScrabbleGame, scrabbleGameSessionExpired } from '@/lib/scrabble'
+import { DB_UPDATING_MESSAGE } from '@/lib/api-errors'
 import { getSupabaseAdmin } from '@/lib/supabase-admin'
 
 // System/timer route: any client may poke it, but it only finishes the game once
@@ -14,7 +15,7 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ co
 
   const { data: game } = await supabase
     .from('games')
-    .select('id, status, game_type, session_started_at, game_duration_seconds')
+    .select('id, status, game_type, session_started_at, game_duration_seconds, sessions_played')
     .eq('id', gameId)
     .maybeSingle()
 
@@ -29,8 +30,15 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ co
     return NextResponse.json({ expired: false, finished: false })
   }
 
-  const finished = await finishExpiredScrabbleGame(supabase, game)
-  if (!finished) return NextResponse.json({ error: 'Failed to end game' }, { status: 500 })
+  const result = await finishExpiredScrabbleGame(supabase, game)
+  if (result.error) {
+    // a database that is behind the app (finish function not installed yet) is the retryable 503 with its own line
+    if (result.error === DB_UPDATING_MESSAGE) return NextResponse.json({ error: result.error }, { status: 503 })
+    return NextResponse.json({ error: 'Failed to end game' }, { status: 500 })
+  }
 
+  // `finished: false` here means a play / pass won the claim and the round is still running: nothing was finished, so the answer is
+  // the retryable 409, never a 200 that reads as a completed expiry.
+  if (!result.finished) return NextResponse.json({ error: 'Game changed, please try again.' }, { status: 409 })
   return NextResponse.json({ expired: true, finished: true })
 }

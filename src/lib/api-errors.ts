@@ -13,11 +13,9 @@
  * `fallback` overrides the generic line when a more specific (but still safe)
  * message fits — e.g. "Failed to fetch from Klipy" for an upstream call.
  */
-export function internalErrorMessage(
-  context: string,
-  error: unknown,
-  fallback = 'Something went wrong. Please try again.'
-): string {
+export const INTERNAL_ERROR_MESSAGE = 'Something went wrong. Please try again.'
+
+export function internalErrorMessage(context: string, error: unknown, fallback = INTERNAL_ERROR_MESSAGE): string {
   console.error(`[${context}]`, error)
   return fallback
 }
@@ -30,4 +28,23 @@ export function internalErrorMessage(
  */
 export function internalFailure(context: string, error: unknown, fallback?: string): { error: string; internal: true } {
   return { error: internalErrorMessage(context, error, fallback), internal: true }
+}
+
+/**
+ * The app is newer than the database: a function the code calls is not installed yet (the image went live before its
+ * migration applied, or PostgREST has not reloaded its schema cache). Transient by nature, so the routes answer a
+ * retryable 503 with this line instead of a 500 "internal error".
+ */
+export const DB_UPDATING_MESSAGE = 'The game server is updating. Please try again in a moment.'
+
+/** PostgREST `PGRST202` (function not in the schema cache) or Postgres `42883` (undefined_function). */
+export function isMissingDbFunction(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  return code === 'PGRST202' || code === '42883'
+}
+
+/** HTTP status for a game-action `error`: a database that is behind the app is a retryable 503, the generic internal message marks a database failure (500), anything else is a validation error (400). */
+export function actionErrorStatus(error: string): number {
+  if (error === DB_UPDATING_MESSAGE) return 503
+  return error === INTERNAL_ERROR_MESSAGE ? 500 : 400
 }
