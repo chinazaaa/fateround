@@ -58,7 +58,9 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     return NextResponse.json({ error: internalErrorMessage('games/code/finish-game', roundError) }, { status: 500 })
 
   if (isAnonymousMessagesGame(gameType)) {
-    const { error, cleanupError } = await finishAnonymousRoomSession(admin, gameId)
+    // A host ending the room is an aborted finish: stamp `host_ended` in the finishing UPDATE so the
+    // join guard (trigger + early 409) covers this branch too.
+    const { error, cleanupError } = await finishAnonymousRoomSession(admin, gameId, { resultReason: 'host_ended' })
     if (error) return NextResponse.json({ error }, { status: 500 })
     // The game IS finished; only the post-finish data wipe failed. Reporting that as a
     // 500 tells the host their finish failed and invites a retry that can only 400

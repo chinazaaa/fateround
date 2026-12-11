@@ -207,10 +207,13 @@ export async function clearAnonymousRoomSessionData(
 export async function finishAnonymousRoomSession(
   supabase: SupabaseClient,
   gameId: string,
-  { onlyIfActive = false }: { onlyIfActive?: boolean } = {}
+  { onlyIfActive = false, resultReason }: { onlyIfActive?: boolean; resultReason?: string } = {}
 ): Promise<FinishGameResult> {
   const { markGameFinished } = await import('@/lib/game-finish')
-  const { error: gameError, won } = await markGameFinished(supabase, gameId, undefined, { onlyIfActive })
+  const { error: gameError, won } = await markGameFinished(supabase, gameId, undefined, {
+    onlyIfActive,
+    ...(resultReason ? { resultReason } : {}),
+  })
   if (gameError) return { error: internalErrorMessage('anonymous-messages', gameError), won: false }
 
   // Clearing stays unconditional (it is an idempotent delete, and skipping it on a lost
