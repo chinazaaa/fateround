@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GAME_CODE, HOST_TOKEN, codeParams, gameRow, jsonRequest, makeSupabaseStub } from '@/test-support/host-auth'
 
 /**
@@ -33,6 +33,9 @@ let existingStartedAt: string | undefined
 let legacyRounds: number[] = []
 // the generation (session_started_at / sessions_played) as read AFTER the winner read; null answers the request's own round
 let afterWinnerRead: Record<string, unknown> | null = null
+// how many of the generation lookups fail before they answer, and the status lookup of the push check
+let generationFailures = 0
+let statusFails = false
 let votes: unknown[] = [{ id: 'v1' }]
 // winner ids as resolved per call (the last entry repeats), and the players table name rows
 let winnerReads: (string[] | null)[] = [null]
@@ -47,8 +50,17 @@ const supabase = makeSupabaseStub({
     }
     // the generation check that follows a UNO winner read is its own select (it must not consume the lost-CAS reread)
     // the push's staleness re-check (run when the notification runs, after the response)
-    if (selects[0] === 'status') return { data: { status: roomStatusAtPush }, error: null }
-    if (selects[0] === 'session_started_at, sessions_played') return { data: afterWinnerRead ?? game, error: null }
+    if (selects[0] === 'status')
+      return statusFails
+        ? { data: null, error: { message: 'status boom' } }
+        : { data: { status: roomStatusAtPush }, error: null }
+    if (selects[0] === 'session_started_at, sessions_played') {
+      if (generationFailures > 0) {
+        generationFailures -= 1
+        return { data: null, error: { message: 'generation boom' } }
+      }
+      return { data: afterWinnerRead ?? game, error: null }
+    }
     gameSelects += 1
     return { data: gameSelects > 1 && reread ? reread : game, error: null }
   },
@@ -100,6 +112,8 @@ beforeEach(() => {
   existingStartedAt = undefined
   legacyRounds = []
   afterWinnerRead = null
+  generationFailures = 0
+  statusFails = false
   votes = [{ id: 'v1' }]
   winnerReads = [null]
   winnerCalls = 0
@@ -159,6 +173,45 @@ describe('POST /api/games/[code]/finish-game — Word Rush bookkeeping', () => {
       trackBookkeeping: false,
       onlyIfActive: true,
       onlySessionStartedAt: '2026-06-01T12:00:00.000Z',
+    })
+  })
+
+  it('logs a failed "Game over" status check and still drops the push', async () => {
+    statusFails = true
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect((await post()).status).toBe(200)
+      await Promise.all(deferred)
+      expect(notifyGameEvent).not.toHaveBeenCalled()
+      expect(errors.mock.calls.some((c) => String(c[0]).includes('status check failed'))).toBe(true)
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  describe('an unverifiable UNO winner (the generation lookup fails)', () => {
+    const round = { session_started_at: '2026-06-01T12:00:00.000Z', sessions_played: 2 }
+    beforeEach(() => {
+      game = gameRow({ status: 'active', game_type: 'uno', ...round })
+      votes = []
+      winnerReads = [['p1']]
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+    })
+    afterEach(() => vi.restoreAllMocks())
+
+    it('is read again once the claim is won, and the saved snapshot keeps the winner (no host_ended)', async () => {
+      generationFailures = 1
+      expect((await post()).status).toBe(200)
+      expect(resultReasonUpdates).toEqual([])
+      expect((snapshotInserts[0] as { snapshot_data: { winnerNames: string[] } }).snapshot_data.winnerNames).toEqual([
+        'Ada',
+      ])
+    })
+
+    it('never stamps host_ended while it stays unverified', async () => {
+      generationFailures = 5
+      expect((await post()).status).toBe(200)
+      expect(resultReasonUpdates).toEqual([])
     })
   })
 

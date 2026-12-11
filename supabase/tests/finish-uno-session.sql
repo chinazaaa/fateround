@@ -808,6 +808,11 @@ begin
     jsonb_build_object('eliminated_player_ids', jsonb_build_array(pg_temp.pid(623)::text, pg_temp.pid(623)::text)), '[]'::jsonb);
   perform pg_temp.assert_eq('6ar2 duplicate knockout ids', v_out->>'reason', 'eliminated_duplicate');
   perform pg_temp.assert_eq('6ar2 refused: nothing written', (pg_temp.sess('GXE9')).updated_at, v_v);
+  -- another spelling of a seat (uuid text without hyphens) is refused: it would slip past the turn-seat knockout check and count twice
+  v_out := public.apply_uno_move('GXE9', v_v,
+    jsonb_build_object('eliminated_player_ids', jsonb_build_array(replace(pg_temp.pid(623)::text, '-', '')), 'current_turn_index', 2), '[]'::jsonb);
+  perform pg_temp.assert_eq('6ar2 non-canonical knockout id', v_out->>'reason', 'eliminated_ids');
+  perform pg_temp.assert_eq('6ar2 non-canonical refused: nothing written', (pg_temp.sess('GXE9')).updated_at, v_v);
   v_out := public.apply_uno_move('GXE9', v_v, jsonb_build_object('eliminated_player_ids', '[]'::jsonb), '[]'::jsonb);
   perform pg_temp.assert_eq('6ar2 empty list', v_out->>'status', 'applied');
   v_out := public.apply_uno_move('GXE9', (pg_temp.sess('GXE9')).updated_at,
@@ -971,7 +976,9 @@ begin
   perform pg_temp.assert_eq('6wm move restarts the timer', public.apply_uno_move('GXW1', v_v,
     jsonb_build_object('status_message', 'x', 'turn_deadline_at', now() - interval '1 hour'), '[]'::jsonb, null, true)->>'status', 'applied');
   t1 := clock_timestamp();
-  perform pg_temp.assert_eq('6wm deadline = publication time + 30 s', (pg_temp.sess('GXW1')).turn_deadline_at between t0 + interval '30 seconds' and t1 + interval '30 seconds', true);
+  perform pg_temp.assert_eq('6wm deadline is a whole millisecond (rounded up, never shortened)',
+    date_trunc('milliseconds', (pg_temp.sess('GXW1')).turn_deadline_at) = (pg_temp.sess('GXW1')).turn_deadline_at, true);
+  perform pg_temp.assert_eq('6wm deadline = publication time + 30 s', (pg_temp.sess('GXW1')).turn_deadline_at between t0 + interval '30 seconds' and t1 + interval '30 seconds 1 millisecond', true);
   v_kept := (pg_temp.sess('GXW1')).turn_deadline_at;
   perform pg_temp.assert_eq('6wm unflagged move applies', public.apply_uno_move('GXW1', (pg_temp.sess('GXW1')).updated_at, '{}'::jsonb, '[]'::jsonb, null, false)->>'status', 'applied');
   perform pg_temp.assert_eq('6wm without the flag the deadline is left exactly alone', (pg_temp.sess('GXW1')).turn_deadline_at, v_kept);

@@ -154,13 +154,15 @@ describe('callFinishRpc', () => {
 
     it('a failed or empty re-read cannot confirm the round: no inline bookkeeping (marker left to the sweep), finish still won, deferral logged', async () => {
       const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const deferral = ['[uno]', expect.stringContaining('game G deferred (the finished round could not be confirmed)')]
+      // each reread failure must log its own deferral: one call's log must not satisfy the other's assertion
       expect(await call(finished, { error: { message: 'x' } })).toEqual({ won: true })
+      expect(logged).toHaveBeenCalledTimes(1)
+      expect(logged).toHaveBeenLastCalledWith(...deferral)
       expect(await call(finished, { data: null })).toEqual({ won: true })
+      expect(logged).toHaveBeenCalledTimes(2)
+      expect(logged).toHaveBeenLastCalledWith(...deferral)
       expect(recover).not.toHaveBeenCalled()
-      expect(logged).toHaveBeenCalledWith(
-        '[uno]',
-        expect.stringContaining('game G deferred (the finished round could not be confirmed)')
-      )
     })
 
     it('no finish instant to compare keeps the run', async () => {

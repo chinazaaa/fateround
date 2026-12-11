@@ -144,6 +144,7 @@ declare
   v_flipped boolean;
   v_recipient_held boolean;
   v_refs_held integer;
+  v_spec_held integer;
 begin
   if p_game_id is null or p_expected_updated_at is null or p_session_patch is null or p_hand_writes is null then
     raise exception 'finish_uno_session: game id, expected version, session patch and hand writes are required';
@@ -306,6 +307,11 @@ begin
       return jsonb_build_object('status', 'invalid', 'reason', 'series', 'games_flipped', false);
     end;
   end if;
+  -- ACCEPTED LIMIT (review finding "reject a changed departure list before the repair"): the repair below publishes only the games flip
+  -- and its marker, and writes nothing from the patch, so a departure list in a repair call is never published. The
+  -- `departures_changed` check stays AFTER it on purpose: it compares against the locked row, and a repair is by definition a retry
+  -- of a finish whose session a terminal leave (which writes its own departure list) already published, so rejecting a differing
+  -- list here would strand the game `active` with a finished session that nothing else flips.
   -- Already finished: never re-rank / re-award / rewrite.
   -- Only complete the flip of a game that is still ACTIVE (a replayed game is back to `waiting` and keeps this
   -- finished session row until it is re-dealt: a stale request must not finish it again).
@@ -470,6 +476,19 @@ begin
      ]) as t(ref) where ref is not null) then
     return jsonb_build_object('status', 'lost', 'reason', 'player_leaving', 'games_flipped', false);
   end if;
+  -- The spectator targets are locked the same way (NO KEY UPDATE, the lock the spectator update below takes, SKIP LOCKED): a target
+  -- that is not one of the references above (and has no hand write) would otherwise be waited for by that update while this
+  -- transaction holds the games row, and a concurrent delete of it waits for the games row in the activity trigger (a cycle the lock
+  -- manager resolves by aborting one side). A target that is busy or gone answers `lost` before anything is written; the validation
+  -- above already proved each target is a player of THIS game, so a missing one is a delete that just committed.
+  if p_spectator_ids is not null then
+    select count(*) into v_spec_held from (
+      select 1 from public.players p where p.game_id = v_id and p.id = any (p_spectator_ids) for no key update skip locked
+    ) held;
+    if v_spec_held <> cardinality(p_spectator_ids) then
+      return jsonb_build_object('status', 'lost', 'reason', 'player_leaving', 'games_flipped', false);
+    end if;
+  end if;
 
   -- ---- apply, atomically ----
   -- The final phase rides in the SAME statement as the patch: realtime publishes each row update as it is committed-in-order, so a
@@ -563,6 +582,7 @@ declare
   v_bad text;
   v_cols text;
   v_elem jsonb;
+  v_spec_held integer;
 begin
   if p_game_id is null or p_expected_updated_at is null or p_session_patch is null or p_hand_writes is null then
     raise exception 'apply_uno_move: game id, expected version, session patch and hand writes are required';
@@ -686,6 +706,15 @@ begin
   -- A knockout is recorded once: a list this move WRITES must not repeat an id (a later last-card finish counts every entry, so
   -- [B, B] would award two knockouts for one). Judged only when the list changed, so a stored list is never what rejects an
   -- unrelated move (no round can be stranded by an old row); empty and distinct lists are valid.
+  -- Ids this move writes are in the canonical lowercase uuid text the turn selection compares them in (turn_order is uuid[], read
+  -- as text below): another spelling of a seat would pass the knockout check and count as a second entry.
+  if v_next.eliminated_player_ids is distinct from v_session.eliminated_player_ids
+     and exists (
+       select 1 from unnest(v_next.eliminated_player_ids) x
+       where x is null or x !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'eliminated_ids');
+  end if;
   if v_next.eliminated_player_ids is distinct from v_session.eliminated_player_ids
      and (select count(distinct x) from unnest(v_next.eliminated_player_ids) x)
          <> coalesce(cardinality(v_next.eliminated_player_ids), 0) then
@@ -747,6 +776,17 @@ begin
             where not exists (select 1 from public.players p where p.id = sid and p.game_id = v_id)
           )) then
     return jsonb_build_object('status', 'invalid', 'reason', 'spectators');
+  end if;
+  -- The targets are locked without waiting (see finish_uno_session), BEFORE any write: a target whose delete is in flight waits for
+  -- the games row this transaction holds, so the spectator update below must never wait for it. A busy or gone target answers
+  -- `lost` with nothing written; the caller reads again.
+  if p_spectator_ids is not null then
+    select count(*) into v_spec_held from (
+      select 1 from public.players p where p.game_id = v_id and p.id = any (p_spectator_ids) for no key update skip locked
+    ) held;
+    if v_spec_held <> cardinality(p_spectator_ids) then
+      return jsonb_build_object('status', 'lost');
+    end if;
   end if;
 
   -- The seat that ends up on turn must be able to act in the RESULTING state: with cards in its hand once these writes land (a
@@ -857,7 +897,11 @@ begin
   if coalesce(p_restart_turn_timer, false) then
     p_session_patch := p_session_patch || jsonb_build_object(
       'turn_deadline_at',
-      case when coalesce(v_timer, 0) > 0 then to_jsonb(clock_timestamp() + make_interval(secs => v_timer)) else 'null'::jsonb end
+      -- rounded UP to a whole millisecond: the server compares deadlines as JavaScript dates (millisecond precision), so a
+      -- sub-millisecond deadline would read as passed up to a millisecond early; rounding up never shortens a turn
+      case when coalesce(v_timer, 0) > 0
+           then to_jsonb(date_trunc('milliseconds', clock_timestamp() + make_interval(secs => v_timer) + interval '999 microseconds'))
+           else 'null'::jsonb end
     );
   end if;
   select string_agg(quote_ident(k), ', ') into v_cols from jsonb_object_keys(p_session_patch) as k;

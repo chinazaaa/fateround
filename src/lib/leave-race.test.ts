@@ -952,8 +952,12 @@ describe('every Uno finish site is one finish_uno_session call', () => {
         )
         expect(args.p_series).toEqual({ winner_id: 'B', points: 0 + 250 })
         expect(args.p_session_patch).toMatchObject({ eliminated_player_ids: ['A'], winner_player_id: 'B' })
-        if (reveal === hit)
-          expect(args.p_session_patch).toMatchObject({ color_roulette_player_id: null, pending_wild: null })
+        // the Roulette is closed whichever card ended the round (a non-matching reveal's patch kept it open)
+        expect(args.p_session_patch).toMatchObject({
+          color_roulette_player_id: null,
+          pending_wild: null,
+          color_roulette_reveals: null,
+        })
         // the revealed card and A's 24 cards went back into the pile exactly once
         const ids = (args.p_session_patch as { draw_pile: { id: string }[] }).draw_pile.map((c) => c.id).sort()
         expect(ids).toEqual(['p1', reveal.id, ...Array.from({ length: 24 }, (_, i) => `a${i}`)].sort())

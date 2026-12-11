@@ -3317,6 +3317,11 @@ async function processUnoColorRouletteReveal(
       const ended = await finishUnoRound(supabase, gameId, session, {
         patch: {
           ...patch,
+          // the round is over whichever card ended it: a nonmatching reveal's patch kept the Roulette open (and counted
+          // the reveal), so close it here exactly as a matching reveal does
+          pending_wild: null,
+          color_roulette_player_id: null,
+          color_roulette_reveals: null,
           eliminated_player_ids: outcome.nextEliminated,
           draw_pile: shuffle([...pile, ...targetHand]),
           winner_player_id: end.winnerId,

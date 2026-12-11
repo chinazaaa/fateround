@@ -132,7 +132,11 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
 
   // Resolve winners before the snapshot so per-session winner names survive play-again resets.
   const isUno = isUnoGame(gameType) && !inLobby
+  // True when the last resolution saw winner ids it could not verify (the generation lookup itself failed). That is
+  // neither a confirmed generation mismatch nor a confirmed "no winner", so it must not read as "no winner decided".
+  let winnerUnverified = false
   const resolveWinnerNames = async (): Promise<string[]> => {
+    winnerUnverified = false
     try {
       const winnerIds = await resolveWinners(admin, gameId, gameType)
       if (winnerIds && winnerIds.length > 0) {
@@ -141,11 +145,16 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
         // one this request observed after the read (generations only move forward, so an unchanged generation after
         // the read means the read happened inside it).
         if (isUno) {
-          const { data: gen } = await admin
+          const { data: gen, error: genError } = await admin
             .from('games')
             .select('session_started_at, sessions_played')
             .eq('id', gameId)
             .maybeSingle()
+          if (genError) {
+            console.error(`finish-game: winner generation check failed for ${gameId}`, genError)
+            winnerUnverified = true
+            return []
+          }
           if (
             !gen ||
             gen.session_started_at !== (game.session_started_at ?? null) ||
@@ -256,6 +265,10 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     return NextResponse.json({ error: 'Game state changed, please refresh' }, { status: 409 })
   }
 
+  // This request owns the round now (the compare-and-set held), so a winner it could not verify earlier is read again under that
+  // guard before the snapshot is saved.
+  if (isUno && winnerUnverified && winnerNames.length === 0) winnerNames = await resolveWinnerNames()
+
   if (isUno) await saveSnapshot(true)
 
   // Host force-ended without a natural winner → tag as an aborted finish so the
@@ -265,7 +278,8 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   // src/lib/trophies/award.ts. Best-effort.
   // A tracked finish that lost the flip means another request already finished the game (e.g. a round
   // finalizer, naturally): it is not ours to label as host-ended.
-  if (winnerNames.length === 0 && won) {
+  // A winner that stayed unverified (the lookup kept failing) is not evidence of "no winner": leave the reason unstamped.
+  if (winnerNames.length === 0 && won && !winnerUnverified) {
     const { error: reasonError } = await admin
       .from('games')
       .update({ result_reason: 'host_ended' })
@@ -287,7 +301,9 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
 // may open round B before this response returns. The push is evaluated when it runs: "Game over" is dropped unless the room is
 // still finished. The snapshot and the 200 are unaffected.
 async function stillFinished(code: string): Promise<boolean> {
-  const { data } = await getSupabaseAdmin().from('games').select('status').eq('id', code).maybeSingle()
+  const { data, error } = await getSupabaseAdmin().from('games').select('status').eq('id', code).maybeSingle()
+  // An unverifiable room still drops the push, but the failure is logged so it reads differently from a deliberate drop.
+  if (error) console.error(`finish-game: game_ended status check failed for ${code}`, error)
   return data?.status === 'finished'
 }
 

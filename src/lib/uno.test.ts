@@ -856,6 +856,9 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
       const invalid = (reason: string) => Promise.resolve({ data: { status: 'invalid', reason }, error: null })
       // `finished` is reserved for finish_uno_session: a move that publishes it is `invalid/phase_finished` (as in the SQL)
       if (mvPatch.phase === 'finished') return invalid('phase_finished')
+      // a patch never names the identity / bookkeeping columns (the RPC owns the version): `invalid/patch_column`, before any write
+      const mvBadColumn = Object.keys(mvPatch).find((k) => ['id', 'game_id', 'created_at', 'updated_at'].includes(k))
+      if (mvBadColumn) return invalid(`patch_column: ${mvBadColumn}`)
       if (new Set(mvWrites.map((w) => w.player_id)).size !== mvWrites.length) return invalid('hand_write_duplicate')
       // a move never changes the rotation: a supplied, different turn_order is `invalid/rotation_changed` (omitted or unchanged is fine)
       if (
@@ -1494,16 +1497,22 @@ describe('in-memory apply_uno_move: rejections leave the session version and han
       stats: {},
     }))
     const db = makeSupabase({ uno_sessions: [sess], uno_player_hands: hands, games: [{ id: 'G', status: 'active' }] })
-    const move = (patch: Row, writes: Row[] = []) =>
-      db.rpc('apply_uno_move', {
+    const ref = { before: structuredClone(sess) }
+    const move = (patch: Row, writes: Row[] = []) => {
+      // the pre-call state, after any setup the test did to the world
+      ref.before = structuredClone(sess)
+      return db.rpc('apply_uno_move', {
         p_game_id: 'G',
         p_expected_updated_at: 'v1',
         p_session_patch: patch,
         p_hand_writes: writes,
       })
-    return { sess, hands, move }
+    }
+    return { sess, hands, move, ref }
   }
   const untouched = (w: ReturnType<typeof world>) => {
+    // the WHOLE session is compared with its pre-call state (a rejected move must not leave even a partial write behind)
+    expect(w.sess).toEqual(w.ref.before)
     expect(w.sess.updated_at).toBe('v1')
     expect(w.hands.map((h) => h.cards)).toEqual([[{ id: 'A1' }], [{ id: 'B1' }], [{ id: 'C1' }]])
   }
@@ -1512,6 +1521,13 @@ describe('in-memory apply_uno_move: rejections leave the session version and han
     const w = world()
     const r = await w.move({ eliminated_player_ids: ['A'] })
     expect(r.data).toEqual({ status: 'invalid', reason: 'turn_seat_eliminated' })
+    untouched(w)
+  })
+
+  it('a patch naming the version column is refused before any write (the RPC owns updated_at)', async () => {
+    const w = world()
+    const r = await w.move({ updated_at: 'forged' }, [{ player_id: 'A', cards: [{ id: 'A2' }] }])
+    expect(r.data).toEqual({ status: 'invalid', reason: 'patch_column: updated_at' })
     untouched(w)
   })
 

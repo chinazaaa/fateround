@@ -30,9 +30,11 @@ vi.mock('@/lib/supabase-admin', () => {
     getSupabaseAdmin: () => ({
       from: () => ({
         select: (columns: string) => ({
-          eq: () => ({
+          eq: (column: string, value: string) => ({
             maybeSingle: async () => {
               state.reads += 1
+              // Both reads must look the room up by its normalized id; a raw or wrong id finds no row, as in the database.
+              if (column !== 'id' || value !== 'ABCD') return { data: null }
               // The stub answers only the columns the route asked for, so a read that drops one (e.g. the round identity)
               // sees it missing, exactly as the database would.
               const pick = (row: Record<string, unknown>) => {
