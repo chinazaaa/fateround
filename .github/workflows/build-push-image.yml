@@ -107,6 +107,18 @@ jobs:
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
+      - name: Wait for the database functions this image calls
+        # DB Migrate (ci.yml) runs independently of this workflow. Activating an image whose Scrabble functions
+        # (finish_scrabble_session / apply_scrabble_move, migrations 20261204190000 + 20261204200000) are not yet in
+        # PostgREST would answer valid game actions with 503, so this gate runs BEFORE anything is pushed (the `latest`
+        # and SHA tags are what fresh/replaced instances pull) and waits for both; if they never appear the workflow fails with no new tag
+        # published and the previous image still running. The trigger migration 20261204190000 sorts before
+        # 20261204200000 and `db push` applies in order, so the functions being visible implies both are applied.
+        run: |
+          scripts/ci/wait-for-db-functions.sh "$NEXT_PUBLIC_SUPABASE_URL" "$NEXT_PUBLIC_SUPABASE_ANON_KEY" \
+            finish_scrabble_session:p_game_id,p_expected_updated_at,p_session_patch,p_state_writes,p_round \
+            apply_scrabble_move:p_game_id,p_expected_updated_at,p_session_patch,p_state_writes,p_start_turn_clock
+
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
@@ -145,17 +157,6 @@ jobs:
           # anyone with pull access could read the token. Absent, upload silently stays off.
           secrets: |
             sentry_auth_token=${{ secrets.SENTRY_AUTH_TOKEN }}
-
-      - name: Wait for the database functions this image calls
-        # DB Migrate (ci.yml) runs independently of this workflow. Activating an image whose Scrabble functions
-        # (finish_scrabble_session / apply_scrabble_move, migrations 20261204190000 + 20261204200000) are not yet in
-        # PostgREST would answer valid game actions with 503, so the redeploy waits for both and, if they never
-        # appear, fails with the previous image still running. The trigger migration 20261204190000 sorts before
-        # 20261204200000 and `db push` applies in order, so the functions being visible implies both are applied.
-        run: |
-          scripts/ci/wait-for-db-functions.sh "$NEXT_PUBLIC_SUPABASE_URL" "$NEXT_PUBLIC_SUPABASE_ANON_KEY" \
-            finish_scrabble_session:p_game_id,p_expected_updated_at,p_session_patch,p_state_writes,p_round \
-            apply_scrabble_move:p_game_id,p_expected_updated_at,p_session_patch,p_state_writes,p_start_turn_clock
 
       - name: Redeploy on the instance (SSM)
         # Auto-redeploy on every build: a push to dev deploys the dev box; a

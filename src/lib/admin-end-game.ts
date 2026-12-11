@@ -45,12 +45,17 @@ export type AdminEndGameOptions = {
    * Defaults to false, preserving every existing caller's behaviour.
    */
   onlyIfActive?: boolean
+  /**
+   * With `onlyIfActive`, also bind the flip to the round the caller read (the plain-update path only): a round that finished and
+   * was replayed under the same game id since the read is not ended. `null` matches only a game whose session_started_at is null.
+   */
+  onlySessionStartedAt?: string | null
 }
 
 export async function adminEndGame(
   supabase: SupabaseClient,
   game: AdminGameToEnd,
-  { onlyIfActive = false }: AdminEndGameOptions = {}
+  { onlyIfActive = false, onlySessionStartedAt }: AdminEndGameOptions = {}
 ): Promise<FinishGameResult> {
   if (game.status !== 'active' && game.status !== 'waiting') {
     return { error: 'Only waiting or active games can be ended', won: false }
@@ -95,6 +100,7 @@ export async function adminEndGame(
   // durable and recoverable (see markGameFinished's `trackBookkeeping`) on this path too.
   const { error, won } = await markGameFinished(supabase, gameId, now, {
     onlyIfActive,
+    ...(onlyIfActive && onlySessionStartedAt !== undefined ? { onlySessionStartedAt } : {}),
     trackBookkeeping: isWordRushGame(gameType),
   })
   if (error) return { error: internalErrorMessage('admin-end-game', error), won: false }

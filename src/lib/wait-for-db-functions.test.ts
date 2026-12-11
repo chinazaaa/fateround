@@ -2,6 +2,7 @@
 import { execFile } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -154,5 +155,22 @@ describe('wait-for-db-functions.sh (image activation gate)', () => {
     for (const [fn, params] of Object.entries(sigs)) {
       expect(JSON.parse(bodies[fn]!)).toEqual(Object.fromEntries(params.map((p) => [p, null])))
     }
+  })
+
+  it('runs in the workflow before the image is built/pushed and before the redeploy', () => {
+    const wf = readFileSync(path.resolve(__dirname, '../../.github/workflows/build-push-image.yml'), 'utf8')
+    const at = (needle: string) => {
+      const i = wf.indexOf(needle)
+      expect(i, `${needle} missing from build-push-image.yml`).toBeGreaterThan(-1)
+      return i
+    }
+    const gate = at('scripts/ci/wait-for-db-functions.sh')
+    // `latest` and the SHA tag are pulled by fresh instances, so nothing may be pushed (or registry-authenticated) before the gate passes.
+    expect(gate).toBeLessThan(at('Log in to Amazon ECR'))
+    expect(gate).toBeLessThan(at('name: Build and push'))
+    expect(gate).toBeLessThan(at('name: Redeploy on the instance'))
+    // It needs the per-environment URL/key, which the first step exports, and the checked-out script.
+    expect(gate).toBeGreaterThan(at('NEXT_PUBLIC_SUPABASE_ANON_KEY='))
+    expect(gate).toBeGreaterThan(at('actions/checkout@'))
   })
 })

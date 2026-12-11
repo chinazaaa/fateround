@@ -10,7 +10,7 @@
 #
 # DB Migrate (ci.yml) and Build & Push Image (build-push-image.yml) run independently on the same push, so the new image
 # can be ready before its migrations land (or stay unapplied when the revoke guard rejects them). The app then answers a
-# retryable 503 to valid game actions. This script runs BEFORE the redeploy step: while it fails the previous image keeps
+# retryable 503 to valid game actions. This script runs BEFORE the image is built and pushed (so no deployable tag exists before it passes): while it fails the previous image keeps
 # serving.
 #
 # The probe is a POST to /rest/v1/rpc/<fn> with the publishable (anon) key. Game functions are granted to service_role

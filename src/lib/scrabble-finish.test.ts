@@ -290,7 +290,8 @@ describe('every way a round ends is ONE finish_scrabble_session call', () => {
     const a = db.states[0]
     const b = db.states[1]
     expect(a.rack).toEqual([])
-    expect((a.score as number) - (b.score as number)).toBeGreaterThan(10)
+    expect(a.score).toBe(22)
+    expect(b.score).toBe(10)
     expect(db.session.winner_player_id).toBe('A')
   })
 
@@ -1097,5 +1098,84 @@ describe('the in-memory database answers like the real functions', () => {
     expect(
       (await db.supabase.from('scrabble_sessions').update({ status_message: 'z' }).eq('game_id', 'OTHER')).data
     ).toEqual([])
+  })
+
+  it.each(['u0', 'v1'])(
+    'the first direct write invalidates a seeded %s version (the trigger always advances it)',
+    async (seed) => {
+      const db = setup({ session: { updated_at: seed } })
+      const update = (version: unknown) =>
+        db.supabase
+          .from('scrabble_sessions')
+          .update({ status_message: 'x' })
+          .eq('game_id', 'G')
+          .eq('updated_at', version)
+      expect((await update(seed)).data).toHaveLength(1)
+      expect(db.session.updated_at).not.toBe(seed)
+      // a move holding the pre-write token is stale
+      const stale = await db.supabase.rpc('apply_scrabble_move', {
+        p_game_id: 'G',
+        p_expected_updated_at: seed,
+        p_session_patch: {},
+        p_state_writes: [],
+        p_start_turn_clock: false,
+      })
+      expect(stale.data).toEqual({ status: 'lost' })
+    }
+  )
+
+  it('the round start is compared at microsecond precision, an offset notwithstanding', async () => {
+    const call = (started: string) => {
+      const db = setup({ game: { session_started_at: '2026-01-01T00:00:00.000001Z' } })
+      return db.supabase
+        .rpc('finish_scrabble_session', {
+          p_game_id: 'G',
+          p_expected_updated_at: db.session.updated_at,
+          p_session_patch: {},
+          p_state_writes: [],
+          p_round: { session_started_at: started },
+        })
+        .then((r: { data: unknown }) => ({ r: r.data, status: db.game.status }))
+    }
+    expect((await call('2026-01-01T00:00:00.000002Z')).r).toMatchObject({ status: 'lost', reason: 'round' })
+    expect((await call('2026-01-01T00:00:00.000002Z')).status).toBe('active')
+    expect((await call('2026-01-01T00:00:00.000001Z')).r).toMatchObject({ status: 'finished' })
+    expect((await call('2026-01-01T01:00:00.000001+01:00')).r).toMatchObject({ status: 'finished' })
+  })
+
+  it('a session that no longer belongs to the game is invalid/session_missing for both functions and nothing is published', async () => {
+    const db = setup()
+    db.session.game_id = 'OTHER'
+    const move = await db.supabase.rpc('apply_scrabble_move', {
+      p_game_id: 'G',
+      p_expected_updated_at: db.session.updated_at,
+      p_session_patch: {},
+      p_state_writes: [],
+      p_start_turn_clock: false,
+    })
+    expect(move.data).toEqual({ status: 'invalid', reason: 'session_missing' })
+    const finish = await db.supabase.rpc('finish_scrabble_session', {
+      p_game_id: 'G',
+      p_expected_updated_at: db.session.updated_at,
+      p_session_patch: {},
+      p_state_writes: [],
+      p_round: null,
+    })
+    expect(finish.data).toEqual({ status: 'invalid', reason: 'session_missing', games_flipped: false })
+    expect(db.game.status).toBe('active')
+    expect(db.session.phase).toBe('playing')
+  })
+
+  it('a write to a missing target is invalid/state_write even when Admin End already published the game', async () => {
+    const db = setup({ game: { status: 'finished', finished_at: '2026-01-01T00:00:00.000Z' } })
+    const out = await db.supabase.rpc('finish_scrabble_session', {
+      p_game_id: 'G',
+      p_expected_updated_at: db.session.updated_at,
+      p_session_patch: { status_message: 'x' },
+      p_state_writes: [{ player_id: '00000000-0000-4000-8000-000000000000', score: 1 }],
+      p_round: null,
+    })
+    expect(out.data).toEqual({ status: 'invalid', reason: 'state_write', games_flipped: false })
+    expect(db.session.phase).toBe('playing')
   })
 })

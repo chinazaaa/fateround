@@ -104,10 +104,14 @@ function normalizeScalars(patch: Row): Row {
   return out
 }
 
-// timestamps compare as instants (the function casts to timestamptz); an unparseable stored value never matches
+// timestamps compare as instants at MICROSECOND precision (the function casts to timestamptz; Date.parse keeps only milliseconds, so
+// the sub-millisecond digits are compared too; an offset does not change them); an unparseable stored value never matches
+const microsOf = (v: string) => (/\.(\d+)/.exec(v)?.[1] ?? '').padEnd(6, '0').slice(3, 6)
 const sameInstant = (a: unknown, b: unknown) => {
   if (a === null || b === null || a === undefined || b === undefined) return (a ?? null) === (b ?? null)
-  return Date.parse(String(a)) === Date.parse(String(b))
+  const x = String(a)
+  const y = String(b)
+  return !Number.isNaN(Date.parse(x)) && Date.parse(x) === Date.parse(y) && microsOf(x) === microsOf(y)
 }
 
 function shapeProblem(patch: Row): boolean {
@@ -178,8 +182,10 @@ export function makeScrabbleDb(init: {
     rpcResult?: Row
   } = {}
 
+  // the trigger ALWAYS advances the version: a token equal to the stored one (a seeded `v1`) is skipped
   const bump = () => {
-    version += 1
+    do version += 1
+    while (`v${version}` === session.updated_at)
     return `v${version}`
   }
 
@@ -281,6 +287,14 @@ export function makeScrabbleDb(init: {
         reason: 'game_missing',
         ...(name === 'finish_scrabble_session' ? { games_flipped: false } : {}),
       })
+    // the session must still belong to THIS game (a write after the host's read can move it): both functions answer
+    // `invalid/session_missing` for a game whose session is gone
+    if (session.game_id !== game.id)
+      return ok({
+        status: 'invalid',
+        reason: 'session_missing',
+        ...(name === 'finish_scrabble_session' ? { games_flipped: false } : {}),
+      })
     if (name === 'apply_scrabble_move') {
       if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)
         return ok({ status: 'lost' })
@@ -329,12 +343,14 @@ export function makeScrabbleDb(init: {
       if (malformed) return ok({ status: 'invalid', reason: malformed, games_flipped: false })
       if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)
         return ok({ status: 'lost', games_flipped: false })
+      // every write must name a player with a state row (SQL checks this right after the version guard, before the winner, the waiting and the game-status checks)
+      const writes = validWrites(args.p_state_writes)
+      if (!writes) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
       // the winner is judged against the LOCKED rotation only once the call is known to be current (a seat that left and published
       // the finish makes this call `lost`, not `invalid`)
       if (winnerOutsideRotation(session, args.p_session_patch as Row))
         return ok({ status: 'invalid', reason: 'winner', games_flipped: false })
       if (game.status === 'waiting') return ok({ status: 'invalid', reason: 'game_waiting', games_flipped: false })
-      const writes = validWrites(args.p_state_writes)
       const patch = normalizeScalars((args.p_session_patch ?? {}) as Row)
       if (game.status !== 'active' && (Object.keys(patch ?? {}).length > 0 || (writes ?? []).length > 0))
         return ok({ status: 'lost', reason: 'game_ended', games_flipped: false })

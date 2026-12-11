@@ -17,18 +17,21 @@ vi.mock('@/lib/scrabble', () => ({
 vi.mock('@/lib/supabase-admin', () => ({
   getSupabaseAdmin: () => ({
     from: () => ({
-      select: () => ({
+      // the database projection: only the selected columns come back, so a route that stops selecting a round field fails here
+      select: (cols: string) => ({
         eq: () => ({
-          maybeSingle: async () => ({
-            data: {
+          maybeSingle: async () => {
+            const row: Record<string, unknown> = {
               id: 'ABCD',
               status: 'active',
               game_type: 'scrabble',
               session_started_at: 'x',
               sessions_played: 4,
               game_duration_seconds: 1,
-            },
-          }),
+            }
+            const wanted = cols.split(',').map((c) => c.trim())
+            return { data: Object.fromEntries(Object.entries(row).filter(([k]) => wanted.includes(k))) }
+          },
         }),
       }),
     }),

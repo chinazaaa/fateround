@@ -197,3 +197,19 @@ describe('adminEndGame — delegating finishers carry the outcome too', () => {
     expect(result.cleanupError).toBeTruthy()
   })
 })
+
+describe('adminEndGame — round binding', () => {
+  it('forwards the round it was told to bind to, only together with onlyIfActive', async () => {
+    markGameFinished.mockResolvedValue({ error: null, won: true })
+    const { supabase } = mockSupabase()
+    await adminEndGame(
+      supabase,
+      { id: 'G', status: 'active', game_type: 'scrabble' },
+      { onlyIfActive: true, onlySessionStartedAt: 's' }
+    )
+    expect(markGameFinished.mock.calls[0][3]).toMatchObject({ onlyIfActive: true, onlySessionStartedAt: 's' })
+    markGameFinished.mockClear()
+    await adminEndGame(supabase, { id: 'G', status: 'active', game_type: 'scrabble' }, { onlySessionStartedAt: 's' })
+    expect(markGameFinished.mock.calls[0][3]).not.toHaveProperty('onlySessionStartedAt')
+  })
+})
