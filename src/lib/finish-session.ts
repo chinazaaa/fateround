@@ -85,6 +85,9 @@ export async function callFinishRpc(
   if (outcome.games_flipped) {
     // The round is already committed: its response must not wait on a stalled bookkeeping claim (the admin client sets no request
     // timeout). Past the bound the host answers success and the run is left to the marker's lease and the sweep.
+    // Accepted limit (H2, see the PR's Accepted limits): a claim stalled past the bound can resume after Play Again reset the room
+    // (Play Again does not look at the marker), and the award then sees `waiting`. Closing it means Play Again / Start waiting for
+    // the marker, which lives in files this change keeps identical to dev.
     let timer: ReturnType<typeof setTimeout> | undefined
     const bookkeeping = await Promise.race([
       recoverFinishBookkeeping(supabase, gameId),

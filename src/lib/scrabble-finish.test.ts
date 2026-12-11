@@ -44,6 +44,7 @@ function setup(
     racks?: [string[], string[]]
     scores?: [number, number]
     states?: Row[]
+    players?: { id: string; name: string }[]
   } = {}
 ) {
   const [rackA, rackB] = o.racks ?? [
@@ -57,7 +58,8 @@ function setup(
       scrabbleState('sa', 'A', 0, { rack: rackA, score: scoreA }),
       scrabbleState('sb', 'B', 1, { rack: rackB, score: scoreB }),
     ],
-    players: NAMES,
+    // a fresh roster per test: a test that removes a player must not shrink the next test's
+    players: (o.players ?? NAMES).map((player) => ({ ...player })),
     game: o.game,
   })
 }
@@ -803,6 +805,14 @@ describe('the fixture mirrors the database on version and rotation', () => {
   })
 })
 
+describe('every setup gets its own player roster', () => {
+  it('removing a player from one fixture does not shrink the next', () => {
+    const a = setup()
+    a.players.splice(0, a.players.length, ...a.players.filter((p) => p.id !== 'B'))
+    expect(setup().players.map((p) => p.id)).toEqual(['A', 'B'])
+  })
+})
+
 describe('a game deleted after the read is a lost claim, not an error', () => {
   // an admin delete cascades the session; the function answers `invalid/game_missing` for it (the fixture, like the real one, compares the id)
   const deleteAfterRead = (db: ReturnType<typeof setup>) => {
@@ -951,12 +961,12 @@ describe('the in-memory database answers like the real functions', () => {
   })
 
   describe('a patch the database rejects as malformed is rejected by both functions before anything is written', () => {
-    const move = (db: ReturnType<typeof setup>, patch: Row) =>
+    const move = (db: ReturnType<typeof setup>, patch: Row, writes: Row[] = []) =>
       db.supabase.rpc('apply_scrabble_move', {
         p_game_id: 'G',
         p_expected_updated_at: db.session.updated_at,
         p_session_patch: patch,
-        p_state_writes: [],
+        p_state_writes: writes,
         p_start_turn_clock: false,
       })
     const fullBoard = (cell: unknown = null) => Array.from({ length: 15 }, () => Array.from({ length: 15 }, () => cell))
@@ -1014,6 +1024,93 @@ describe('the in-memory database answers like the real functions', () => {
       expect((await move(db, { status_message: 'x' })).data).toMatchObject({ status: 'applied' })
     })
 
+    it('a negative consecutive_passes is invalid/patch_value and writes nothing (move and finish); zero stays valid', async () => {
+      for (const bad of [-100, -1, '-3']) {
+        const a = setup()
+        expect((await finishCall(a, [], { consecutive_passes: bad })).data).toMatchObject({
+          status: 'invalid',
+          reason: 'patch_value',
+        })
+        expect(a.game.status).toBe('active')
+        const b = setup()
+        const before = JSON.stringify([b.session, b.states])
+        expect((await move(b, { consecutive_passes: bad })).data).toMatchObject({
+          status: 'invalid',
+          reason: 'patch_value',
+        })
+        expect(JSON.stringify([b.session, b.states])).toBe(before)
+      }
+    })
+
+    it('a malformed write list is payload_shape, a malformed entry is state_write (move and finish)', async () => {
+      for (const writes of [{}, null, 'x']) {
+        const a = setup()
+        const stale = await a.supabase.rpc('finish_scrabble_session', {
+          p_game_id: 'G',
+          p_expected_updated_at: 'stale',
+          p_session_patch: {},
+          p_state_writes: writes,
+          p_round: null,
+        })
+        expect(stale.data).toMatchObject({ status: 'invalid', reason: 'payload_shape' })
+        expect((await finishCall(a, writes as unknown as Row[], {})).data).toMatchObject({
+          status: 'invalid',
+          reason: 'payload_shape',
+        })
+        expect((await move(setup(), {}, writes as unknown as Row[])).data).toMatchObject({
+          status: 'invalid',
+          reason: 'payload_shape',
+        })
+      }
+      expect((await move(setup(), {}, [{ player_id: 'A', bogus: 1 }])).data).toMatchObject({
+        status: 'invalid',
+        reason: 'state_write',
+      })
+    })
+
+    it('a supplied turn_order is shape-checked before it is compared and before the version guard (patch_value)', async () => {
+      for (const bad of [[], 'A', [['A', 'B']], [5, 6]]) {
+        const a = setup()
+        expect((await finishCall(a, [], { turn_order: bad })).data).toMatchObject({
+          status: 'invalid',
+          reason: 'patch_value',
+        })
+        expect(a.game.status).toBe('active')
+        // a stale version does not hide the malformed payload
+        const stale = await a.supabase.rpc('finish_scrabble_session', {
+          p_game_id: 'G',
+          p_expected_updated_at: 'stale',
+          p_session_patch: { turn_order: bad },
+          p_state_writes: [],
+          p_round: null,
+        })
+        expect(stale.data).toMatchObject({ status: 'invalid', reason: 'patch_value' })
+        expect((await move(setup(), { turn_order: bad })).data).toMatchObject({
+          status: 'invalid',
+          reason: 'patch_value',
+        })
+      }
+      // well-formed but different stays turn_order; unchanged stays valid
+      expect((await move(setup(), { turn_order: ['B', 'A'] })).data).toMatchObject({
+        status: 'invalid',
+        reason: 'turn_order',
+      })
+      expect((await move(setup(), { turn_order: ['A', 'B'] })).data).toMatchObject({ status: 'applied' })
+    })
+
+    it('a rotation with a null seat is invalid/turn_index and the move writes nothing; a non-null handoff applies', async () => {
+      const db = setup()
+      db.session.turn_order = ['A', null]
+      const before = JSON.stringify([db.session, db.states])
+      expect((await move(db, { current_turn_index: 1 })).data).toMatchObject({
+        status: 'invalid',
+        reason: 'turn_index',
+      })
+      expect(JSON.stringify([db.session, db.states])).toBe(before)
+      const ok = setup({ game: { timer_seconds: 30 } })
+      expect((await move(ok, { current_turn_index: 1 })).data).toMatchObject({ status: 'applied' })
+    })
+
     it.each([['consecutive_passes'], ['current_turn_index']])(
       'a %s PostgreSQL cannot store as an integer is invalid/patch_value and writes nothing (move and finish); numbers and numeric text stay valid',
       async (column) => {
@@ -1062,7 +1159,7 @@ describe('the in-memory database answers like the real functions', () => {
     })
 
     it('a winner outside the locked rotation is invalid; a seated winner and a tie (null) are accepted', async () => {
-      const db = setup()
+      const db = setup({ players: [...NAMES, { id: 'C', name: 'Cara' }] })
       // C left the rotation but still has a players row (the leave has not deleted it yet)
       db.session.turn_order = ['A', 'B']
       expect((await finishCall(db, [], { winner_player_id: 'C' })).data).toMatchObject({

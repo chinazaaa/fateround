@@ -120,6 +120,8 @@ export async function recordRoundFacts(
       p_rows: rows.map(({ player_id, facts: values }) => ({ player_id, facts: values })),
     })
     if (error) throw new Error(`round_facts: fenced upsert failed: ${error.message}`)
+    // 'superseded' (a Scrabble round a later finished round replaced; the function judges it under the games row lock, which the
+    // reads above cannot do atomically) is settled like a round with nothing to snapshot: the marker completes, nothing is retried.
     return data === 'not_owner' ? 'lost_lease' : 'done'
   }
   const { error: upsertError } = await supabase

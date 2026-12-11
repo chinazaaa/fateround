@@ -121,26 +121,42 @@ exit_cleanup() {
   [ "$rc" -ne 0 ] || [ "$PASSED" -ne 1 ] || echo "finish-scrabble-session-locks: ok"
   exit "$rc"
 }
+# The acquisition has its own cleanup, installed BEFORE the first INSERT: a TERM that lands after an INSERT committed but before the
+# answer is read (or before the run's own exit handler exists) would otherwise leave a reservation nobody owns, which later runs skip
+# for ever. It releases only a row carrying THIS attempt's owner token (never one that merely has the same id: that is another run's).
+ACQ_CAND=""
+ACQ_TOKEN=""
+acquisition_cleanup() {
+  local rc=$?
+  if [ -n "$ACQ_TOKEN" ]; then
+    PSQLQ_TIMEOUT=20 psqlq -c "delete from public.games where id = 'SLKR${ACQ_CAND^^}' and host_token = '$ACQ_TOKEN'" >/dev/null 2>&1 \
+      || echo "WARN: could not release a possibly committed reservation SLKR${ACQ_CAND^^} (owner token $ACQ_TOKEN)" >&2
+  fi
+  exit "$rc"
+}
+trap acquisition_cleanup EXIT
 for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   cand="$(printf '%04x' $((RANDOM % 65536)))"
   # every attempt carries its OWN owner token (the reservation's host_token), so an attempt whose answer was lost can tell its own row
   # from another run's reservation of the same candidate
   token="tok-slkr-$cand-$$-$RANDOM$RANDOM"
+  ACQ_CAND="$cand"
+  ACQ_TOKEN="$token"
   # ON CONFLICT DO NOTHING returns no row when the candidate is already reserved by another run
   got="$(psqlq -c "insert into public.games (id, title, host_token, game_type, status) values ('SLKR${cand^^}', 'finish lock test reservation', '$token', 'scrabble', 'waiting') on conflict (id) do nothing returning id")" || {
-    # ambiguous: the INSERT may have committed before the answer was lost. Release only a row that carries THIS attempt's token (never
-    # one that merely has the same id), so the next run does not read it as another run's reservation and skip it.
-    psqlq -c "delete from public.games where id = 'SLKR${cand^^}' and host_token = '$token'" >/dev/null 2>&1 \
-      || echo "WARN: could not release a possibly committed reservation SLKR${cand^^} (owner token $token)" >&2
+    # ambiguous: the INSERT may have committed before the answer was lost; the acquisition cleanup (the exit trap) releases a row that
+    # carries THIS attempt's token, so the next run does not read it as another run's reservation and skip it.
     echo "FAIL: could not reserve a run id" >&2
     exit 1
   }
   if [ -n "$got" ]; then RUN="$cand"; break; fi
+  ACQ_TOKEN="" # a candidate another run holds is not ours: nothing of this attempt to release
 done
 [ -n "$RUN" ] || { echo "FAIL: could not reserve a free run id" >&2; exit 1; }
 S="${RUN^^}" # game ids are upper-cased by the functions: the per-run suffix must already be upper case
 GATE=$((100000 + 0x$RUN))
 trap exit_cleanup EXIT
+ACQ_TOKEN="" # the run owns the reservation now: its own exit handler (just installed) releases it
 fail() { echo "FAIL: $*" >&2; exit 1; }
 cleanup || { CLEANUP_FAILED=1; fail "could not clear earlier fixtures of this run id"; }
 # worker outputs live in ONE temp directory that the exit handler removes (also after a failed assertion)

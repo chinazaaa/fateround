@@ -522,6 +522,44 @@ begin
   perform pg_temp.assert_eq('12 the final rack', (pg_temp.st('GT1', 14, 1)).rack, '["Y"]'::jsonb);
 end $$;
 
+-- 12b. The pass counter is never negative: a supplied negative value is `invalid/patch_value` in the move AND the finish, writes
+--      nothing, and (for the finish) is judged before the version guard; zero and a positive value stay valid.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GNP1', 50);
+begin
+  perform pg_temp.assert_eq('12b negative counter (move)', public.apply_scrabble_move('GNP1', v_v, '{"consecutive_passes":-100}', '[]')->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('12b negative counter as text (move)', public.apply_scrabble_move('GNP1', v_v, '{"consecutive_passes":"-1"}', '[]')->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('12b negative counter (finish)', public.finish_scrabble_session('GNP1', v_v, '{"consecutive_passes":-1}', '[]')->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('12b negative counter (finish, stale version)', public.finish_scrabble_session('GNP1', v_v - interval '1 second', '{"consecutive_passes":-1}', '[]')->>'reason', 'patch_value');
+  perform pg_temp.assert_eq('12b nothing written', (pg_temp.sess('GNP1')).updated_at, v_v);
+  perform pg_temp.assert_eq('12b zero is valid', public.apply_scrabble_move('GNP1', v_v, '{"consecutive_passes":0}', '[]')->>'status', 'applied');
+end $$;
+
+-- 12c. The fenced trophy-facts write refuses a Scrabble round that a later finished round replaced (the lease owner still matches),
+--      but writes for the same round and for a cleared stamp (Play Again); other game types are unaffected.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GNP2', 51);
+  v_a timestamptz := '2026-01-01 10:00:00.123456+00';
+  v_b timestamptz := '2026-01-01 10:05:00.654321+00';
+  v_owner uuid := gen_random_uuid();
+  v_rows jsonb := jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(511), 'facts', '{"k":1}'::jsonb));
+begin
+  update public.games set status = 'finished', finished_at = v_a,
+    finish_bookkeeping = jsonb_build_object('finished_at', v_a, 'attempts', 0, 'owner', v_owner) where id = 'GNP2';
+  perform pg_temp.assert_eq('12c the same round writes', public.upsert_round_facts_fenced('GNP2', v_owner, v_a, v_rows), 'written');
+  update public.games set finished_at = null where id = 'GNP2';
+  perform pg_temp.assert_eq('12c a cleared stamp (Play Again) writes', public.upsert_round_facts_fenced('GNP2', v_owner, v_a, v_rows), 'written');
+  delete from public.round_facts where game_id = 'GNP2';
+  update public.games set finished_at = v_b where id = 'GNP2';
+  perform pg_temp.assert_eq('12c a later finished round is superseded', public.upsert_round_facts_fenced('GNP2', v_owner, v_a, v_rows), 'superseded');
+  perform pg_temp.assert_eq('12c nothing written', (select count(*) from public.round_facts where game_id = 'GNP2'), 0::bigint);
+  perform pg_temp.assert_eq('12c another owner is still not_owner', public.upsert_round_facts_fenced('GNP2', gen_random_uuid(), v_a, v_rows), 'not_owner');
+  update public.games set game_type = 'uno' where id = 'GNP2';
+  perform pg_temp.assert_eq('12c other game types are unaffected', public.upsert_round_facts_fenced('GNP2', v_owner, v_a, v_rows), 'written');
+end $$;
+
 -- 13. A jsonb column keeps its shape: a mistyped bag / board / last_move is `invalid` in the finish and the move; omitted values and
 --     arrays (also empty) stay valid.
 do $$

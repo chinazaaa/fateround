@@ -93,6 +93,8 @@ function scalarProblem(patch: Row): boolean {
     const ok =
       typeof v === 'number' ? isInt4(v) : typeof v === 'string' && /^\s*[+-]?\d+\s*$/.test(v) && isInt4(Number(v))
     if (!ok) return true
+    // the pass counter is never negative (the migration rejects it before the move applies)
+    if (k === 'consecutive_passes' && Number(v) < 0) return true
   }
   if ('is_tie' in patch && patch.is_tie !== null) {
     const v = patch.is_tie
@@ -265,6 +267,20 @@ export function makeScrabbleDb(init: {
     states.splice(0, states.length, ...keep)
   }
 
+  // the patch is an object AND the write list an array, judged together before any entry (SQL: `payload_shape`); `state_write` is reserved
+  // for a malformed entry or an invalid target
+  const outerShapeProblem = (patch: unknown, writes: unknown): 'payload_shape' | null =>
+    !patch || typeof patch !== 'object' || Array.isArray(patch) || !Array.isArray(writes) ? 'payload_shape' : null
+
+  // mirrors the conversion of a supplied rotation (jsonb_populate_record into uuid[]) and the one-dimensional, one-based rule: an array
+  // (not empty, not nested) whose entries are null or uuid text; its EQUALITY with the stored rotation is judged separately
+  function turnOrderShapeProblem(patch: Row): boolean {
+    if (!('turn_order' in patch) || patch.turn_order === null) return false
+    const t = patch.turn_order
+    if (!Array.isArray(t) || t.length === 0) return true
+    return t.some((e) => e !== null && !(typeof e === 'string' && (UUID_RE.test(e) || seatIds.has(e))))
+  }
+
   function patchProblem(patch: unknown, checkWinner = true): string | null {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return 'payload_shape'
     for (const k of Object.keys(patch as Row)) {
@@ -273,6 +289,7 @@ export function makeScrabbleDb(init: {
     if (nullsRequiredColumn(patch as Row)) return 'null_required_column'
     if (shapeProblem(patch as Row)) return 'json_shape'
     if (scalarProblem(patch as Row)) return 'patch_value'
+    if (turnOrderShapeProblem(patch as Row)) return 'patch_value'
     if (checkWinner && winnerOutsideRotation(session, patch as Row, players)) return 'winner'
     return null
   }
@@ -308,6 +325,8 @@ export function makeScrabbleDb(init: {
         return ok({ status: 'lost' })
       if (game.status === 'waiting') return ok({ status: 'invalid', reason: 'game_waiting' })
       if (game.status !== 'active') return ok({ status: 'lost' })
+      const outer = outerShapeProblem(args.p_session_patch, args.p_state_writes)
+      if (outer) return ok({ status: 'invalid', reason: outer })
       const problem = patchProblem(args.p_session_patch)
       if (problem) return ok({ status: 'invalid', reason: problem })
       const patch = normalizeScalars(args.p_session_patch as Row)
@@ -321,7 +340,8 @@ export function makeScrabbleDb(init: {
       if (JSON.stringify(order) !== JSON.stringify(session.turn_order))
         return ok({ status: 'invalid', reason: 'turn_order' })
       const idx = next.current_turn_index as number
-      if (!(idx >= 0 && idx < order.length)) return ok({ status: 'invalid', reason: 'turn_index' })
+      if (!(idx >= 0 && idx < order.length) || order.some((seat) => seat === null))
+        return ok({ status: 'invalid', reason: 'turn_index' })
       if (!tilesConserved(patch, writes)) return ok({ status: 'invalid', reason: 'tiles' })
       applyStateWrites(writes)
       Object.assign(session, patch)
@@ -348,7 +368,10 @@ export function makeScrabbleDb(init: {
           return ok({ status: 'lost', reason: 'round', games_flipped: false })
       }
       // a finished round is never re-tallied or published again; a stale version lost its claim (both checked before the payload)
-      const malformed = patchProblem(args.p_session_patch, false) ?? writesProblem(args.p_state_writes, false)
+      const malformed =
+        outerShapeProblem(args.p_session_patch, args.p_state_writes) ??
+        patchProblem(args.p_session_patch, false) ??
+        writesProblem(args.p_state_writes, false)
       if (malformed) return ok({ status: 'invalid', reason: malformed, games_flipped: false })
       if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)
         return ok({ status: 'lost', games_flipped: false })

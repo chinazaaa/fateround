@@ -393,6 +393,10 @@ begin
      and (array_ndims(v_next.turn_order) > 1 or array_lower(v_next.turn_order, 1) is distinct from 1) then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
   end if;
+  -- the pass counter ends the round at its limit, so a supplied negative value could never reach it (zero resets it)
+  if p_session_patch ? 'consecutive_passes' and v_next.consecutive_passes < 0 then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end if;
 
   -- A finish that lost its claim is `lost` (a 409 the caller can retry), never `invalid`: the version is compared BEFORE the checks
   -- below that depend on the current rows (a player who left after the caller read the session has no state row any more, so the same
@@ -595,6 +599,10 @@ begin
      and (array_ndims(v_next.turn_order) > 1 or array_lower(v_next.turn_order, 1) is distinct from 1) then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
   end if;
+  -- the pass counter ends the round at its limit, so a supplied negative value could never reach it (zero resets it)
+  if p_session_patch ? 'consecutive_passes' and v_next.consecutive_passes < 0 then
+    return jsonb_build_object('status', 'invalid', 'reason', 'patch_value');
+  end if;
   -- an ordinary move never replaces the dealt rotation (compared with the session row locked above)
   if v_next.turn_order is distinct from v_session.turn_order then
     return jsonb_build_object('status', 'invalid', 'reason', 'turn_order');
@@ -683,3 +691,45 @@ $$;
 
 revoke execute on function public.apply_scrabble_move(text, timestamptz, jsonb, jsonb, boolean) from public, anon, authenticated;
 grant execute on function public.apply_scrabble_move(text, timestamptz, jsonb, jsonb, boolean) to service_role;
+
+-- The lease-fenced trophy-facts write also refuses a Scrabble round that a LATER finished round has replaced. A bookkeeping run that
+-- stalled after its checks can resume once Play Again dealt a new round that finished through a path that does not take the lease
+-- (a leave): the lease owner still matches, but the facts it holds describe the new round and would be stored under the old round's
+-- `finished_at` (the upsert overwrites the key). A cleared stamp (Play Again reopened the room, the finished state still in place)
+-- is NOT a later round and still writes. `superseded` is a settled answer: the caller completes its marker (nothing is retried).
+-- Other game types keep the behaviour of 20261203400000 unchanged.
+create or replace function public.upsert_round_facts_fenced(
+  p_game_id text,
+  p_owner uuid,
+  p_finished_at timestamptz,
+  p_rows jsonb
+)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_marker jsonb;
+  v_type text;
+  v_current timestamptz;
+begin
+  select g.finish_bookkeeping, g.game_type, g.finished_at into v_marker, v_type, v_current
+    from public.games g where g.id = p_game_id for update;
+  if p_owner is not null and (v_marker is null or v_marker->>'owner' is distinct from p_owner::text) then
+    return 'not_owner';
+  end if;
+  if v_type = 'scrabble' and v_current is not null and v_current is distinct from p_finished_at then
+    return 'superseded';
+  end if;
+
+  insert into public.round_facts (game_id, player_id, finished_at, facts)
+  select p_game_id, (r->>'player_id')::uuid, p_finished_at, coalesce(r->'facts', '{}'::jsonb)
+    from jsonb_array_elements(coalesce(p_rows, '[]'::jsonb)) r
+  on conflict (game_id, player_id, finished_at) do update set facts = excluded.facts;
+  return 'written';
+end;
+$$;
+
+revoke execute on function public.upsert_round_facts_fenced(text, uuid, timestamptz, jsonb) from public, anon, authenticated;
+grant execute on function public.upsert_round_facts_fenced(text, uuid, timestamptz, jsonb) to service_role;
