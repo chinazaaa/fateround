@@ -257,11 +257,25 @@ begin
   perform pg_temp.assert_eq('6b no points', (pg_temp.g('GUA')).uno_series_scores, '{}'::jsonb);
 end $$;
 
+-- 6b2. A payload a live session would reject as `invalid/direction` cannot publish an already-finished repair either: the game stays active
+-- (no flip, no bookkeeping marker); the same repair with a valid / empty patch still publishes.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUY', 44, false);
+begin
+  update public.uno_sessions set phase = 'finished' where game_id = 'GUY';
+  perform pg_temp.assert_eq('6b2 bad direction on a finished session', public.finish_uno_session('GUY', v_v, '{"direction":0}'::jsonb, '[]'::jsonb)->>'status', 'invalid');
+  perform pg_temp.assert_eq('6b2 not published', ((pg_temp.g('GUY')).status, (pg_temp.g('GUY')).finish_bookkeeping)::text, '(active,)');
+  perform pg_temp.assert_eq('6b2 empty patch repairs', public.finish_uno_session('GUY', v_v, '{}'::jsonb, '[]'::jsonb)->>'status', 'already_finished');
+  perform pg_temp.assert_eq('6b2 published', (pg_temp.g('GUY')).status, 'finished');
+end $$;
+
 -- 6c. Payload identity hardening: a JSON null / non-string / duplicated / foreign player id is invalid and writes nothing.
 do $$
 declare
   v_v timestamptz := pg_temp.mk('GUB', 12, true);
   v_other timestamptz := pg_temp.mk('GUC', 11, false);
+  v_zero timestamptz := pg_temp.mk('GUZ', 43, true);
 begin
   -- player 121 holds NON-EMPTY stats: the rejected duplicate payload would overwrite them with {} if it were applied
   update public.uno_player_hands set stats = '{"uno_hs_knockouts": 3}'::jsonb where game_id = 'GUB' and player_id = pg_temp.pid(121);
@@ -276,7 +290,9 @@ begin
     '[{"player_id":"abcdef00-0000-0000-0000-00000000abcd","cards":[]},{"player_id":"ABCDEF00-0000-0000-0000-00000000ABCD","stats":{}}]'::jsonb)->>'status', 'invalid');
   perform pg_temp.assert_eq('6c series without points', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb, jsonb_build_object('winner_id', pg_temp.pid(121)::text))->>'status', 'invalid');
   perform pg_temp.assert_eq('6c series without winner', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb, '{"points":1}'::jsonb)->>'status', 'invalid');
-  perform pg_temp.assert_eq('6c series with zero points is valid', public.finish_uno_session('GUC', (pg_temp.sess('GUC')).updated_at, '{}'::jsonb, '[]'::jsonb, jsonb_build_object('winner_id', pg_temp.pid(111)::text, 'points', 0))->>'status', 'finished');
+  -- zero points are valid even when the award APPLIES (scoring on): a separate scoring-on fixture, the stored entry is a zero total
+  perform pg_temp.assert_eq('6c series with zero points is valid (scoring on)', public.finish_uno_session('GUZ', v_zero, '{}'::jsonb, '[]'::jsonb, jsonb_build_object('winner_id', pg_temp.pid(431)::text, 'points', 0))->>'status', 'finished');
+  perform pg_temp.assert_eq('6c zero points stored', (pg_temp.g('GUZ')).uno_series_scores, jsonb_build_object(pg_temp.pid(431)::text, 0));
   perform pg_temp.assert_eq('6c player of another game', public.finish_uno_session('GUB', v_v, '{}'::jsonb,
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(111), 'cards', '[]'::jsonb)))->>'status', 'invalid');
   perform pg_temp.assert_eq('6c series winner of another game', public.finish_uno_session('GUB', v_v, '{}'::jsonb, '[]'::jsonb,

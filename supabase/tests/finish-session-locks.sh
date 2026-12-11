@@ -29,6 +29,9 @@
 # Case I (a finish whose hand write races a delete of that hand): the finish waits on the hand row lock and, once the row is gone,
 # answers `invalid` without publishing the result. Every raw writer above (B, G, H, I) runs behind the same namespace fence as the fixtures.
 #
+# Case L (a scoring-on finish whose series recipient's hand is being deleted): the finish takes the recipient's hand row lock, waits for a
+# leave's uncommitted delete and, once it commits, answers `lost` (reason `award_recipient`): the award is never applied to a vanished seat.
+#
 # Sessions are coordinated through pg_stat_activity and an advisory-lock gate, not timing. The second worker is observed
 # BLOCKED BY THE FIRST WORKER'S BACKEND (pg_blocking_pids), not merely waiting on some lock, before the gate opens. Fixtures are committed
 # (two sessions cannot share a transaction) and removed on exit.
@@ -154,7 +157,7 @@ cleanup_fixtures() {
       raise exception 'the namespace reservation is no longer held';
     end if;
     perform pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'fin-$RUN-%' and pid <> pg_backend_pid();
-    delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S', 'FINLI$S', 'FINLJ$S', 'FINLK$S');
+    delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S', 'FINLI$S', 'FINLJ$S', 'FINLK$S', 'FINLL$S');
   end \$cleanup\$" >/dev/null 2>&1 || {
     echo "cleanup: the run's sessions and fixtures (FINL*$S) were left alone or could not be removed (reservation lost, mutex busy, a locked fixture row or a database error)" >&2
     return 1
@@ -296,6 +299,8 @@ P28=00000000-0000-0000-$RUN-00000000f028
 P29=00000000-0000-0000-$RUN-00000000f029
 P30=00000000-0000-0000-$RUN-00000000f030
 P31=00000000-0000-0000-$RUN-00000000f031
+P32=00000000-0000-0000-$RUN-00000000f032
+P33=00000000-0000-0000-$RUN-00000000f033
 
 # ---- Self-check: the claim mutex ------------------------------------------------------------------------------
 # A claim (the statement every run uses to reserve its RUN) must be refused while the claim mutex of that RUN is held: this is what keeps
@@ -751,5 +756,38 @@ open_gate
 reap "$W1" "case K first backend"
 [ "$(grep -v -e '^SET$' -e '^WARNING' "$OUT_K")" = "applied" ] || fail "case K: expected the call to be 'applied' despite the busy stats row, got '$(cat "$OUT_K")'"
 [ "$(psqlq -c "select (select status_message from public.uno_sessions where game_id = 'FINLK$S') || '/' || (select stats::text from public.uno_player_hands where game_id = 'FINLK$S' and player_id = '$P31')")" = 'uno called/{}' ] || fail "case K: the call was not recorded, or the busy row's counters were written"
+
+# ---- Case L: a scoring-on finish whose series recipient's hand is deleted by a leave -----------------------------
+CASE=L
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
+# D deletes the series recipient's hand row (a leave's cleanup: the session version does not move) and keeps its transaction open. F is
+# a finish that awards that seat series points with scoring ON: it must LOCK the recipient's hand, so it WAITS on D and, once D commits,
+# answers `lost` (a stale ranking, not an award to a seat with no hand). Without the lock F would pass the check at once.
+fixture <<SQL
+insert into public.games (id, title, host_token, game_type, status, uno_series_scoring, uno_series_target)
+  values ('FINLL$S', 'lock test L', 'tok-finll$S', 'uno', 'waiting', true, 1000);
+insert into public.players (id, game_id, name) values ('$P32', 'FINLL$S', 'A'), ('$P33', 'FINLL$S', 'B');
+update public.games set status = 'active' where id = 'FINLL$S';
+insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLL$S', array['$P32'::uuid, '$P33'::uuid], 'playing');
+insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLL$S', '$P32', '[{"id":"a"}]', 0), ('FINLL$S', '$P33', '[{"id":"x"}]', 1);
+SQL
+VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLL$S'")
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) delete from public.uno_player_hands where game_id = 'FINLL$S' and player_id = '$P33'; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the leave holds the recipient's hand row" "$(gate_waiter "fin-$RUN-$CASE-first")"
+OUT_L="$TMPD/out_L"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_uno_session('FINLL$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[]'::jsonb, '{\"winner_id\":\"$P33\",\"points\":50}'::jsonb)->>'status'" >"$OUT_L" 2>&1 &
+W_L=$!
+track $W_L
+wait_for "the finish waits on the recipient's hand row" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+open_gate
+wait_for "the finish answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_L" "case L"
+reap "$W1" "case L first backend"
+[ "$(cat "$OUT_L")" = "lost" ] || fail "case L: expected the award to a seat whose hand was deleted to be 'lost', got '$(cat "$OUT_L")'"
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLL$S') || '/' || (select phase from public.uno_sessions where game_id = 'FINLL$S') || '/' || (select uno_series_scores = '{}'::jsonb from public.games where id = 'FINLL$S')")" = "active/playing/true" ] || fail "case L: the finish published a result or an award although the recipient's hand was gone"
 
 echo "finish-session-locks: ok"

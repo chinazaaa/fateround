@@ -142,6 +142,7 @@ declare
   v_totals jsonb;
   v_total bigint;
   v_flipped boolean;
+  v_recipient_held boolean;
 begin
   if p_game_id is null or p_expected_updated_at is null or p_session_patch is null or p_hand_writes is null then
     raise exception 'finish_uno_session: game id, expected version, session patch and hand writes are required';
@@ -243,6 +244,14 @@ begin
      or (p_session_patch ? 'finish_order'
       and array_ndims((jsonb_populate_record(null::public.uno_sessions, p_session_patch)).finish_order) > 1) then
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_value', 'games_flipped', false);
+  end if;
+
+  -- the direction column only holds 1 or -1 (uno_sessions_direction_check): a patch naming anything else is `invalid` before any
+  -- write (an omitted direction keeps the current value). It reads no table and runs BEFORE the already-finished repair below, so
+  -- a payload that a live session rejects as `invalid/direction` cannot publish a repair either.
+  if p_session_patch ? 'direction'
+     and (jsonb_populate_record(v_session, p_session_patch)).direction not in (1, -1) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'direction', 'games_flipped', false);
   end if;
 
   -- Every hand write is checked for SHAPE here, before the repair below can publish anything: an object, a non-null uuid-shaped
@@ -351,8 +360,15 @@ begin
     -- finish with scoring off, or after the series is decided, never reads the recipient, so a leave that deleted an unused award's
     -- hand must not reject it. For an applied award the ranking is stale (the recipient left after the caller read the hands): a lost
     -- claim, so the caller ranks again, not a malformed payload.
-    if v_game.uno_series_scoring = true and v_game.uno_series_winner_id is null
-       and not exists (select 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = v_winner_uuid) then
+    -- The recipient's hand row is LOCKED (as the cards writes above are) when the award will apply, so a leave that deletes it
+    -- (without moving the session version) either lands first, answered `lost` below, or waits until this finish commits: the
+    -- award is never applied to a seat whose hand vanishes between this check and the write. A scoring-off finish takes no lock.
+    v_recipient_held := false;
+    if v_game.uno_series_scoring = true and v_game.uno_series_winner_id is null then
+      perform 1 from public.uno_player_hands h where h.game_id = v_id and h.player_id = v_winner_uuid for update;
+      v_recipient_held := found;
+    end if;
+    if v_game.uno_series_scoring = true and v_game.uno_series_winner_id is null and not v_recipient_held then
       -- a recipient that belongs to THIS round (still a player of the game, or in the stored rotation / finish order) lost its hand
       -- after the ranking was read: stale. Anyone else (another game's player, a made-up id) is a malformed payload.
       if exists (select 1 from public.players p where p.id = v_winner_uuid and p.game_id = v_id)
@@ -385,12 +401,6 @@ begin
        )
      ) then
     return jsonb_build_object('status', 'invalid', 'reason', 'spectators', 'games_flipped', false);
-  end if;
-  -- the direction column only holds 1 or -1 (uno_sessions_direction_check): a patch naming anything else is `invalid` here, before any
-  -- write, not a CHECK violation raised from the session update (an omitted direction keeps the current value)
-  if p_session_patch ? 'direction'
-     and (jsonb_populate_record(v_session, p_session_patch)).direction not in (1, -1) then
-    return jsonb_build_object('status', 'invalid', 'reason', 'direction', 'games_flipped', false);
   end if;
   -- the published winner must be a player of THIS game: the foreign key only proves the player exists, and without a series award no
   -- later check looks at it, so a patch could publish another room's player as the winner (an omitted key and an explicit null, a

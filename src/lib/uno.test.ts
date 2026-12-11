@@ -863,6 +863,13 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
         JSON.stringify(mvPatch.turn_order ?? null) !== JSON.stringify(sess.turn_order ?? null)
       )
         return invalid('rotation_changed')
+      // nor a departure marker: a supplied, different left_player_ids is `invalid/departures_changed` (omitted or unchanged is fine;
+      // a missing stored list is the column default `[]`)
+      if (
+        'left_player_ids' in mvPatch &&
+        JSON.stringify(mvPatch.left_player_ids ?? []) !== JSON.stringify(sess.left_player_ids ?? [])
+      )
+        return invalid('departures_changed')
       const mvOrder = (mvPatch.turn_order ?? sess.turn_order) as string[]
       const mvSeat = mvOrder[Number(mvPatch.current_turn_index ?? sess.current_turn_index)]
       const mvSeatWrite = mvWrites.find((w) => w.player_id === mvSeat && 'cards' in w)
@@ -1202,9 +1209,11 @@ describe('High Stakes stacking (server flow)', () => {
 // / Draw Two sequences wrap the turn differently at 2 and 3 seats; none of them may duplicate or lose a card, and the
 // mover's played cards may never reappear in their hand.
 describe('the apply_uno_move fake mirrors the rotation contract', () => {
-  const run = async (patch: Row) => {
+  const run = async (patch: Row, stored: Row = {}) => {
     const tables: Record<string, Row[]> = {
-      uno_sessions: [{ ...session({ turn_order: ['A', 'B'], current_turn_index: 0, updated_at: 't0' }), game_id: 'G' }],
+      uno_sessions: [
+        { ...session({ turn_order: ['A', 'B'], current_turn_index: 0, updated_at: 't0', ...stored }), game_id: 'G' },
+      ],
       uno_player_hands: [
         handRow('A', [card({ id: 'a1', color: 'red', kind: 'number', value: 1 })], 0),
       ] as unknown as Row[],
@@ -1226,6 +1235,12 @@ describe('the apply_uno_move fake mirrors the rotation contract', () => {
     })
     expect(await run({ turn_order: ['A', 'B'] })).toEqual({ status: 'applied' })
     expect(await run({ direction: -1 })).toEqual({ status: 'applied' })
+  })
+  it('rejects a changed departure marker, accepts an unchanged or omitted one', async () => {
+    const stored = { left_player_ids: ['C'] }
+    expect(await run({ left_player_ids: [] }, stored)).toEqual({ status: 'invalid', reason: 'departures_changed' })
+    expect(await run({ left_player_ids: ['C'] }, stored)).toEqual({ status: 'applied' })
+    expect(await run({ direction: -1 }, stored)).toEqual({ status: 'applied' })
   })
 })
 

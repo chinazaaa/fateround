@@ -73,7 +73,8 @@ async function recoverFinishBookkeeping(
     error: e instanceof Error ? e.message : String(e),
   }))
   const r = await Promise.race([attempt, expired])
-  return r === 'expired' ? { state: 'retry' } : r
+  // a response timeout is not a bookkeeping retry: the attempt keeps running detached and may still clear the marker
+  return r === 'expired' ? { state: 'timeout' } : r
 }
 
 type FinishRpcOutcome = { status?: string; games_flipped?: boolean; reason?: string; finished_at?: string }
@@ -153,11 +154,21 @@ export async function callFinishRpc(
         if (bookkeeping.error)
           internalErrorMessage(context, `finish bookkeeping for game ${gameId} failed: ${bookkeeping.error}`)
         // a lease-renewal error releases the lease and returns `retry` WITHOUT an error: log that deferral too (the marker stays for the sweep)
+        else if (bookkeeping.state === 'timeout')
+          internalErrorMessage(
+            context,
+            `finish bookkeeping for game ${gameId} still running after the ${FINISH_BOOKKEEPING_WAIT_MS}ms response budget; the request stopped waiting (the attempt continues, else the marker is kept for the sweep)`
+          )
         else if (bookkeeping.state === 'retry')
           internalErrorMessage(
             context,
             `finish bookkeeping for game ${gameId} deferred (lease renewal failed or a step needs a retry); the marker is kept for the sweep`
           )
+      } else if (confirmed === 'expired') {
+        internalErrorMessage(
+          context,
+          `finish bookkeeping for game ${gameId}: the request stopped waiting before the finished round was confirmed; the marker is kept for the sweep`
+        )
       } else if (confirmed !== 'no') {
         internalErrorMessage(
           context,

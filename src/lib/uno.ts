@@ -4196,6 +4196,11 @@ export async function removeUnoPlayer(
     // place, the delete's `ON DELETE SET NULL` locks the uno_sessions row and then the trigger touches games, the reverse of
     // apply_uno_move's games -> session order: an overlapping move deadlocks with the leave. With nothing referencing the
     // leaver, the delete takes no session lock at all (the same reason uno_pending_player is cleared above).
+    // ACCEPTED LIMIT (U4): the reference is judged from the session this leave READ. A challengeable Wild Draw Four by this leaver that
+    // commits after that read (before the delete below) is not cleared here, so the delete's `ON DELETE SET NULL` can take the
+    // uno_sessions -> games lock order against an overlapping move (HTTP 500 for one of them). Closing it needs a version-guarded
+    // departure (read, retry on a lost version) in the shared leave path, which is outside this slice; the leave's session write is
+    // an unguarded read-modify-write on `dev` too.
     const leaverWd4Cleared = session.wd4_player_id === playerId ? { wd4_player_id: null } : {}
 
     // ── Team-Up (2v2): keep the leaver's seat in turn_order (teams derive from A-B-A-B

@@ -171,6 +171,11 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     // the spectator check is unconditional (a kept turn included), like the SQL; a stats-only call sends no spectator ids
     if (((args.p_spectator_ids ?? []) as string[]).includes(nextSeat))
       return { status: 'invalid', reason: 'turn_seat_spectator' }
+    // every spectator target is a player of THIS game, judged before anything is written (like the SQL: `invalid/spectators`)
+    for (const id of (args.p_spectator_ids ?? []) as string[]) {
+      if (!tables.players.some((p) => p.id === id && p.game_id === sess.game_id))
+        return { status: 'invalid', reason: 'spectators' }
+    }
     Object.assign(sess, patch)
     stampTurnClock(tables, moveId, sess, args)
     sess.updated_at = `${String(args.p_expected_updated_at)}+move`
@@ -240,10 +245,23 @@ function finishRpc(tables: Tables, name: string, args: Record<string, unknown>):
     if (!tables.uno_player_hands.some((r) => r.game_id === gameId && r.player_id === w.player_id))
       return { status: 'invalid', reason: 'hand_write', games_flipped: false }
   }
-  // like the function: a series winner must still have a hand row, or the whole finish is rejected
+  // like the function: only an award that WILL be applied (scoring on, no series winner yet) needs the recipient's hand row. A recipient
+  // of this round that lost it is a stale ranking (`lost/award_recipient`); anyone else is a malformed payload (`invalid/series`)
   const awardTo = (args.p_series as { winner_id?: string } | null | undefined)?.winner_id
-  if (awardTo && !tables.uno_player_hands.some((r) => r.game_id === gameId && r.player_id === awardTo))
-    return { status: 'invalid', reason: 'series', games_flipped: false }
+  if (
+    awardTo &&
+    game.uno_series_scoring === true &&
+    !game.uno_series_winner_id &&
+    !tables.uno_player_hands.some((r) => r.game_id === gameId && r.player_id === awardTo)
+  ) {
+    const inRound =
+      tables.players.some((p) => p.id === awardTo && p.game_id === gameId) ||
+      ((session.turn_order ?? []) as string[]).includes(awardTo) ||
+      ((session.finish_order ?? []) as string[]).includes(awardTo)
+    return inRound
+      ? { status: 'lost', reason: 'award_recipient', games_flipped: false }
+      : { status: 'invalid', reason: 'series', games_flipped: false }
+  }
   Object.assign(session, args.p_session_patch as Row, { phase: 'finished', turn_deadline_at: null })
   session.updated_at = `${String(args.p_expected_updated_at)}+finished`
   for (const w of args.p_hand_writes as Row[]) {
@@ -3072,5 +3090,58 @@ describe('review 6257168109: swaps with a departed seat, an overdue Colour Roule
       const ok = await call(t, { p_session_patch: {}, p_hand_writes: [{ player_id: 'B', stats: { x: 1 } }] })
       expect((ok.data as { status: string }).status).toBe('applied')
     })
+  })
+})
+
+describe('the move / finish fakes mirror the spectator and award-recipient outcomes of the SQL', () => {
+  const rpc = (t: Tables, name: string, args: Record<string, unknown>) =>
+    (makeDb(t).supabase as unknown as { rpc: (n: string, a: unknown) => Promise<{ data: unknown }> }).rpc(name, args)
+  const moveArgs = (t: Tables, spectators: string[]) => ({
+    p_game_id: 'G',
+    p_expected_updated_at: t.uno_sessions[0].updated_at,
+    p_session_patch: {},
+    p_hand_writes: [],
+    p_spectator_ids: spectators,
+  })
+
+  it('a move naming a foreign spectator target is invalid before anything is written; empty and own-game lists apply', async () => {
+    const t = going()
+    t.players.push({ id: 'X', game_id: 'OTHER', name: 'X', spectator: false })
+    const before = JSON.stringify(t)
+    expect((await rpc(t, 'apply_uno_move', moveArgs(t, ['X']))).data).toEqual({
+      status: 'invalid',
+      reason: 'spectators',
+    })
+    expect(JSON.stringify(t)).toBe(before)
+    expect((await rpc(t, 'apply_uno_move', moveArgs(t, []))).data).toEqual({ status: 'applied' })
+    expect((await rpc(t, 'apply_uno_move', moveArgs(t, ['C']))).data).toEqual({ status: 'applied' })
+  })
+
+  const award = (t: Tables, winner: string) => ({
+    p_game_id: 'G',
+    p_expected_updated_at: t.uno_sessions[0].updated_at,
+    p_session_patch: {},
+    p_hand_writes: [],
+    p_series: { winner_id: winner, points: 5 },
+    p_spectator_ids: null,
+    p_round: null,
+  })
+
+  it('an award to a round player whose hand is gone is lost/award_recipient when scoring applies, a foreign one is invalid, scoring off accepts it', async () => {
+    const t = going()
+    t.uno_player_hands = t.uno_player_hands.filter((h) => h.player_id !== 'B')
+    t.players.push({ id: 'X', game_id: 'OTHER', name: 'X', spectator: false })
+    expect((await rpc(t, 'finish_uno_session', award(t, 'B'))).data).toMatchObject({
+      status: 'lost',
+      reason: 'award_recipient',
+    })
+    expect((await rpc(t, 'finish_uno_session', award(t, 'X'))).data).toMatchObject({
+      status: 'invalid',
+      reason: 'series',
+    })
+    expect(t.uno_sessions[0].phase).toBe('playing')
+    const off = going({ uno_series_scoring: false })
+    off.uno_player_hands = off.uno_player_hands.filter((h) => h.player_id !== 'B')
+    expect((await rpc(off, 'finish_uno_session', award(off, 'B'))).data).toMatchObject({ status: 'finished' })
   })
 })

@@ -49,7 +49,10 @@ describe('callFinishRpc', () => {
       const p = call({ data: { status: 'finished', games_flipped: true } })
       await vi.advanceTimersByTimeAsync(FINISH_BOOKKEEPING_WAIT_MS + 1)
       expect(await p).toEqual({ won: true })
-      expect(err).toHaveBeenCalled()
+      // a response timeout is logged as such, not as a lease / step retry
+      const lines = err.mock.calls.map((c) => c.join(' '))
+      expect(lines.some((l) => l.includes('request stopped waiting'))).toBe(true)
+      expect(lines.some((l) => l.includes('lease renewal failed'))).toBe(false)
     } finally {
       vi.useRealTimers()
     }

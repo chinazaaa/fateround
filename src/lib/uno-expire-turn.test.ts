@@ -232,14 +232,21 @@ describe('processUnoExpireTurn: a deadline-preserving UNO call must not strand a
       { player_id: 'p1', cards: [{ id: 'c1', kind: 'number', color: 'red', value: 1 }] },
       { player_id: 'p2', cards: [{ id: 'c2', kind: 'number', color: 'red', value: 2 }] },
     ]
-    const { client, rpcs } = makeCounting({
+    let advanced = false
+    const { client, rpcs, sessionReads } = makeCounting({
       hands: both,
       sessionAt: (i) => {
-        if (i === 5) vi.setSystemTime(new Date(NOW.getTime() + 3000))
+        if (i === 5) {
+          advanced = true
+          vi.setSystemTime(new Date(NOW.getTime() + 3000))
+        }
         return i === 0 ? session({}) : B()
       },
     })
     expect(await processUnoExpireTurn(client, 'G')).toEqual({ skipped: true, conflict: true })
+    // the conflict comes from the RETRY: the clock moved at read 5 and the next attempt read B (read 6) after its deadline
+    expect(advanced).toBe(true)
+    expect(sessionReads()).toBeGreaterThanOrEqual(7)
     expect(rpcs).toEqual([])
   })
 
