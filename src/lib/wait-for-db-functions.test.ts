@@ -169,8 +169,8 @@ describe('wait-for-db-functions.sh (image activation gate)', () => {
     expect(gate).toBeLessThan(at('Log in to Amazon ECR'))
     expect(gate).toBeLessThan(at('name: Build and push'))
     expect(gate).toBeLessThan(at('name: Redeploy on the instance'))
-    // It needs the per-environment URL/key, which the first step exports, and the checked-out script.
-    expect(gate).toBeGreaterThan(at('NEXT_PUBLIC_SUPABASE_ANON_KEY='))
+    // It needs the per-environment URL and key, which the first step (Resolve environment config) exports, and the checked-out script.
+    expect(gate).toBeGreaterThan(at('Resolve environment config'))
     expect(gate).toBeGreaterThan(at('actions/checkout@'))
   })
 })
