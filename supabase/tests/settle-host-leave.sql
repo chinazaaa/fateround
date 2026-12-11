@@ -723,15 +723,26 @@ select pg_temp.remk('STM', 'active');
 update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STM'), pending_host_nominated_at = clock_timestamp() where id = 'STM';
 select pg_temp.assert_eq('32 not the nominee and the nomination is fresh: no transfer', public.claim_host_transfer('STM', pg_temp.late('STM'), 'tok-new', 60)->>'status', 'no_transfer');
 select pg_temp.assert_eq('32 a bot with no transfer to claim is told so (no seat is locked for it)', public.claim_host_transfer('STM', ('00000000-0000-0000-0000-0000000003' || lpad(ascii(substr('STM', 3))::text, 2, '0'))::uuid, 'tok-new', 60)->>'status', 'no_transfer');
-update public.players set spectator = true where id = pg_temp.early('STM');
-select pg_temp.assert_eq('32 a nominee who started spectating cannot claim (re-validated on the locked row)', public.claim_host_transfer('STM', pg_temp.early('STM'), 'tok-new', 60)->>'status', 'not_eligible');
-select pg_temp.assert_eq('32 ...and no host token was written', (pg_temp.g('STM')).host_token, 'tok-STM');
-update public.players set spectator = false where id = pg_temp.early('STM');
 select pg_temp.assert_eq('32 the named claim', public.claim_host_transfer('STM', pg_temp.early('STM'), 'tok-new', 60)->>'status', 'claimed');
 select pg_temp.assert_eq('32 ...swaps the token', (pg_temp.g('STM')).host_token, 'tok-new');
 select pg_temp.assert_eq('32 ...the claimant is the host', (pg_temp.g('STM')).host_player_id, pg_temp.early('STM'));
 select pg_temp.assert_eq('32 ...and the nomination is cleared', (pg_temp.g('STM')).pending_host_player_id, null::uuid);
 select pg_temp.assert_eq('32 a repeat claim finds nothing to claim', public.claim_host_transfer('STM', pg_temp.early('STM'), 'tok-again', 60)->>'status', 'no_transfer');
+-- a named nominee who started spectating cannot claim, and the hostless room is re-nominated to the oldest eligible OTHER player
+-- (the settlement that nominated it does not run again; without this the nomination would sit on a seat nobody can claim for)
+select pg_temp.remk('STM', 'active');
+update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STM'), pending_host_nominated_at = clock_timestamp() where id = 'STM';
+update public.players set spectator = true where id = pg_temp.early('STM');
+select pg_temp.assert_eq('32 a nominee who started spectating cannot claim (re-validated on the locked row)', public.claim_host_transfer('STM', pg_temp.early('STM'), 'tok-new', 60)->>'status', 'not_eligible');
+select pg_temp.assert_eq('32 ...and no host token was written', (pg_temp.g('STM')).host_token, 'tok-STM');
+select pg_temp.assert_eq('32 ...and the nomination moved to the other eligible player', (pg_temp.g('STM')).pending_host_player_id, pg_temp.late('STM'));
+select pg_temp.assert_eq('32 ...who claims immediately', public.claim_host_transfer('STM', pg_temp.late('STM'), 'tok-renom', 60)->>'status', 'claimed');
+-- with a SEATED host the nomination is left alone (no election for a room that has a host)
+select pg_temp.remk('STM', 'active');
+update public.games set host_player_id = pg_temp.late('STM'), pending_host_player_id = pg_temp.early('STM'), pending_host_nominated_at = clock_timestamp() where id = 'STM';
+update public.players set spectator = true where id = pg_temp.early('STM');
+select pg_temp.assert_eq('32 a spectating nominee is refused while a host is seated', public.claim_host_transfer('STM', pg_temp.early('STM'), 'tok-new', 60)->>'status', 'not_eligible');
+select pg_temp.assert_eq('32 ...and the nomination is not re-elected', (pg_temp.g('STM')).pending_host_player_id, pg_temp.early('STM'));
 -- a nomination with NO timestamp (written before the column existed) is claimable by the nominee only, never open to others
 select pg_temp.remk('STM', 'active');
 update public.games set host_player_id = null, pending_host_player_id = pg_temp.early('STM'), pending_host_nominated_at = null where id = 'STM';
@@ -792,5 +803,7 @@ update public.games set host_player_id = null, pending_host_player_id = pg_temp.
 update public.players set is_eliminated = true where id = pg_temp.early('STG');
 select pg_temp.assert_eq('33 an eliminated nominee cannot claim', public.claim_host_transfer('STG', pg_temp.early('STG'), 'tok-new', 60)->>'status', 'not_eligible');
 select pg_temp.assert_eq('33 ...and no host token was written', (pg_temp.g('STG')).host_token, 'tok-STG');
+select pg_temp.assert_eq('33 ...and the hostless room is re-nominated to an eligible player', (select (pending_host_player_id is not null and pending_host_player_id <> pg_temp.early('STG') and exists (select 1 from public.players p where p.id = pending_host_player_id and p.is_eliminated = false and p.spectator = false and p.is_bot = false)) from public.games where id = 'STG'), true);
+select pg_temp.assert_eq('33 ...and the new nominee claims immediately', public.claim_host_transfer('STG', (pg_temp.g('STG')).pending_host_player_id, 'tok-renom', 60)->>'status', 'claimed');
 
 rollback;

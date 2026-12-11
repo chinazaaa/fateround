@@ -74,7 +74,8 @@ gate_start() {
 gate_release() {
   if [ "$GATE_FD_OPEN" = "1" ]; then
     GATE_FD_OPEN=0
-    echo "select pg_advisory_unlock($GATE_KEY);" >&3 2>/dev/null || true
+    # (in a subshell: with the gate's reader gone the write raises SIGPIPE, which would end THIS script before the exit trap's cleanup ran)
+    ( echo "select pg_advisory_unlock($GATE_KEY);" >&3 ) 2>/dev/null || true
     exec 3>&-
   fi
 }

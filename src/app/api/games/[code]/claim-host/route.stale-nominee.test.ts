@@ -48,8 +48,11 @@ describe('POST /api/games/[code]/claim-host with a stale nomination', () => {
     expect(state.rpcCalls).toHaveLength(1)
     expect(state.rpcCalls[0].fn).toBe('claim_host_transfer')
     expect(state.rpcCalls[0].args).toMatchObject({ p_game_id: 'GAME1', p_player_id: 'P1', p_open_after_seconds: 60 })
-    // the token handed back is the one the database wrote
-    expect(body.hostToken).toBe(state.rpcCalls[0].args.p_new_host_token)
+    // the token handed back is the one the database wrote (and the RPC requires one: an omitted argument must not pass as undefined === undefined)
+    const sent = state.rpcCalls[0].args.p_new_host_token
+    expect(typeof sent).toBe('string')
+    expect((sent as string).length).toBeGreaterThan(0)
+    expect(body.hostToken).toBe(sent)
   })
 
   it.each([{ spectator: true }, { is_bot: true }])(

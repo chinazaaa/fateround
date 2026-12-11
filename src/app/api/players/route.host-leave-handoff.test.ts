@@ -3461,6 +3461,23 @@ describe('DELETE /api/players: the last successor leaves between the end check a
     // ...and so did the finish's bookkeeping, independently of the round cleanup.
     expect(bookkeeping.calls).toEqual([['ABCD', expect.any(String), false]])
   })
+
+  it('anonymous_messages: the session cleanup the route owes after the guarded finish wipes the messages and bans', async () => {
+    setup('anonymous_messages')
+    Object.assign(tables.games[0], { host_player_id: HOST_PID })
+    const old = { game_id: 'ABCD', created_at: '2000-01-01T00:00:00.000Z' }
+    tables.anonymous_messages = [{ id: 'm1', ...old }]
+    tables.anonymous_room_bans = [{ id: 'b1', ...old }]
+    beforeSeatDelete = () => {
+      tables.players = tables.players.filter((p) => p.id === HOST_PID)
+    }
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.games[0].result_reason).toBe('host_ended')
+    // The database function wrote the finish; clearing the session's messages and bans is the ROUTE's work after it.
+    expect(tables.anonymous_messages).toEqual([])
+    expect(tables.anonymous_room_bans).toEqual([])
+  })
 })
 
 describe('PATCH /api/players on a finished Codewords game', () => {
@@ -3534,6 +3551,22 @@ describe('DELETE /api/players: a host-token removal of the current host seat', (
       expect(body.error).toMatch(/not removed/i)
       expect(body.error).not.toMatch(/your seat was kept/i)
       expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it("codewords: a host kick whose removal reply was lost and whose target seat cannot be read names the TARGET, not the host's own seat", async () => {
+    setup('codewords', { host_token: HOST_TOKEN })
+    removalRejected = 'unreadable'
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await removeWithHostToken(OTHER_PID)
+      expect(res.status).toBe(500)
+      const { error } = (await res.json()) as { error: string }
+      expect(error).toMatch(/could not confirm whether that player was removed/i)
+      expect(error).toMatch(/reload/i)
+      expect(error).not.toMatch(/your seat/i)
     } finally {
       log.mockRestore()
     }

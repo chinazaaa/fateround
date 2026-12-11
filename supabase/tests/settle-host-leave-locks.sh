@@ -90,12 +90,23 @@
 set -euo pipefail
 
 DB="${DB:-postgresql://postgres:postgres@127.0.0.1:54322/postgres}"
-# Foreground calls are BOUNDED (FOREGROUND_TIMEOUT_S statement deadline, CONNECT_TIMEOUT_S connection deadline, both also applied to a
-# DB override): a lock that nobody releases (a concurrent migration on public.games, a leaked fixture lock) fails the call instead of
-# leaving the script waiting before it reaches `cleanup`. The statement deadline is a session default, so the cleanup's own SET wins.
+# Foreground calls are BOUNDED: a lock that nobody releases (a concurrent migration on public.games, a leaked fixture lock) fails the call
+# instead of leaving the script waiting before it reaches `cleanup`. Three deadlines, none of which a `DB` override can switch off (a libpq
+# URI option beats PGOPTIONS / PGCONNECT_TIMEOUT, so `options=-c statement_timeout=0` or `connect_timeout=0` in $DB would otherwise win):
+#   * FOREGROUND_TIMEOUT_S, a statement deadline SET AFTER CONNECTING (the first statement of the session; the cleanup's own SET comes later and wins),
+#   * CONNECT_TIMEOUT_S, also passed as the default connection deadline,
+#   * a wall-clock limit around the whole psql process (both deadlines plus a margin), which covers a stalled connection setup.
 FOREGROUND_TIMEOUT_S="${FOREGROUND_TIMEOUT_S:-30}"
 CONNECT_TIMEOUT_S="${CONNECT_TIMEOUT_S:-10}"
-psqlq() { PGCONNECT_TIMEOUT="$CONNECT_TIMEOUT_S" PGOPTIONS="${PGOPTIONS:-} -c statement_timeout=${FOREGROUND_TIMEOUT_S}s" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A "$@"; }
+psqlq() {
+  local init="set statement_timeout = '${FOREGROUND_TIMEOUT_S}s'"
+  local limit=$(( FOREGROUND_TIMEOUT_S + CONNECT_TIMEOUT_S + 5 ))
+  if [ "$#" -eq 0 ]; then # statements arrive on stdin: the deadline goes first
+    { echo "$init;"; cat; } | PGCONNECT_TIMEOUT="$CONNECT_TIMEOUT_S" timeout --foreground -k 5 "$limit" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A
+  else
+    PGCONNECT_TIMEOUT="$CONNECT_TIMEOUT_S" timeout --foreground -k 5 "$limit" psql "$DB" -v ON_ERROR_STOP=1 -X -q -t -A -c "$init" "$@"
+  fi
+}
 # A worker session: its name is set IN the session (not through PGAPPNAME, which an application_name in $DB would override), so the
 # waits and the exit cleanup that find it by name keep working with any connection string. The extra -c runs first, before any lock.
 # Every worker except the gate holder has a statement deadline (WORKER_TIMEOUT_S, longer than the longest expected wait for the gate, which

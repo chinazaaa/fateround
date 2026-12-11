@@ -1057,7 +1057,9 @@ export async function POST(req: NextRequest) {
     if (gameRow.status === 'active' && !isSpectator) {
       const { role, error: assignError } = await assignCodewordsLateJoinOperative(getSupabaseAdmin(), gameId, player.id)
       if (assignError) {
-        await rollbackLateJoinSeat(gameId, player.id)
+        if (await rollbackLateJoinSeat(gameId, player.id)) {
+          return jsonPlayerJoin(roomMemberId, player, gameRow as Game, {}, joinerUserId)
+        }
         return NextResponse.json({ error: assignError }, { status: 500 })
       }
       return jsonPlayerJoin(roomMemberId, player, gameRow as Game, role ? { codewordsRole: role } : {}, joinerUserId)
@@ -1111,8 +1113,7 @@ export async function POST(req: NextRequest) {
     // Late joiner as a player → auto-assign to the smallest team so they can play.
     if (gameRow.status === 'active' && !isSpectator) {
       const { error: assignError } = await assignDescribeItLateJoinTeam(getSupabaseAdmin(), gameId, player.id)
-      if (assignError) {
-        await rollbackLateJoinSeat(gameId, player.id)
+      if (assignError && !(await rollbackLateJoinSeat(gameId, player.id))) {
         return NextResponse.json({ error: assignError }, { status: 500 })
       }
     }
@@ -1164,8 +1165,7 @@ export async function POST(req: NextRequest) {
 
     if (gameRow.status === 'active' && !isSpectator) {
       const { error: assignError } = await assignWordRushLateJoinTeam(getSupabaseAdmin(), gameId, player.id)
-      if (assignError) {
-        await rollbackLateJoinSeat(gameId, player.id)
+      if (assignError && !(await rollbackLateJoinSeat(gameId, player.id))) {
         return NextResponse.json({ error: assignError }, { status: 500 })
       }
     }
@@ -1224,8 +1224,7 @@ export async function POST(req: NextRequest) {
 
     if (isQuickDrawGame(gameType) && game.status === 'active' && !joinSpectator) {
       const { error: assignError } = await registerQuickDrawLateJoinPlayer(getSupabaseAdmin(), id, player.id)
-      if (assignError) {
-        await rollbackLateJoinSeat(id, player.id)
+      if (assignError && !(await rollbackLateJoinSeat(id, player.id))) {
         return NextResponse.json({ error: assignError }, { status: 500 })
       }
     }
@@ -2416,11 +2415,16 @@ async function cleanupHostEndedFinish(h: HostHandoff, finishedAt: string): Promi
  * database function, which takes the games row BEFORE the seat (the order the host-leave functions use): a bare `DELETE` holds the seat and
  * then asks for the games row (the activity trigger), which can cross with a host leave that holds the games row and is locking this seat as
  * the oldest eligible successor (PostgreSQL then aborts one of them). A failure is logged, never silent: the join already answers an error.
+ * Returns true when the seat was KEPT because the game has finished meanwhile (see below).
  */
-async function rollbackLateJoinSeat(gameId: string, playerId: string): Promise<void> {
+async function rollbackLateJoinSeat(gameId: string, playerId: string): Promise<boolean> {
   const removal = await removePlayerIfGameOpen(getSupabaseAdmin(), gameId, playerId)
   if (removal.error)
     console.error(`players: could not remove the seat of a failed late join in ${gameId}`, removal.error)
+  // The room finished while the join was assigning: the guarded delete never removes a seat of a finished game, so the seat STAYS (it
+  // belongs to the result and Play Again keeps it). The caller then answers the join with that seat, never an error that would hide
+  // the credentials of a seat that exists (a retry under the same name would fail the duplicate-name check).
+  return !removal.error && removal.gameFinished
 }
 
 /** Word Rush's seat delete, as on dev: no database guard (see the Word Rush note in removePlayer). */
@@ -2761,7 +2765,10 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
           return NextResponse.json(
             {
               error:
-                'Leaving the game may or may not have completed (your seat could not be checked). Repeating the leave may not work.',
+                // (a host KICK checked the TARGET's seat, not the host's own)
+                hostToken
+                  ? 'The server could not confirm whether that player was removed. Reload the roster to see who is still in the game.'
+                  : 'Leaving the game may or may not have completed (your seat could not be checked). Repeating the leave may not work.',
             },
             { status: 500 }
           )

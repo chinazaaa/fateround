@@ -676,6 +676,7 @@ declare
   v_game public.games%rowtype;
   v_user uuid;
   v_named boolean;
+  v_successor uuid;
 begin
   if p_game_id is null or p_player_id is null or p_new_host_token is null or p_open_after_seconds is null then
     raise exception 'claim_host_transfer: game id, player id, new host token and open-claim delay are required';
@@ -703,6 +704,28 @@ begin
       and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and pl.id = any (s.leavers))
     for no key update;
   if not found then
+    -- The NAMED nominee is no longer an eligible seat (eliminated by a round's scoring, spectating, a bot, a Word Rush leaver, gone) and
+    -- nobody is seated as host: the nomination points at someone nobody can claim for (the settlement that nominated it already
+    -- returned "settled" and does not run again), and the installed mobile banner offers the claim to the named player only. Replace it
+    -- here, under the games lock, with the oldest eligible OTHER player (the same choice settle_host_leave makes; the chosen seat is locked
+    -- like there, so it cannot stop being eligible before the write). The ineligible claimant is still refused. With nobody else
+    -- eligible the nomination stays as it is: the open claim and the next settlement still see the same state as before this branch.
+    if v_named
+       and not (v_game.host_player_id is not null and exists (select 1 from public.players where id = v_game.host_player_id)) then
+      select id into v_successor
+        from public.players pl
+        where pl.game_id = v_id and pl.is_bot = false and pl.spectator = false and pl.is_eliminated = false and pl.id <> p_player_id
+          and not exists (select 1 from public.word_rush_sessions s where s.game_id = v_id and pl.id = any (s.leavers))
+        order by pl.joined_at, pl.id
+        limit 1
+        for no key update;
+      if v_successor is not null then
+        update public.games
+          set pending_host_player_id = v_successor,
+              pending_host_nominated_at = clock_timestamp()
+          where id = v_id;
+      end if;
+    end if;
     return jsonb_build_object('status', 'not_eligible');
   end if;
   update public.games

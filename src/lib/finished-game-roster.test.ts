@@ -720,6 +720,26 @@ describe('the rollback of a late join whose role / team assignment failed', () =
     }
     visit(file)
     expect(rollbackCallers.size).toBeGreaterThan(0)
+    // The helper itself, and every same-file function it calls (transitively), is part of the rollback: an aliased `players` delete added
+    // INSIDE it, next to its guarded call, must be seen too (the callers alone would not include it).
+    const declarations = new Map<string, ts.FunctionDeclaration>()
+    for (const st of file.statements)
+      if (ts.isFunctionDeclaration(st) && st.name && st.body) declarations.set(st.name.text, st)
+    const helper = declarations.get('rollbackLateJoinSeat')
+    expect(helper, 'rollbackLateJoinSeat must stay a top-level function declaration').toBeDefined()
+    const queue: ts.FunctionDeclaration[] = [helper!]
+    for (let fn = queue.shift(); fn; fn = queue.shift()) {
+      if (rollbackCallers.has(fn)) continue
+      rollbackCallers.add(fn)
+      const scan = (n: ts.Node) => {
+        if (ts.isCallExpression(n) && ts.isIdentifier(n.expression)) {
+          const callee = declarations.get(n.expression.text)
+          if (callee) queue.push(callee)
+        }
+        ts.forEachChild(n, scan)
+      }
+      scan(fn.body!)
+    }
     // (The join handler's LIFO eviction of a bot seat to make room is a deliberate direct delete of ANOTHER seat, not a rollback.)
     const isBotEviction = (d: ts.Node) => {
       let st: ts.Node = d
