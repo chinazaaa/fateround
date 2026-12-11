@@ -413,22 +413,36 @@ export async function awardRoomGamePoints(
 ): Promise<'done' | 'lost_lease'> {
   const id = gameId.toUpperCase()
 
-  const { data: roomGame } = await supabase
+  const { data: roomGame, error: roomGameError } = await supabase
     .from('room_games')
     .select('id, room_id, points_awarded_at')
     .eq('game_id', id)
     .maybeSingle()
 
+  // A tracked finish (it holds the bookkeeping lease) must not read a failed lookup as "nothing to award": answering
+  // `done` would let the runner clear its marker with the points never awarded. Throwing keeps the marker for the retry.
+  if (roomGameError && leaseOwner) throw new Error(`room_points: room game lookup failed: ${roomGameError.message}`)
+
   if (!roomGame || roomGame.points_awarded_at) return 'done'
 
-  const { data: game } = await supabase.from('games').select('game_type, status').eq('id', id).maybeSingle()
+  const { data: game, error: gameError } = await supabase
+    .from('games')
+    .select('game_type, status')
+    .eq('id', id)
+    .maybeSingle()
+
+  if (gameError && leaseOwner) throw new Error(`room_points: game lookup failed: ${gameError.message}`)
 
   if (!game || game.status !== 'finished') return 'done'
 
-  const [{ data: players }, { data: members }] = await Promise.all([
+  const [{ data: players, error: playersError }, { data: members, error: membersError }] = await Promise.all([
     supabase.from('players').select('id, name, room_member_id, spectator').eq('game_id', id),
     supabase.from('room_members').select('id, display_name').eq('room_id', roomGame.room_id),
   ])
+  // An unreadable roster is not an empty one: the award RPC (and the legacy path) stamp `points_awarded_at` even for an
+  // empty award, so continuing would burn the one award this finish gets. Callers already treat a throw as a failed step.
+  const rosterError = playersError ?? membersError
+  if (rosterError) throw new Error(`room_points: roster read failed: ${rosterError.message}`)
 
   const memberRows = members ?? []
   const playerToMember = new Map<string, string>()

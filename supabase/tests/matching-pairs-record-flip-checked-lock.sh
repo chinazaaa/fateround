@@ -57,7 +57,7 @@ release_gate() {
     exec 3>&-
   fi
 }
-trap 'release_gate; kill "$GATE_PID" 2>/dev/null || true; rm -rf "$GATE_DIR"; cleanup' EXIT
+trap 'release_gate; kill "$GATE_PID" 2>/dev/null || true; rm -rf "$GATE_DIR" || true; cleanup' EXIT
 
 # Poll until a query returns a row (1 = found); gives up after ~10 s.
 wait_for() {

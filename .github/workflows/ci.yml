@@ -1458,6 +1458,12 @@ jobs:
           psql "postgresql://postgres:postgres@127.0.0.1:54322/postgres" -v ON_ERROR_STOP=1 \
             -f supabase/tests/players-require-unfinished-game.sql
 
+      # uno_sessions / scrabble_sessions updated_at is bumped strictly on every update.
+      - name: Session version triggers
+        run: |
+          psql "postgresql://postgres:postgres@127.0.0.1:54322/postgres" -v ON_ERROR_STOP=1 \
+            -f supabase/tests/session-version-triggers.sql
+
   security:
     name: Security Scan
     runs-on: ubuntu-latest
