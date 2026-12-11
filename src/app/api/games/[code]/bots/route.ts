@@ -168,6 +168,11 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   if (rpcErr) {
     // The players_enforce_join_rules trigger is the authority on seats and names: a human join that
     // committed between this route's reads and the RPC's insert surfaces here, not as a 500.
+    // The host ended the room after the checks above: the players BEFORE INSERT trigger refuses the seat (`game_finished`, raised
+    // under the games row lock), so nothing was inserted or charged. A closed room is a conflict, as on /api/players.
+    if (rpcErr.message?.startsWith('game_finished')) {
+      return NextResponse.json({ error: 'This session has ended' }, { status: 409 })
+    }
     const rejection = playerJoinRejection(rpcErr)
     if (rejection === 'lobby_full') {
       return NextResponse.json({ error: 'Room is already full — remove a player first' }, { status: 400 })

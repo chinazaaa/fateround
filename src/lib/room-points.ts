@@ -157,13 +157,21 @@ export async function getCompetitiveStandings(
   supabase: SupabaseClient,
   gameId: string,
   gameType: GameType,
-  players: RoomPlayerRow[]
+  players: RoomPlayerRow[],
+  // A read that fails is not an empty result. With `strict` it throws (the award path must not stamp a fallback award built from a
+  // failed read); without it the failed read still yields `[]` (read-only callers such as trophies keep their best-effort behaviour).
+  { strict = false }: { strict?: boolean } = {}
 ): Promise<string[]> {
+  const readFailed = (...errors: Array<{ message: string } | null>) => {
+    const failed = errors.find((e) => e)
+    if (strict && failed) throw new Error(`room_points: standings read failed: ${failed.message}`)
+  }
   if (isYahtzeeGame(gameType)) {
-    const { data: rows } = await supabase
+    const { data: rows, error: rowsError } = await supabase
       .from('yahtzee_player_scores')
       .select('player_id, scores')
       .eq('game_id', gameId)
+    readFailed(rowsError)
     if (!rows?.length) return []
     return rows
       .map((row) => ({
@@ -178,10 +186,11 @@ export async function getCompetitiveStandings(
   }
 
   if (isMonopolyGame(gameType)) {
-    const [{ data: board }, { data: states }] = await Promise.all([
+    const [{ data: board, error: boardError }, { data: states, error: statesError }] = await Promise.all([
       supabase.from('monopoly_boards').select('winner_player_id').eq('game_id', gameId).maybeSingle(),
       supabase.from('monopoly_player_state').select('player_id, cash').eq('game_id', gameId),
     ])
+    readFailed(boardError, statesError)
     if (!states?.length) return board?.winner_player_id ? [board.winner_player_id] : []
     const winnerId = board?.winner_player_id ?? null
     return [...states]
@@ -196,7 +205,7 @@ export async function getCompetitiveStandings(
   }
 
   if (isWhotGame(gameType)) {
-    const [{ data: session }, { data: hands }] = await Promise.all([
+    const [{ data: session, error: sessionError }, { data: hands, error: handsError }] = await Promise.all([
       supabase
         .from('whot_sessions')
         .select('winner_player_id, turn_order, finish_order')
@@ -204,6 +213,7 @@ export async function getCompetitiveStandings(
         .maybeSingle(),
       supabase.from('whot_player_hands').select('player_id, cards').eq('game_id', gameId),
     ])
+    readFailed(sessionError, handsError)
     if (!hands?.length) return session?.winner_player_id ? [session.winner_player_id] : []
     // Same placement rule as the in-game results: first-to-empty (finish_order) ranks
     // ahead of everyone, then lowest hand total — never card count alone.
@@ -215,7 +225,7 @@ export async function getCompetitiveStandings(
   }
 
   if (isCrazyEightsGame(gameType)) {
-    const [{ data: session }, { data: hands }] = await Promise.all([
+    const [{ data: session, error: sessionError }, { data: hands, error: handsError }] = await Promise.all([
       supabase
         .from('crazy_eights_sessions')
         .select('winner_player_id, turn_order, finish_order')
@@ -223,6 +233,7 @@ export async function getCompetitiveStandings(
         .maybeSingle(),
       supabase.from('crazy_eights_player_hands').select('player_id, cards').eq('game_id', gameId),
     ])
+    readFailed(sessionError, handsError)
     if (!hands?.length) return session?.winner_player_id ? [session.winner_player_id] : []
     // Same placement rule as the in-game results: first-to-empty (finish_order) ranks ahead
     // of everyone, then lowest hand total — never card count alone.
@@ -234,7 +245,11 @@ export async function getCompetitiveStandings(
   }
 
   if (isUnoGame(gameType)) {
-    const [{ data: session }, { data: hands }, { data: gameRow }] = await Promise.all([
+    const [
+      { data: session, error: sessionError },
+      { data: hands, error: handsError },
+      { data: gameRow, error: gameRowError },
+    ] = await Promise.all([
       supabase
         .from('uno_sessions')
         .select('winner_player_id, turn_order, finish_order, left_player_ids, eliminated_player_ids')
@@ -243,6 +258,7 @@ export async function getCompetitiveStandings(
       supabase.from('uno_player_hands').select('player_id, cards').eq('game_id', gameId),
       supabase.from('games').select('uno_team_mode').eq('id', gameId).maybeSingle(),
     ])
+    readFailed(sessionError, handsError, gameRowError)
     if (!hands?.length) return session?.winner_player_id ? [session.winner_player_id] : []
     return unoPlacementOrder(
       hands as { player_id: string; cards: UnoCard[] }[],
@@ -255,10 +271,11 @@ export async function getCompetitiveStandings(
   }
 
   if (isLudoGame(gameType)) {
-    const [{ data: session }, { data: states }] = await Promise.all([
+    const [{ data: session, error: sessionError }, { data: states, error: statesError }] = await Promise.all([
       supabase.from('ludo_sessions').select('winner_player_id').eq('game_id', gameId).maybeSingle(),
       supabase.from('ludo_player_state').select('*').eq('game_id', gameId),
     ])
+    readFailed(sessionError, statesError)
     if (!states?.length) return session?.winner_player_id ? [session.winner_player_id] : []
     const playerRows = players.map((p) => ({ id: p.id, name: p.name })) as Player[]
     return buildLudoStandings(states as LudoPlayerState[], playerRows, session?.winner_player_id ?? null).map(
@@ -267,10 +284,11 @@ export async function getCompetitiveStandings(
   }
 
   if (isSnakeAndLadderGame(gameType)) {
-    const [{ data: session }, { data: states }] = await Promise.all([
+    const [{ data: session, error: sessionError }, { data: states, error: statesError }] = await Promise.all([
       supabase.from('snake_ladder_sessions').select('winner_player_id').eq('game_id', gameId).maybeSingle(),
       supabase.from('snake_ladder_player_state').select('*').eq('game_id', gameId),
     ])
+    readFailed(sessionError, statesError)
     if (!states?.length) return session?.winner_player_id ? [session.winner_player_id] : []
     const playerRows = players.map((p) => ({ id: p.id, name: p.name })) as Player[]
     return buildSnakeLadderStandings(
@@ -281,7 +299,7 @@ export async function getCompetitiveStandings(
   }
 
   if (isBingoGame(gameType)) {
-    const { data: claim } = await supabase
+    const { data: claim, error: claimError } = await supabase
       .from('bingo_claims')
       .select('player_id')
       .eq('game_id', gameId)
@@ -289,6 +307,7 @@ export async function getCompetitiveStandings(
       .order('created_at', { ascending: true })
       .limit(1)
       .maybeSingle()
+    readFailed(claimError)
     if (claim?.player_id) return [claim.player_id as string]
     return []
   }
@@ -299,12 +318,18 @@ export async function getCompetitiveStandings(
     // game ever played. That silently cost Codewords both its room-leaderboard points and, once
     // trophies shipped, every win. The losing side comes from the roles table instead, which is
     // where the full roster actually lives.
-    const { data: board } = await supabase.from('codewords_boards').select('winner').eq('game_id', gameId).maybeSingle()
+    const { data: board, error: boardError } = await supabase
+      .from('codewords_boards')
+      .select('winner')
+      .eq('game_id', gameId)
+      .maybeSingle()
+    readFailed(boardError)
     if (!board?.winner) return []
-    const { data: roles } = await supabase
+    const { data: roles, error: rolesError } = await supabase
       .from('codewords_player_roles')
       .select('player_id, team')
       .eq('game_id', gameId)
+    readFailed(rolesError)
     // Sorted by player_id so the order is deterministic. The query has no ORDER BY, and placement
     // points are assigned by index, so an unsorted list would hand the same finish different
     // points run to run — a real, if small, nondeterminism in a "team share the win" board.
@@ -317,10 +342,11 @@ export async function getCompetitiveStandings(
   }
 
   if (isTriviaGame(gameType)) {
-    const { data: answers } = await supabase
+    const { data: answers, error: answersError } = await supabase
       .from('trivia_answers')
       .select('player_id, points, response_ms, is_correct')
       .eq('game_id', gameId)
+    readFailed(answersError)
     if (!answers?.length) return []
     const playerRows = players.map((p) => ({
       id: p.id,
@@ -331,10 +357,11 @@ export async function getCompetitiveStandings(
   }
 
   if (isSudokuGame(gameType)) {
-    const { data: submissions } = await supabase
+    const { data: submissions, error: submissionsError } = await supabase
       .from('sudoku_submissions')
       .select('player_id, points_awarded, is_correct, submitted_at')
       .eq('game_id', gameId)
+    readFailed(submissionsError)
     if (!submissions?.length) return []
     const playerRows = players.map((p) => ({
       id: p.id,
@@ -345,10 +372,11 @@ export async function getCompetitiveStandings(
   }
 
   if (isWordHuntGame(gameType)) {
-    const { data: submissions } = await supabase
+    const { data: submissions, error: submissionsError } = await supabase
       .from('word_hunt_submissions')
       .select('player_id, points_awarded, submitted_at')
       .eq('game_id', gameId)
+    readFailed(submissionsError)
     if (!submissions?.length) return []
     const playerRows = players.map((p) => ({
       id: p.id,
@@ -362,10 +390,11 @@ export async function getCompetitiveStandings(
     // tallyWordGroupingScores already ranks by (points desc, groups desc, mistakes asc,
     // finish-time asc) — the same order the finished screens use, so the trophy pass and the
     // leaderboard agree on who won.
-    const { data: submissions } = await supabase
+    const { data: submissions, error: submissionsError } = await supabase
       .from('word_grouping_submissions')
       .select('player_id, group_index, difficulty, is_correct, mistakes_at_time, submitted_at')
       .eq('game_id', gameId)
+    readFailed(submissionsError)
     if (!submissions?.length) return []
     const seated = players.filter((p) => p.spectator !== true).map((p) => ({ id: p.id, name: p.name }))
     return tallyWordGroupingScores(seated, submissions).map((row) => row.id)
@@ -375,20 +404,22 @@ export async function getCompetitiveStandings(
     // Standings mirror the in-game results panel: most books, then fewest cards, then id.
     // `winner_player_id` is authoritative when populated; the standings fallback covers a
     // session that never reached finalize (e.g. host end-early on an empty room).
-    const [{ data: session }, { data: hands }] = await Promise.all([
+    const [{ data: session, error: sessionError }, { data: hands, error: handsError }] = await Promise.all([
       supabase.from('gofish_sessions').select('winner_player_id').eq('game_id', gameId).maybeSingle(),
       supabase.from('gofish_player_hands').select('player_id, cards, books').eq('game_id', gameId),
     ])
+    readFailed(sessionError, handsError)
     if (!hands?.length) return session?.winner_player_id ? [session.winner_player_id] : []
     const seated = players.filter((p) => p.spectator !== true).map((p) => ({ id: p.id, name: p.name }))
     return buildGoFishStandings(hands as unknown as GoFishPlayerHand[], seated).map((s) => s.playerId)
   }
 
   if (isWordleRoomGame(gameType)) {
-    const { data: progress } = await supabase
+    const { data: progress, error: progressError } = await supabase
       .from('wordle_room_progress')
       .select('player_id, word_index, words_solved, total_guesses, total_time_ms, finished')
       .eq('game_id', gameId)
+    readFailed(progressError)
     if (!progress?.length) return []
     const seated = players.filter((p) => p.spectator !== true).map((p) => ({ id: p.id, name: p.name }))
     return tallyWordleRoomScores(progress, seated).map((row) => row.player_id)
@@ -400,11 +431,13 @@ export async function getCompetitiveStandings(
 /**
  * Award a finished room game's points to its members.
  *
+ * The awards are applied by `award_room_game_points_fenced`, one transaction that locks the game row, stamps
+ * `points_awarded_at` together with the increments and returns early when it is already stamped, so the points are
+ * added exactly once however many requests observe the same finish.
+ *
  * `leaseOwner` is the post-finish bookkeeping lease token (`games.finish_bookkeeping.owner`). With it the write is
- * lease-fenced: the awards are applied by `award_room_game_points_fenced`, one transaction that locks the game row,
- * checks the caller still owns the lease and stamps `points_awarded_at` together with the increments. A runner that
- * stalled past its lease and woke up after another took over is therefore rejected (`'lost_lease'`) instead of
- * adding the points a second time. Without it (untracked finishes) the legacy best-effort path runs unchanged.
+ * also fenced: a runner that stalled past its lease and woke up after another took over is rejected (`'lost_lease'`).
+ * Without it (untracked finishes) only the owner check is skipped.
  */
 export async function awardRoomGamePoints(
   supabase: SupabaseClient,
@@ -425,10 +458,15 @@ export async function awardRoomGamePoints(
 
   if (!game || game.status !== 'finished') return 'done'
 
-  const [{ data: players }, { data: members }] = await Promise.all([
+  const [{ data: players, error: playersError }, { data: members, error: membersError }] = await Promise.all([
     supabase.from('players').select('id, name, room_member_id, spectator').eq('game_id', id),
     supabase.from('room_members').select('id, display_name').eq('room_id', roomGame.room_id),
   ])
+  // An unreadable roster is not an empty one: the award RPC stamps `points_awarded_at` even for an empty payload, so
+  // submitting after a failed read would burn the one award this finish gets (a concurrent request holding the real
+  // roster would then see `already_awarded`). Thrown like the RPC failure below: a tracked finish retries, others log.
+  const rosterError = playersError ?? membersError
+  if (rosterError) throw new Error(`room_points: roster read failed: ${rosterError.message}`)
 
   const memberRows = members ?? []
   const playerToMember = new Map<string, string>()
@@ -444,7 +482,9 @@ export async function awardRoomGamePoints(
 
   if (playerToMember.size > 0) {
     if (isCompetitiveRoomGame(gameType)) {
-      const standings = await getCompetitiveStandings(supabase, id, gameType, (players ?? []) as RoomPlayerRow[])
+      const standings = await getCompetitiveStandings(supabase, id, gameType, (players ?? []) as RoomPlayerRow[], {
+        strict: true,
+      })
       const rankedMembers = new Set<string>()
 
       if (standings.length > 0) {
@@ -474,33 +514,21 @@ export async function awardRoomGamePoints(
     }
   }
 
-  if (leaseOwner) {
-    const { data, error } = await supabase.rpc('award_room_game_points_fenced', {
-      p_game_id: id,
-      p_owner: leaseOwner,
-      p_awards: [...awards].map(([member_id, points]) => ({ member_id, points })),
-    })
-    // Thrown so a tracked finish counts the step as failed and retries it.
-    if (error) throw new Error(`room_points: fenced award failed: ${error.message}`)
-    return data === 'not_owner' ? 'lost_lease' : 'done'
+  // One transaction locks the room_games row, applies the increments in SQL and stamps `points_awarded_at`, so
+  // concurrent callers (two requests that both observed the same finish) award exactly once. Tracked finishes
+  // also pass their lease token; untracked ones pass null, which skips only the owner check.
+  const { data, error } = await supabase.rpc('award_room_game_points_fenced', {
+    p_game_id: id,
+    p_owner: leaseOwner ?? null,
+    // Sorted by member so every award transaction updates `room_members` in one order (two games of a room can finish with
+    // opposite standings, and opposite lock orders would deadlock). Placement points were already computed above.
+    p_awards: [...awards]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([member_id, points]) => ({ member_id, points })),
+  })
+  if (error) {
+    // Thrown so a tracked finish counts the step as failed and retries it; untracked callers treat it as best-effort.
+    throw new Error(`room_points: award failed: ${error.message}`)
   }
-
-  for (const [memberId, points] of awards) {
-    const { data: member } = await supabase
-      .from('room_members')
-      .select('room_points, games_played')
-      .eq('id', memberId)
-      .single()
-
-    await supabase
-      .from('room_members')
-      .update({
-        room_points: (member?.room_points ?? 0) + points,
-        games_played: (member?.games_played ?? 0) + 1,
-      })
-      .eq('id', memberId)
-  }
-
-  await supabase.from('room_games').update({ points_awarded_at: new Date().toISOString() }).eq('id', roomGame.id)
-  return 'done'
+  return data === 'not_owner' ? 'lost_lease' : 'done'
 }

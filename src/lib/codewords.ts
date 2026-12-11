@@ -701,14 +701,126 @@ export async function removeCodewordsPlayerRole(
   return { error: null }
 }
 
+/**
+ * Delete the seat only while the game is still open, decided in the database under a lock on the game row (see
+ * remove_player_if_game_open): a finish that landed after the caller read the status keeps the seat, and the
+ * caller answers it like any leave of a finished game. `gameFinished` is true when nothing was deleted for that reason.
+ */
+export async function removePlayerIfGameOpen(
+  supabase: SupabaseClient,
+  gameId: string,
+  playerId: string,
+  /** Joiners mode: the participant row (by name) that goes with the seat, deleted in the same transaction. */
+  participantName?: string,
+  /**
+   * The leaver is the game's host. When nobody else is eligible the DATABASE finishes the game (host_ended, bound to this
+   * session) and keeps the seat, in the same locked check that would delete it: `hostEnded` then carries the finish.
+   */
+  hostLeave?: { session: { startedAt: string | null; sessionsPlayed: number | null }; trackBookkeeping: boolean }
+): Promise<{
+  error: string | null
+  gameFinished: boolean
+  hostEnded?: { finishedAt: string }
+  /**
+   * A host leave that found the game ALREADY finished by a host-left finish of ITS OWN generation (another leave committed it; the seat
+   * stays): the finish this request only OBSERVED, never committed. Its bookkeeping is not re-run; only the repeatable, finish-bound
+   * Two Truths reveal is, so a reveal that failed for the committing request is retried by this leave of the kept seat.
+   */
+  observedFinish?: { finishedAt: string }
+  /** Refused before any write: the seat's participant cannot be told from another one of the same name. */
+  participantAmbiguous?: true
+  /** Refused before any write: the seat was renamed after the caller read its name (a definite, repeatable refusal, not a storage failure). */
+  seatRenamed?: true
+  /** An ordinary leave of a seat that is the host's NOW (a claim or a transfer committed after the caller read the game): nothing was removed; retry as a host leave. */
+  hostChanged?: true
+  /** A host leave of another generation (a Play Again installed a new one): nothing was changed, retry against the current one. */
+  sessionChanged?: true
+  /** The host handoff COMMITTED with the seat deletion (the same transaction): the caller must not settle it again. */
+  handoffSettled?: true
+  /** The game itself no longer exists (the room was deleted after the caller read the seat): nothing was deleted, and nothing is left to follow up. */
+  gameMissing?: true
+}> {
+  const { data, error } = await supabase.rpc('remove_player_if_game_open', {
+    p_game_id: gameId,
+    p_player_id: playerId,
+    ...(participantName !== undefined ? { p_participant_name: participantName } : {}),
+    ...(hostLeave
+      ? {
+          p_host_leave: true,
+          p_sessions_played: hostLeave.session.sessionsPlayed,
+          p_track_bookkeeping: hostLeave.trackBookkeeping,
+        }
+      : {}),
+  })
+  if (error) return { error: internalErrorMessage('players', error), gameFinished: false }
+  const answer = data as {
+    status?: string
+    finished_at?: string
+    result_reason?: string
+    generation_matches?: boolean
+    handoff_settled?: boolean
+  } | null
+  const status = answer?.status
+  // Two participants share the seat's name and the seat has no linked participant: nothing was deleted (the seat stays too).
+  if (status === 'participant_ambiguous') {
+    return {
+      error: PARTICIPANT_AMBIGUOUS_MESSAGE,
+      gameFinished: false,
+      participantAmbiguous: true,
+    }
+  }
+  // The seat was renamed after the caller read its name: nothing was deleted; the leave can simply be repeated.
+  if (status === 'seat_renamed') return { error: SEAT_RENAMED_MESSAGE, gameFinished: false, seatRenamed: true }
+  if (status === 'game_missing') return { error: null, gameFinished: false, gameMissing: true }
+  if (status === 'session_changed') return { error: null, gameFinished: false, sessionChanged: true }
+  if (status === 'host_changed') return { error: null, gameFinished: false, hostChanged: true }
+  // A host leave whose generation is not the one the finished game belongs to (a Play Again opened and finished another since): the
+  // finish is another session's, so nothing of it is retained or cleaned by this stale leave (it would unsubscribe the seat from the
+  // new game): the caller retries against the current one.
+  if (status === 'game_finished' && hostLeave && answer?.generation_matches === false) {
+    return { error: null, gameFinished: false, sessionChanged: true }
+  }
+  return {
+    error: null,
+    // `host_ended`: the game was finished instead of removing the host's seat, so nothing was deleted either.
+    gameFinished: status === 'game_finished' || status === 'host_ended',
+    ...(status === 'deleted' && answer?.handoff_settled === true ? { handoffSettled: true as const } : {}),
+    ...(status === 'host_ended' && answer?.finished_at ? { hostEnded: { finishedAt: answer.finished_at } } : {}),
+    ...(status === 'game_finished' &&
+    hostLeave &&
+    answer?.generation_matches === true &&
+    answer?.result_reason === 'host_ended' &&
+    answer?.finished_at
+      ? { observedFinish: { finishedAt: answer.finished_at } }
+      : {}),
+  }
+}
+
+export const SEAT_RENAMED_MESSAGE =
+  'The seat was renamed while it was being removed, so nothing was removed — try again'
+
+export const PARTICIPANT_AMBIGUOUS_MESSAGE =
+  "More than one participant has this seat's name, so the removal cannot tell which one belongs to it — the host should rename or remove the duplicate participant (or restore the seat's link), then try again"
+
 export async function removeCodewordsPlayer(
   supabase: SupabaseClient,
   gameId: string,
-  playerId: string
-): Promise<{ error: string | null }> {
-  const { error } = await supabase.from('players').delete().eq('id', playerId).eq('game_id', gameId)
-  if (error) return { error: internalErrorMessage('codewords', error) }
-  return { error: null }
+  playerId: string,
+  hostLeave?: { session: { startedAt: string | null; sessionsPlayed: number | null }; trackBookkeeping: boolean }
+): Promise<{
+  error: string | null
+  gameFinished: boolean
+  hostEnded?: { finishedAt: string }
+  observedFinish?: { finishedAt: string }
+  /** The leave was refused as stale (another generation): nothing was removed. */
+  sessionChanged?: true
+  /** The seat became the host's after the caller read the game: nothing was removed. */
+  hostChanged?: true
+  handoffSettled?: true
+  /** The game no longer exists: the seat went with it, so there is no team to reconcile. */
+  gameMissing?: true
+}> {
+  return removePlayerIfGameOpen(supabase, gameId, playerId, undefined, hostLeave)
 }
 
 export type CodewordsRemovalOutcome = {

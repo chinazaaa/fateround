@@ -237,3 +237,17 @@ export function cellTextColor(type: CodewordsCellType | null, revealed: boolean,
   if ((revealed || showKey) && type === 'assassin') return '#f4f4f5'
   return '#171717'
 }
+
+/**
+ * What a host kick tells the host when the server reports `teamRepair` (a Codewords kick whose team could not be checked: the removal
+ * stands). A waiting lobby has no board to reload (the board read only repairs an active game), so its host is asked to review the team
+ * assignments; any other status keeps the board-reload advice, and a room state that could not be read gets neutral wording. `null` when the answer carries no team-repair hint.
+ */
+export function teamRepairNotice(teamRepair: 'pending' | 'lobby' | 'unknown' | undefined): string | null {
+  if (teamRepair === 'lobby') return 'Player removed, but their team could not be checked. Review the team assignments.'
+  if (teamRepair === 'pending')
+    return 'Player removed, but their team could not be checked. Reload the board to check it.'
+  if (teamRepair === 'unknown')
+    return 'Player removed, but their team could not be checked. Check the team assignments.'
+  return null
+}

@@ -16,6 +16,26 @@ vi.mock('@/lib/push', async (importOriginal) => ({
   maybeNotifyHostPlayerJoined: async () => {},
 }))
 
+// The Codewords late-join steps the rollback tests drive (everything else of the module stays real).
+const lateJoin = vi.hoisted(() => ({
+  // set once the rollback has run: from then on the players read is the rollback's seat confirmation
+  armed: false,
+  assign: null as null | (() => Promise<{ role: string | null; error: string | null }>),
+  remove: null as null | (() => Promise<{ error: string | null; gameFinished: boolean; hostChanged?: true }>),
+}))
+vi.mock('@/lib/codewords', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('@/lib/codewords')>()
+  return {
+    ...orig,
+    assignCodewordsLateJoinOperative: (...args: Parameters<typeof orig.assignCodewordsLateJoinOperative>) =>
+      lateJoin.assign ? lateJoin.assign() : orig.assignCodewordsLateJoinOperative(...args),
+    removePlayerIfGameOpen: (...args: Parameters<typeof orig.removePlayerIfGameOpen>) => {
+      lateJoin.armed = true
+      return lateJoin.remove ? lateJoin.remove() : orig.removePlayerIfGameOpen(...args)
+    },
+  }
+})
+
 type InsertResult = { data: Record<string, unknown> | null; error: { code?: string; message: string } | null }
 
 let GAME: Record<string, unknown> = {}
@@ -23,6 +43,9 @@ let GAME: Record<string, unknown> = {}
 let FLIP_ON_INSERT: Record<string, unknown> | null = null
 // Head count the roster count queries report (the route's own seat pre-check).
 let PLAYER_COUNT = 0
+// What the late-join rollback's seat read finds (null: the seat is gone); `error` makes that read fail.
+let SEAT: Record<string, unknown> | null = { id: 'p-new' }
+let SEAT_READ_ERROR = false
 // One entry is consumed per `players` insert; the last one repeats.
 let INSERT_RESULTS: InsertResult[] = []
 const inserts: Record<string, unknown>[] = []
@@ -45,7 +68,12 @@ function makeClient() {
         delete: () => chain,
         order: () => chain,
         limit: () => chain,
-        maybeSingle: async () => ({ data: table === 'games' ? GAME : null, error: null }),
+        maybeSingle: async () =>
+          table === 'players' && lateJoin.armed
+            ? SEAT_READ_ERROR
+              ? { data: null, error: { message: 'read failed' } }
+              : { data: SEAT, error: null }
+            : { data: table === 'games' ? GAME : null, error: null },
         insert: (row: Record<string, unknown>) => {
           if (table === 'players') {
             inserts.push(row)
@@ -89,6 +117,11 @@ beforeEach(async () => {
   POST ??= (await import('./route')).POST
   inserts.length = 0
   FLIP_ON_INSERT = null
+  lateJoin.assign = null
+  lateJoin.remove = null
+  SEAT = { id: 'p-new' }
+  SEAT_READ_ERROR = false
+  lateJoin.armed = false
   PLAYER_COUNT = 0
   INSERT_RESULTS = [{ data: null, error: FULL }]
   vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -204,5 +237,51 @@ describe('POST /api/players — a join the database trigger refuses', () => {
     const res = await join({ playerName: undefined })
     expect(res.status).toBe(400)
     expect(inserts).toHaveLength(4)
+  })
+})
+
+describe('POST /api/players — a Codewords late join whose role assignment fails', () => {
+  const ok = (): InsertResult[] => [{ data: { id: 'p-new' }, error: null }]
+  beforeEach(() => {
+    game('codewords', { status: 'active', allow_late_players: true, codewords_late_join: true })
+    INSERT_RESULTS = ok()
+    lateJoin.assign = async () => ({ role: null, error: 'assign failed' })
+  })
+
+  it('the seat is removed and the join is an error while the room is still open', async () => {
+    lateJoin.remove = async () => ({ error: null, gameFinished: false })
+    const res = await join({ joinAsViewer: false })
+    expect(res.status).toBe(500)
+    await expect(res.json()).resolves.toEqual({ error: 'assign failed' })
+  })
+
+  it('a room that FINISHED meanwhile keeps the seat, so the join answers with that seat instead of an error that hides it', async () => {
+    lateJoin.remove = async () => ({ error: null, gameFinished: true })
+    const res = await join({ joinAsViewer: false })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { playerId?: string; resumeToken?: string }
+    expect(body.playerId).toBe('p-new')
+    expect(body.resumeToken).toBe('TOK')
+  })
+
+  it('a room that finished but whose seat is GONE (kicked meanwhile) answers the error, never credentials that no longer resolve', async () => {
+    lateJoin.remove = async () => ({ error: null, gameFinished: true })
+    SEAT = null
+    const res = await join({ joinAsViewer: false })
+    expect(res.status).toBe(500)
+    expect(JSON.stringify(await res.json())).not.toContain('TOK')
+  })
+
+  it('a seat read that fails is not proof the seat exists', async () => {
+    lateJoin.remove = async () => ({ error: null, gameFinished: true })
+    SEAT_READ_ERROR = true
+    expect((await join({ joinAsViewer: false })).status).toBe(500)
+  })
+
+  it('a seat the host made the host (hostChanged, not deleted) is retained: the join answers with it', async () => {
+    lateJoin.remove = async () => ({ error: null, gameFinished: false, hostChanged: true })
+    const res = await join({ joinAsViewer: false })
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { playerId?: string }).playerId).toBe('p-new')
   })
 })

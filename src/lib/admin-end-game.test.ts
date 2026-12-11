@@ -13,34 +13,66 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 
 const markGameFinished = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/game-finish', () => ({ markGameFinished }))
+const revealFinishedTtlRounds = vi.hoisted(() => vi.fn())
+vi.mock('@/lib/two-truths-advance', () => ({ revealFinishedTtlRounds }))
 
-import { adminEndGame } from './admin-end-game'
+import { adminEndGame, cleanupFinishedSession, completeHostLeftCleanup } from './admin-end-game'
 
-type Recorded = { gameUpdates: Array<Record<string, unknown>>; deletes: string[] }
+type Recorded = {
+  gameUpdates: Array<Record<string, unknown>>
+  /** Tables a session wipe deleted from. */
+  deletes: string[]
+  /** The `[column, value]` `<=` bound of each wipe that has one (created_at). */
+  deleteBounds: Array<[string, string]>
+  roundUpdates: number
+  /** `[column, value]` of each `<=` bound of the round updates (started_at). */
+  roundBounds: Array<[string, string]>
+}
 
-function mockSupabase(opts: { deleteError?: { message: string } } = {}): {
+const FINISHED_AT = '2026-01-01T00:00:00.000Z'
+
+function mockSupabase(
+  opts: { deleteError?: { message: string }; roundError?: { message: string }; gameRow?: Record<string, unknown> } = {}
+): {
   supabase: SupabaseClient
   recorded: Recorded
 } {
-  const recorded: Recorded = { gameUpdates: [], deletes: [] }
+  const recorded: Recorded = { gameUpdates: [], deletes: [], deleteBounds: [], roundUpdates: 0, roundBounds: [] }
   const supabase = {
     from: (table: string) => ({
       update: (patch: Record<string, unknown>) => {
         if (table === 'games') recorded.gameUpdates.push(patch)
+        if (table === 'rounds') recorded.roundUpdates += 1
         const chain: Record<string, unknown> = {}
         chain.eq = () => chain
         chain.is = () => chain
+        chain.lte = (col: string, v: string) => (recorded.roundBounds.push([col, v]), chain)
+        chain.or = () => chain
         // Awaitable at any point in the chain — the rounds update ends on `.eq`, the
         // result_reason update ends on `.is`.
         chain.then = (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>
-          Promise.resolve({ error: null }).then(resolve, reject)
+          Promise.resolve({ error: table === 'rounds' ? (opts.roundError ?? null) : null }).then(resolve, reject)
         return chain
       },
-      delete: () => ({
-        eq: async () => {
+      delete: () => {
+        const chain: Record<string, unknown> = {}
+        chain.eq = () => chain
+        // Codewords chat has no session column: its wipe is bound in time to the finish (`created_at <=`).
+        chain.lte = (col: string, v: string) => (recorded.deleteBounds.push([col, v]), chain)
+        chain.then = (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => {
           recorded.deletes.push(table)
-          return { error: opts.deleteError ?? null }
-        },
+          return Promise.resolve({ error: opts.deleteError ?? null }).then(resolve, reject)
+        }
+        return chain
+      },
+      // The row a lost finish / a cleanup recovery reads back.
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({
+            data: opts.gameRow ?? { status: 'finished', session_started_at: null, finished_at: FINISHED_AT },
+            error: null,
+          }),
+        }),
       }),
     }),
   } as unknown as SupabaseClient
@@ -49,6 +81,8 @@ function mockSupabase(opts: { deleteError?: { message: string } } = {}): {
 
 beforeEach(() => {
   markGameFinished.mockReset()
+  revealFinishedTtlRounds.mockReset()
+  revealFinishedTtlRounds.mockResolvedValue(true)
 })
 
 describe('adminEndGame — finish outcome propagation', () => {
@@ -195,5 +229,131 @@ describe('adminEndGame — delegating finishers carry the outcome too', () => {
     expect(result.won).toBe(false)
     expect(result.error).toBeNull()
     expect(result.cleanupError).toBeTruthy()
+  })
+})
+
+describe('adminEndGame — an unguarded end that cannot reveal says the game is still endable', () => {
+  it('names the retry because nothing was finished', async () => {
+    revealFinishedTtlRounds.mockResolvedValue(false)
+    const { supabase } = mockSupabase()
+    const result = await adminEndGame(supabase, { id: 'G', status: 'active', game_type: 'two_truths' })
+    expect(result.error).toMatch(/left endable; retry/)
+    expect(markGameFinished).not.toHaveBeenCalled()
+  })
+})
+
+describe('cleanupFinishedSession — the one session-bound cleanup', () => {
+  it("never closes rounds (the finishing statement did; a replay's first round must survive) and reveals only the finish's own rounds", async () => {
+    const { supabase, recorded } = mockSupabase()
+    expect(await cleanupFinishedSession(supabase, 'G', 'two_truths', FINISHED_AT)).toBeNull()
+    expect(recorded.roundUpdates).toBe(0)
+    expect(revealFinishedTtlRounds).toHaveBeenCalledWith(supabase, 'G', FINISHED_AT)
+  })
+
+  it.each(['trivia', 'codewords', 'anonymous_messages'])('%s: no round update either', async (gameType) => {
+    const { supabase, recorded } = mockSupabase()
+    await cleanupFinishedSession(supabase, 'G', gameType as never, FINISHED_AT)
+    expect(recorded.roundUpdates).toBe(0)
+  })
+
+  it('wipes the whole Codewords chat (no time bound: the chat carries no session column)', async () => {
+    const { supabase, recorded } = mockSupabase()
+    expect(await cleanupFinishedSession(supabase, 'G', 'codewords', FINISHED_AT)).toBeNull()
+    expect(recorded.deletes).toEqual(['codewords_messages'])
+    expect(recorded.deleteBounds).toEqual([])
+  })
+
+  it.each(['anonymous_messages', 'secret_message'])('%s: wipes the room messages and bans', async (gameType) => {
+    const { supabase, recorded } = mockSupabase()
+    expect(await cleanupFinishedSession(supabase, 'G', gameType as never, FINISHED_AT)).toBeNull()
+    expect(recorded.deletes).toEqual(['anonymous_messages', 'anonymous_room_bans'])
+    // No time bound: the ban endpoint stamps the application clock and the finish the database clock, so a cutoff would
+    // keep a ban written just before the finish. A wipe that straddles a Play Again is the accepted F1 limit.
+    expect(recorded.deleteBounds).toEqual([])
+  })
+
+  it('wipes nothing for a game type that keeps no deletable session data', async () => {
+    const { supabase, recorded } = mockSupabase()
+    await cleanupFinishedSession(supabase, 'G', 'trivia', FINISHED_AT)
+    expect(recorded.deletes).toEqual([])
+  })
+
+  it('still runs the wipe when the rounds step fails, and reports a failure in neutral words', async () => {
+    revealFinishedTtlRounds.mockResolvedValue(false)
+    const { supabase, recorded } = mockSupabase()
+    const error = await cleanupFinishedSession(supabase, 'G', 'two_truths', FINISHED_AT)
+    expect(error).toBe('Could not reveal every Two Truths round')
+    expect(error).not.toMatch(/endable/)
+    expect(recorded.roundUpdates).toBe(0)
+  })
+
+  it('reports a failed wipe', async () => {
+    const { supabase } = mockSupabase({ deleteError: { message: 'boom' } })
+    expect(await cleanupFinishedSession(supabase, 'G', 'codewords', FINISHED_AT)).toBeTruthy()
+  })
+})
+
+describe('completeHostLeftCleanup — recovery bound to the finished session', () => {
+  const FINISHED = {
+    status: 'finished',
+    game_type: 'two_truths',
+    result_reason: 'host_ended',
+    finished_at: FINISHED_AT,
+  }
+
+  it('runs the shared cleanup for the finish the locked row names (no round update, reveal fenced to its rounds)', async () => {
+    const { supabase, recorded } = mockSupabase({ gameRow: FINISHED })
+    expect(await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)).toEqual({ finished: true, error: null })
+    expect(recorded.roundUpdates).toBe(0)
+    expect(revealFinishedTtlRounds).toHaveBeenCalledTimes(1)
+    expect(revealFinishedTtlRounds).toHaveBeenCalledWith(supabase, 'G', FINISHED_AT)
+  })
+
+  it('wipes the per-feature data of the finished session too (Codewords chat)', async () => {
+    const { supabase, recorded } = mockSupabase({ gameRow: { ...FINISHED, game_type: 'codewords' } })
+    await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)
+    expect(recorded.deletes).toEqual(['codewords_messages'])
+    expect(recorded.deleteBounds).toEqual([])
+  })
+
+  it('reports a still-failing cleanup so the leave can be retried', async () => {
+    revealFinishedTtlRounds.mockResolvedValue(false)
+    const { supabase } = mockSupabase({ gameRow: FINISHED })
+    const result = await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)
+    expect(result.finished).toBe(true)
+    expect(result.error).toBeTruthy()
+  })
+
+  it.each([
+    ['a later finish of the same game (Play Again, then another host-ended finish)', '2026-01-01T00:00:05.000Z'],
+    ['a finish a hundred microseconds later', '2026-01-01T00:00:00.000100Z'],
+    ['no observed finish at all', null],
+  ])('touches nothing when the finish on the row is not the one observed: %s', async (_name, expected) => {
+    const { supabase, recorded } = mockSupabase({
+      gameRow: { ...FINISHED, game_type: 'codewords' },
+    })
+    expect(await completeHostLeftCleanup(supabase, 'G', expected)).toEqual({ finished: true, error: null })
+    expect(recorded.roundUpdates).toBe(0)
+    expect(recorded.deletes).toEqual([])
+  })
+
+  it('runs for the matching finish whatever the timestamp rendering (Z or +00:00, microseconds kept)', async () => {
+    const { supabase, recorded } = mockSupabase({
+      gameRow: { ...FINISHED, game_type: 'codewords', finished_at: '2026-01-01T00:00:00.123456+00:00' },
+    })
+    await completeHostLeftCleanup(supabase, 'G', '2026-01-01T00:00:00.123456Z')
+    expect(recorded.deletes).toEqual(['codewords_messages'])
+  })
+
+  it.each([
+    ['a live game (Play Again started a new session)', { ...FINISHED, status: 'active' }, false],
+    ['a game finished for another reason', { ...FINISHED, result_reason: 'admin_ended' }, true],
+    ['a finished game with no finished_at', { ...FINISHED, finished_at: null }, true],
+  ])('touches nothing for %s', async (_name, gameRow, finished) => {
+    const { supabase, recorded } = mockSupabase({ gameRow })
+    expect(await completeHostLeftCleanup(supabase, 'G', FINISHED_AT)).toEqual({ finished, error: null })
+    expect(recorded.roundUpdates).toBe(0)
+    expect(recorded.deletes).toEqual([])
+    expect(revealFinishedTtlRounds).not.toHaveBeenCalled()
   })
 })

@@ -206,12 +206,22 @@ async function reconcileRevealedGuesses(supabase: SupabaseClient, roundId: strin
  * no results, because both now live outside the anon-readable metadata (`ttl_round_lies` and
  * the redacted `ttl_guesses` columns).
  */
-export async function revealFinishedTtlRounds(supabase: SupabaseClient, gameId: string): Promise<boolean> {
-  const { data: rounds, error: roundsError } = await supabase
-    .from('rounds')
-    .select('id, ttl_metadata')
-    .eq('game_id', gameId)
-    .eq('status', 'finished')
+export async function revealFinishedTtlRounds(
+  supabase: SupabaseClient,
+  gameId: string,
+  /**
+   * Only reveal rounds of the session this instant (the finish's `finished_at`) ended: a round that ENDED at or before it (what a
+   * finish that closed its rounds in its own statement stamps, and an earlier administrator end's round) or STARTED at or before it
+   * (a round a concurrent administrator end closed with its application-clock `ended_at`, which can be later than the finish's; its
+   * reveal failure left the game active when the host's finish committed, so the round is still the session's to repair). Play Again
+   * reuses the game id, and a replay's rounds both start and end AFTER the finish, so neither bound reaches them. Upper bounds, not
+   * equalities: revealing is idempotent and only fills in what a finished round is missing.
+   */
+  onlyAtOrBefore?: string
+): Promise<boolean> {
+  let roundsQuery = supabase.from('rounds').select('id, ttl_metadata').eq('game_id', gameId).eq('status', 'finished')
+  if (onlyAtOrBefore) roundsQuery = roundsQuery.or(`ended_at.lte.${onlyAtOrBefore},started_at.lte.${onlyAtOrBefore}`)
+  const { data: rounds, error: roundsError } = await roundsQuery
 
   // A failed select yields no rows, which is indistinguishable from "nothing to reveal" once it
   // reaches `rounds ?? []` — the loop would not run and this would report success, letting the

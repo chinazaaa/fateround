@@ -231,3 +231,84 @@ describe('two truths reveal', () => {
     expect(res.code).not.toBe('reveal_pending')
   })
 })
+
+describe('revealFinishedTtlRounds — fenced to one finish', () => {
+  const E = '2026-12-04T09:00:00.000000+00:00' // an earlier administrator end of one round (its reveal failed)
+  const F = '2026-12-04T10:00:00.123456+00:00' // the host-left finish
+  const G = '2026-12-04T11:00:00.000000+00:00' // a replay's round (the game id is reused)
+
+  function roundsSupabase(rows: Array<Record<string, unknown>>) {
+    const updated: string[] = []
+    const lie = { lie_index: 1 }
+    const from = (table: string) => {
+      const filters: Array<(r: Record<string, unknown>) => boolean> = []
+      const api: Record<string, unknown> = {}
+      const match = () => rows.filter((r) => filters.every((f) => f(r)))
+      api.select = () => api
+      api.order = () => api
+      api.eq = (c: string, v: unknown) => (filters.push((r) => r[c] === v), api)
+      api.lte = (c: string, v: string) => (
+        filters.push((r) => r[c] != null && Date.parse(r[c] as string) <= Date.parse(v)),
+        api
+      )
+      api.or = (expr: string) => {
+        // 'col.lte.value,col.lte.value'
+        const parts = expr.split(',').map((e) => e.split('.lte.') as [string, string])
+        filters.push((r) => parts.some(([c, v]) => r[c] != null && Date.parse(r[c] as string) <= Date.parse(v)))
+        return api
+      }
+      api.maybeSingle = () => Promise.resolve({ data: table === 'ttl_round_lies' ? lie : null, error: null })
+      api.update = () => {
+        const uf: Array<(r: Record<string, unknown>) => boolean> = []
+        const u: Record<string, unknown> = {}
+        u.eq = (c: string, v: unknown) => (uf.push((r) => r[c] === v), u)
+        u.then = (resolve: (v: unknown) => void) => {
+          rows.filter((r) => uf.every((f) => f(r))).forEach((r) => updated.push(r.id as string))
+          resolve({ error: null })
+        }
+        return u
+      }
+      api.then = (resolve: (v: unknown) => void) => resolve({ data: table === 'rounds' ? match() : [], error: null })
+      return api
+    }
+    return { supabase: { from } as never, updated }
+  }
+
+  const round = (id: string, started_at: string, ended_at: string = started_at) => ({
+    id,
+    game_id: 'ABCD',
+    status: 'finished',
+    started_at,
+    ended_at,
+    ttl_metadata: { statements: ['a', 'b', 'c'], lie_index: 1, guesses: [] },
+  })
+
+  it("repairs a round a concurrent administrator end closed AFTER the finish's timestamp (started before it) and never touches a replay's round", async () => {
+    const LATE = '2026-12-04T10:00:00.500000+00:00' // administrator's application-clock end, later than F
+    const rows = [
+      { ...round('admin-closed', E, LATE), ttl_metadata: { statements: ['a', 'b', 'c'] } },
+      { ...round('replay', G), ttl_metadata: { statements: ['a', 'b', 'c'] } },
+    ]
+    const { supabase, updated } = roundsSupabase(rows)
+    await expect(revealFinishedTtlRounds(supabase, 'ABCD', F)).resolves.toBe(true)
+    expect(updated).toEqual(['admin-closed'])
+  })
+
+  it("repairs an earlier-ended round of the session (an upper bound, not an equality) and never touches a replay's round", async () => {
+    const rows = [
+      { ...round('early', E), ttl_metadata: { statements: ['a', 'b', 'c'] } },
+      { ...round('replay', G), ttl_metadata: { statements: ['a', 'b', 'c'] } },
+    ]
+    const { supabase, updated } = roundsSupabase(rows)
+    await expect(revealFinishedTtlRounds(supabase, 'ABCD', F)).resolves.toBe(true)
+    expect(updated).toEqual(['early'])
+  })
+
+  it('stays unfenced without one (the admin kill-switch closes the rounds itself)', async () => {
+    const { supabase, updated } = roundsSupabase([
+      { ...round('early', E), ttl_metadata: { statements: ['a', 'b', 'c'] } },
+    ])
+    await revealFinishedTtlRounds(supabase, 'ABCD')
+    expect(updated).toEqual(['early'])
+  })
+})
