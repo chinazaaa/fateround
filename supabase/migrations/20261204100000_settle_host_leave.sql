@@ -16,7 +16,7 @@
 --
 -- Outcomes of settle_host_leave (jsonb `status`):
 --   game_missing   the game row is gone (nothing to do)
---   seat_retained  the leaver's players row still exists (a finisher's seat is kept): NO handoff. The caller decides
+--   seat_retained  the leaver's players row still exists (a finisher's seat is kept): NO handoff (the answer carries the finish it saw). The caller decides
 --                  what a retained seat means (it clears the linkage only after a successful retained leave).
 --   finished       the game is ALREADY finished (this call never finishes a game: `finished_now` is always false here, the finish with
 --                  a retained seat is end_game_if_host_alone's), `finished_at` is the value on the row. The caller runs the session-bound cleanup and, for
@@ -125,7 +125,10 @@ begin
 
   -- The leave only counts once the seat is really gone.
   if exists (select 1 from public.players where id = p_outgoing_player_id) then
-    return jsonb_build_object('status', 'seat_retained', 'game_status', v_game.status, 'session_changed', v_changed);
+    -- finished_at (read under this lock) identifies WHICH finish the caller observed: a reopened board that finishes again keeps its
+    -- generation and host seat, so only the finish timestamp tells a delayed leave of the earlier finish from the current one.
+    return jsonb_build_object('status', 'seat_retained', 'game_status', v_game.status, 'session_changed', v_changed,
+      'finished_at', v_game.finished_at);
   end if;
 
   -- Whether the game's host linkage is still the outgoing host's (see the header). Decided once, under the lock.
@@ -265,6 +268,9 @@ begin
   -- 500 or the leave a retryable error) and nothing is half-written. Locking the rounds first would cure that but cross with a hard game
   -- deletion (games row, then the cascade to the rounds) and a lock upgrade after it would cross with any transaction that holds KEY SHARE
   -- on the games row and then updates it; closing that race needs the submits to take the games row first (the F1 fence).
+  -- (Re-reviewed and kept: the only cure left is for the flip / submit functions to take the games row before their round row, which
+  -- is a change to those functions (already-shipped migrations of other features), not to this settlement; it belongs to the F1 fence.
+  -- The aborted flip is a transient 500 on a move made in the same instant the host left alone, and no state is half-written.)
   select * into v_game from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'game_missing');

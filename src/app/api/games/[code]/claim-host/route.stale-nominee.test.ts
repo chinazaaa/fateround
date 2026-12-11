@@ -2,8 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { NextRequest } from 'next/server'
 
-// The nomination is a hint: a nominee who has since become a spectator or a bot cannot claim it. The snapshot check is only a fast
-// rejection; the swap itself is one locked database call (claim_host_transfer) that re-validates the claimant on the locked row.
+// The nomination is a hint: a nominee who has since become a spectator or a bot cannot claim it. The snapshot check only fast-rejects a bot; the swap itself is one locked database call (claim_host_transfer) that re-validates the claimant on the locked row.
 const state = vi.hoisted(() => ({
   player: { id: 'P1', spectator: false, is_bot: false, user_id: null } as Record<string, unknown>,
   rpcAnswer: { data: { status: 'claimed' }, error: null } as { data: unknown; error: unknown },
@@ -55,14 +54,21 @@ describe('POST /api/games/[code]/claim-host with a stale nomination', () => {
     expect(body.hostToken).toBe(sent)
   })
 
-  it.each([{ spectator: true }, { is_bot: true }])(
-    'a nominee who is now %j (in the snapshot) is refused early, and nothing is called',
-    async (flag) => {
-      state.player = { ...state.player, ...flag }
-      expect((await call()).status).toBe(409)
-      expect(state.rpcCalls).toHaveLength(0)
-    }
-  )
+  it('a nominee who is a bot (in the snapshot) is refused early, and nothing is called', async () => {
+    state.player = { ...state.player, is_bot: true }
+    expect((await call()).status).toBe(409)
+    expect(state.rpcCalls).toHaveLength(0)
+  })
+
+  it('a named nominee who is ALREADY spectating when the request starts still reaches the locked function (it repairs the nomination) and gets 409', async () => {
+    state.player = { ...state.player, spectator: true }
+    state.rpcAnswer = { data: { status: 'not_eligible' }, error: null }
+    const res = await call()
+    expect(res.status).toBe(409)
+    expect(JSON.stringify(await res.json())).not.toContain('hostToken')
+    expect(state.rpcCalls).toHaveLength(1)
+    expect(state.rpcCalls[0].fn).toBe('claim_host_transfer')
+  })
 
   it.each(['not_eligible', 'no_transfer', 'game_missing'])(
     'a nominee who started spectating after the snapshot (the locked row says %s) gets 409 and no host token',

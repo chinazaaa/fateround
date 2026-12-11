@@ -99,6 +99,10 @@ select pg_temp.mk('ST5', 'active');
 insert into public.players (id, game_id, name, joined_at) values (pg_temp.hostid('ST5'), 'ST5', 'Host', now());
 select pg_temp.assert_eq('5 status', pg_temp.settle('ST5')->>'status', 'seat_retained');
 select pg_temp.assert_eq('5 game status reported', pg_temp.settle('ST5')->>'game_status', 'active');
+select pg_temp.assert_eq('5 finish identity reported (none yet)', pg_temp.settle('ST5') -> 'finished_at', 'null'::jsonb);
+update public.games set status = 'finished', finished_at = '2026-01-02 03:04:05+00' where id = 'ST5';
+select pg_temp.assert_eq('5 finish identity reported', (pg_temp.settle('ST5') ->> 'finished_at')::timestamptz, '2026-01-02 03:04:05+00'::timestamptz);
+update public.games set status = 'active', finished_at = null where id = 'ST5';
 select pg_temp.assert_eq('5 no nominee', (pg_temp.g('ST5')).pending_host_player_id, null::uuid);
 
 -- 6. A valid nominee already exists (manual transfer landed): settled, nothing overwritten, linkage cleared.

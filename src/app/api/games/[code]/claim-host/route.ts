@@ -29,11 +29,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
   const gameId = auth.id
   const playerId = auth.player.id
   const isBot = (auth.player as { is_bot?: boolean }).is_bot === true
-  const isSpectator = (auth.player as { spectator?: boolean }).spectator === true
   const newHostToken = generateToken()
 
-  // Fast rejection from the snapshot above. The nomination is a HINT, re-validated under the lock where it is used (below).
-  if (isBot || isSpectator) {
+  // Fast rejection of a bot only. A spectator is deliberately NOT rejected here: a named nominee who has since started spectating
+  // must still reach claim_host_transfer, which refuses them under the lock AND replaces the dead nomination with the oldest eligible
+  // peer (otherwise nobody gets a claim button on the installed mobile banner). The nomination is a HINT, re-validated under the lock.
+  if (isBot) {
     return NextResponse.json({ error: 'No pending host transfer for you' }, { status: 409 })
   }
 

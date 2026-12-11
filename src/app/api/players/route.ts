@@ -2200,7 +2200,7 @@ type SettleOutcome = {
   status: 'game_missing' | 'seat_retained' | 'finished' | 'nominated' | 'settled'
   game_status?: string
   finished_now?: boolean
-  finished_at?: string
+  finished_at?: string | null
   result_reason?: string | null
   session_changed?: boolean
   /** Another Play Again generation (not merely a Start in the same one). */
@@ -2255,6 +2255,12 @@ async function settleHostLeave(
         h.session.sessionsPlayed === null
           ? clear.is('sessions_played', null)
           : clear.eq('sessions_played', h.session.sessionsPlayed)
+      // Bound to the finish the settlement observed under its lock: a reopened board that finished AGAIN keeps its generation and
+      // host seat, so a delayed leave of the EARLIER finish must not clear the newer board's host link (account reclaim needs it).
+      if (outcome.finished_at !== undefined) {
+        clear =
+          outcome.finished_at === null ? clear.is('finished_at', null) : clear.eq('finished_at', outcome.finished_at)
+      }
       // (No session_started_at filter: a Start in the same generation moves it, and settle_host_leave treats that as the
       // same session, keying its linkage on the generation, host user and host player only.)
       const { error } = await clear
@@ -2415,7 +2421,7 @@ async function cleanupHostEndedFinish(h: HostHandoff, finishedAt: string): Promi
  * database function, which takes the games row BEFORE the seat (the order the host-leave functions use): a bare `DELETE` holds the seat and
  * then asks for the games row (the activity trigger), which can cross with a host leave that holds the games row and is locking this seat as
  * the oldest eligible successor (PostgreSQL then aborts one of them). A failure is logged, never silent: the join already answers an error.
- * Returns true when the seat was KEPT because the game has finished meanwhile (see below).
+ * Returns true when the seat was KEPT (the game has finished meanwhile, or the host made this seat the host's) AND still exists.
  */
 async function rollbackLateJoinSeat(gameId: string, playerId: string): Promise<boolean> {
   const removal = await removePlayerIfGameOpen(getSupabaseAdmin(), gameId, playerId)
@@ -2424,7 +2430,18 @@ async function rollbackLateJoinSeat(gameId: string, playerId: string): Promise<b
   // The room finished while the join was assigning: the guarded delete never removes a seat of a finished game, so the seat STAYS (it
   // belongs to the result and Play Again keeps it). The caller then answers the join with that seat, never an error that would hide
   // the credentials of a seat that exists (a retry under the same name would fail the duplicate-name check).
-  return !removal.error && removal.gameFinished
+  if (removal.error || !(removal.gameFinished || removal.hostChanged)) return false
+  // A refusal is not proof the seat exists: a host may have kicked it between the failed assignment and this call (the database then
+  // answers game_finished for a seat that is already gone). Read it before the caller answers with its credentials; a seat that is gone
+  // (or a read that fails) is not reported as retained, so the join answers its error and never a token that no longer resolves.
+  const { data: seat, error: seatError } = await getSupabaseAdmin()
+    .from('players')
+    .select('id')
+    .eq('id', playerId)
+    .eq('game_id', gameId)
+    .maybeSingle()
+  if (seatError) console.error(`players: could not confirm the retained seat of a late join in ${gameId}`, seatError)
+  return !seatError && !!seat
 }
 
 /** Word Rush's seat delete, as on dev: no database guard (see the Word Rush note in removePlayer). */
@@ -3018,7 +3035,23 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     }
     // Another device continued the retained seat: the removal error's retry advice cannot work with this request's credential.
     if (seatRekeyed) return rekeyedLeaveResponse(false)
-    if (removal.error) return NextResponse.json({ error: removal.error }, { status: 500 })
+    if (removal.error) {
+      // A host KICK whose refusal reply was lost: the target is confirmed retained, and a finished room cannot accept the retry (it
+      // stops at the host status check). Report the target's disposition, the same 409 an acknowledged refusal gives. An open room
+      // (or a status read that fails: a finish is never claimed unproven) keeps the removal error and its retry advice.
+      if (hostToken) {
+        const { data: now, error: nowError } = await getSupabaseAdmin()
+          .from('games')
+          .select('status')
+          .eq('id', id)
+          .maybeSingle()
+        const roomFinished = !nowError && now?.status === 'finished'
+        if (roomFinished) {
+          return NextResponse.json({ error: KICK_REFUSED_BY_FINISH_MESSAGE }, { status: 409 })
+        }
+      }
+      return NextResponse.json({ error: removal.error }, { status: 500 })
+    }
     return retainedAfterRemovalResponse(!!hostToken)
   }
 

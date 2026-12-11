@@ -414,7 +414,13 @@ function settleModel(a: SettleArgs, inTxn = false) {
   const seatExisted = tables.players.some((p) => p.id === out)
   if (inTxn) inTxnSettles.push(a)
   else settleCalls.push({ args: a, seatExisted })
-  if (seatExisted) return { status: 'seat_retained', game_status: g.status, session_changed: changed }
+  if (seatExisted)
+    return {
+      status: 'seat_retained',
+      game_status: g.status,
+      session_changed: changed,
+      finished_at: g.finished_at ?? null,
+    }
   // The departed host's linkage is released unless the game was REPLAYED; a Start in the same generation is the same session.
   const replay = g.sessions_played !== a.p_sessions_played
   const clear = () => {
@@ -1072,6 +1078,32 @@ describe('DELETE /api/players: retained seats', () => {
     expect(gameUpdateLog.filter((u) => 'host_user_id' in u.patch)).toEqual([
       { patch: { host_user_id: null }, matched: 0 },
     ])
+  })
+
+  it('the retained-seat clear is bound to the FINISH it observed: a board reopened and finished again keeps its host link', async () => {
+    setup('uno', { finished_at: 'F1' })
+    keepSeat = true
+    removal.uno.onCall = () => {
+      tables.games[0].status = 'finished'
+    }
+    // After the settlement answered for finish F1 and before the clear: the board reopens and finishes again (same generation, same host seat and user).
+    afterSettleAnswer = () => {
+      tables.games[0].finished_at = 'F2'
+    }
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.games[0].host_user_id).toBe('user-host')
+  })
+
+  it('a retained leave of the SAME finish still clears the host link', async () => {
+    setup('uno', { finished_at: 'F1' })
+    keepSeat = true
+    removal.uno.onCall = () => {
+      tables.games[0].status = 'finished'
+    }
+    const res = await leave()
+    expect(res.status).toBe(200)
+    expect(tables.games[0].host_user_id).toBeNull()
   })
 
   it('a failed retained-seat clear whose seat was deleted meanwhile is the unresolved response, never advice the token cannot honour', async () => {
@@ -3551,6 +3583,34 @@ describe('DELETE /api/players: a host-token removal of the current host seat', (
       expect(body.error).toMatch(/not removed/i)
       expect(body.error).not.toMatch(/your seat was kept/i)
       expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('trivia: a host kick refused by a finish whose reply was LOST is the same 409 (a finished room cannot accept the retry)', async () => {
+    setup('trivia', { host_token: HOST_TOKEN })
+    removalRejected = 'present'
+    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await removeWithHostToken(OTHER_PID)
+      expect(res.status).toBe(409)
+      expect(((await res.json()) as { error: string }).error).toMatch(/not removed/i)
+      expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('trivia: a host kick whose reply was lost in an OPEN room keeps the removal error and its retry advice', async () => {
+    setup('trivia', { host_token: HOST_TOKEN })
+    removalRejected = 'present'
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await removeWithHostToken(OTHER_PID)
+      expect(res.status).toBe(500)
+      expect(((await res.json()) as { error: string }).error).not.toMatch(/not removed/i)
     } finally {
       log.mockRestore()
     }
