@@ -251,6 +251,36 @@ begin
                       jsonb_build_object('player_id', pg_temp.pid(432), 'rack', jsonb_build_array('C', 'D')))), 'invalid');
   perform pg_temp.assert_eq('3l nothing was written', (pg_temp.g('GS3L')).status || ',' || (pg_temp.sess('GS3L')).updated_at::text || ',' || (pg_temp.st('GS3L', 43, 2)).rack::text, 'active,' || v_v::text || ',["C"]');
 end $$;
+-- 3m. A NON-EMPTY board: every other fixture has an empty board, so a tile counter that returned zero for the board would still
+--     pass them. Here the stored board holds a real tile and a blank (cells with `letter` / `isBlank`): a rack-to-board transfer is
+--     conserved and persists both the board and the rack; dropping a board tile without a matching transfer (the count would still
+--     balance only if boards counted as zero) is `invalid` and leaves the stored state untouched.
+do $$
+declare
+  v_v timestamptz;
+  v_board jsonb := '[[{"letter":"Z","isBlank":false},{"letter":"Q","isBlank":true}],[null,null]]';
+  v_state text;
+begin
+  perform pg_temp.mk('GS3M', 44);
+  update public.scrabble_sessions set board = v_board where game_id = 'GS3M';
+  select updated_at into v_v from public.scrabble_sessions where game_id = 'GS3M';
+  v_state := (pg_temp.sess('GS3M')).board::text || '|' || (pg_temp.st('GS3M', 44, 1)).rack::text || '|' || (pg_temp.sess('GS3M')).updated_at::text;
+  -- removing a board tile (a letter, then the blank) with no rack gaining it drops a tile
+  perform pg_temp.assert_eq('3m a removed board tile is invalid', public.finish_scrabble_session('GS3M', v_v,
+    '{"board":[[{"letter":"Z","isBlank":false},null],[null,null]]}', '[]')->>'reason', 'tiles');
+  perform pg_temp.assert_eq('3m a removed blank is invalid', public.finish_scrabble_session('GS3M', v_v,
+    '{"board":[[null,{"letter":"Q","isBlank":true}],[null,null]]}', '[]')->>'status', 'invalid');
+  perform pg_temp.assert_eq('3m a cleared board is invalid', pg_temp.finish('GS3M', v_v, '{"board":[[null,null],[null,null]]}', '[]'), 'invalid');
+  perform pg_temp.assert_eq('3m invalid changed nothing', (pg_temp.sess('GS3M')).board::text || '|' || (pg_temp.st('GS3M', 44, 1)).rack::text || '|' || (pg_temp.sess('GS3M')).updated_at::text, v_state);
+  perform pg_temp.assert_eq('3m invalid left the game live', (pg_temp.g('GS3M')).status || ',' || (pg_temp.sess('GS3M')).phase, 'active,playing');
+  -- a rack-to-board transfer (A leaves the rack, lands on the board) balances and persists both
+  perform pg_temp.assert_eq('3m a rack-to-board transfer finishes', public.finish_scrabble_session('GS3M', v_v,
+    '{"board":[[{"letter":"Z","isBlank":false},{"letter":"Q","isBlank":true}],[{"letter":"A","isBlank":false},null]]}',
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(441), 'rack', jsonb_build_array('B'))))->>'status', 'finished');
+  perform pg_temp.assert_eq('3m the board persisted', (pg_temp.sess('GS3M')).board,
+    '[[{"letter":"Z","isBlank":false},{"letter":"Q","isBlank":true}],[{"letter":"A","isBlank":false},null]]'::jsonb);
+  perform pg_temp.assert_eq('3m the rack persisted', (pg_temp.st('GS3M', 44, 1)).rack, '["B"]'::jsonb);
+end $$;
 -- 4. Stale version: lost, nothing written.
 do $$
 declare
