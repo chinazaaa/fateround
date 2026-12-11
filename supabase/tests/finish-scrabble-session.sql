@@ -233,6 +233,23 @@ begin
   perform pg_temp.assert_eq('3k a tile moved into a seated rack is fine', pg_temp.finish('GS3K', v_v, '{"bag":[]}',
     jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(421), 'rack', jsonb_build_array('A', 'B', 'X')))), 'finished');
   perform pg_temp.assert_eq('3k the departed row was deleted', (select count(*) from public.scrabble_player_state where game_id = 'GS3K' and player_id = pg_temp.pid(423)), 0::bigint);
+  perform pg_temp.assert_eq('3k the bag is empty and the seated rack holds the moved tile', (pg_temp.sess('GS3K')).bag::text || ',' || (pg_temp.st('GS3K', 42, 1)).rack::text, '[],["A", "B", "X"]');
+end $$;
+-- 3l. Content-correctness: a non-array board / bag in the patch would count as zero tiles and be stored; a player named twice in the
+--     writes (a holder of ["C"] given [] then ["C","D"]: the doubled before-count hides the created tile) would be counted twice
+--     in the tile comparison. Both are `invalid` and write nothing.
+do $$
+declare
+  v_v timestamptz;
+begin
+  perform pg_temp.mk('GS3L', 43);
+  select updated_at into v_v from public.scrabble_sessions where game_id = 'GS3L';
+  perform pg_temp.assert_eq('3l a non-array board is invalid', pg_temp.finish('GS3L', v_v, '{"board":{}}', '[]'), 'invalid');
+  perform pg_temp.assert_eq('3l a non-array bag is invalid', pg_temp.finish('GS3L', v_v, '{"bag":{}}', '[]'), 'invalid');
+  perform pg_temp.assert_eq('3l a duplicated player write is invalid', pg_temp.finish('GS3L', v_v, '{}',
+    jsonb_build_array(jsonb_build_object('player_id', pg_temp.pid(432), 'rack', jsonb_build_array()),
+                      jsonb_build_object('player_id', pg_temp.pid(432), 'rack', jsonb_build_array('C', 'D')))), 'invalid');
+  perform pg_temp.assert_eq('3l nothing was written', (pg_temp.g('GS3L')).status || ',' || (pg_temp.sess('GS3L')).updated_at::text || ',' || (pg_temp.st('GS3L', 43, 2)).rack::text, 'active,' || v_v::text || ',["C"]');
 end $$;
 -- 4. Stale version: lost, nothing written.
 do $$

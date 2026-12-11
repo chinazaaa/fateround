@@ -4,6 +4,8 @@
 #
 #   DB=postgresql://postgres:postgres@127.0.0.1:54322/postgres supabase/tests/finish-scrabble-session-locks.sh
 #
+# Requires Bash 4+ (`${var^^}`) and GNU coreutils `timeout -k`; checked up front.
+#
 # Case A (double finish): session F1 runs finish_scrabble_session() and keeps its transaction open (the locks held). Session F2 runs
 # the SAME finish (the same expected version, DIFFERENT scores) and is observed WAITING on F1; once F1 commits F2 answers
 # `lost` (a stale gameplay payload on a session F1 finished; never a second `finished`), so the scores are written once and the game is
@@ -17,6 +19,9 @@
 # BLOCKED BY THE FIRST WORKER'S BACKEND (pg_blocking_pids), not merely waiting on some lock, before the gate opens. Fixtures are committed
 # (two sessions cannot share a transaction) and removed on exit.
 
+# prerequisites (checked before anything touches the database): Bash 4+ for `${var^^}`, and a `timeout` that supports -k
+[ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "FAIL: Bash 4+ is required (this is ${BASH_VERSION:-unknown})" >&2; exit 1; }
+timeout -k 1 5 true 2>/dev/null || { echo "FAIL: GNU coreutils 'timeout' with -k is required" >&2; exit 1; }
 DB="${DB:-postgresql://postgres:postgres@127.0.0.1:54322/postgres}"
 # The wrappers below bound every call with PGCONNECT_TIMEOUT / PGOPTIONS (statement and lock timeouts). A connection string that carries its
 # own `options` or `connect_timeout` would silently override them (a held fixture lock could then hang the startup cleanup), so such a
@@ -166,14 +171,18 @@ untrack() { # pid: stop tracking a reaped child
   for w in ${WORKERS[@]+"${WORKERS[@]}"}; do [ "$w" = "$1" ] || keep+=("$w"); done
   WORKERS=(${keep[@]+"${keep[@]}"})
 }
-reap() { # pid, description
+reap() { # pid, description, output file (optional)
   for _ in $(seq 1 100); do kill -0 "$1" 2>/dev/null || break; sleep 0.1; done
   kill -0 "$1" 2>/dev/null && fail "worker did not exit: $2"
   local rc=0
   wait "$1" || rc=$?
   # a reaped child's pid may be reused by an unrelated process: it must never be signalled by the exit handler
   untrack "$1"
-  [ "$rc" -eq 0 ] || fail "worker failed: $2"
+  if [ "$rc" -ne 0 ]; then
+    # show what the worker printed before the exit handler removes its output
+    [ -n "${3:-}" ] && [ -f "$3" ] && { echo "--- worker output ($2):" >&2; cat "$3" >&2; }
+    fail "worker failed: $2"
+  fi
 }
 WAIT_BUDGET="${WAIT_BUDGET:-60}" # seconds for ONE wait_for (every poll and the pauses between them)
 wait_for() { # description, sql returning t when satisfied
@@ -249,8 +258,8 @@ track $W2
 wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
 wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
-reap "$W2" "case A second"
-reap "$W1" "case A first backend"
+reap "$W2" "case A second" "$OUT"
+reap "$W1" "case A first backend" "$TMPD/first_$CASE"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "finished" ] || fail "case $CASE: the FIRST session must answer 'finished', got '$(head -n1 "$TMPD/first_$CASE")'"
 [ "$(cat "$OUT")" = "lost" ] || fail "case $CASE: expected the second session to answer 'lost', got '$(cat "$OUT")'"
 [ "$(psqlq -c "select score from public.scrabble_player_state where game_id = 'SLKA$S' and player_id = '$P1'")" = "7" ] || fail "case A: the second call rewrote the score (or the first never wrote it)"
@@ -279,8 +288,8 @@ track $W2
 wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
 wait_for "the second session answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
-reap "$W2" "case F second"
-reap "$W1" "case F first backend"
+reap "$W2" "case F second" "$OUT"
+reap "$W1" "case F first backend" "$TMPD/first_$CASE"
 [ "$(head -n1 "$TMPD/first_$CASE")" = "updated" ] || fail "case $CASE: the FIRST session must answer 'updated', got '$(head -n1 "$TMPD/first_$CASE")'"
 [ "$(cat "$OUT")" = "lost" ] || fail "case $CASE: expected the second session to answer 'lost', got '$(cat "$OUT")'"
 [ "$(psqlq -c "select (select phase from public.scrabble_sessions where game_id = 'SLKF$S') || '/' || (select status from public.games where id = 'SLKF$S') || '/' || (select score from public.scrabble_player_state where game_id = 'SLKF$S' and player_id = '$P11')")" = "playing/active/10" ] || fail "case F: the finish published over the writer that claimed the version first"
@@ -309,7 +318,7 @@ track $W2
 wait_for "the second session waits on the first" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'slk-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'slk-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
 open_gate
 wait_for "the finish answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'slk-$RUN-$CASE-second')"
-reap "$W2" "case E finish"
+reap "$W2" "case E finish" "$OUT"
 reap "$W1" "case E first backend"
 [ "$(cat "$OUT")" = "lost" ] || fail "case E: expected the finish to be 'lost' on an ended game, got '$(cat "$OUT")'"
 [ "$(psqlq -c "select score from public.scrabble_player_state where game_id = 'SLKE$S' and player_id = '$P9'")" = "10" ] || fail "case E: a finish was applied over the published result"

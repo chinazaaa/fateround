@@ -36,6 +36,10 @@
 -- under the lock, one that read the new version naming a winner outside the rotation is `invalid`/`winner`, and one that passed its
 -- checks first holds the session row the leave's session update waits for.
 --
+-- Known limit: a concurrent delete of a player recorded as the winner takes scrabble_sessions first (the FK SET NULL action) and then
+-- games (the players activity trigger), the reverse of the games -> session order above, so it can deadlock with a finish (one side is
+-- aborted by the deadlock detector, nothing is written). Fixing it needs the shared lock-order change, not this function alone.
+--
 -- Execute is revoked from public / anon / authenticated and granted to service_role only. NULL arguments raise. Additive: a new
 -- function and one helper, nothing existing is altered. Nothing in the app calls it yet.
 --
@@ -164,6 +168,11 @@ begin
     return jsonb_build_object('status', 'invalid', 'reason', 'patch_column: ' || v_bad, 'games_flipped', false);
   end if;
   v_next := jsonb_populate_record(v_session, p_session_patch);
+  -- the board and bag must stay arrays: a non-array value would count as zero tiles below and be stored as the round's state
+  if (p_session_patch ? 'board' and jsonb_typeof(v_next.board) is distinct from 'array')
+     or (p_session_patch ? 'bag' and jsonb_typeof(v_next.bag) is distinct from 'array') then
+    return jsonb_build_object('status', 'invalid', 'reason', 'board', 'games_flipped', false);
+  end if;
 
   -- Every state write must name a player with a state row in THIS game (the rows are the locked ones): a write naming a player of
   -- another game (or nobody) is `invalid`.
@@ -205,6 +214,13 @@ begin
   if exists (
        select 1 from jsonb_array_elements(p_state_writes) e
        where not ((e->>'player_id')::uuid = any (coalesce(v_session.turn_order, '{}'::uuid[])))
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
+  end if;
+  -- one write per player: a repeated id would be counted once per entry in the tile comparison below
+  if exists (
+       select 1 from jsonb_array_elements(p_state_writes) e
+       group by (e->>'player_id')::uuid having count(*) > 1
      ) then
     return jsonb_build_object('status', 'invalid', 'reason', 'state_write', 'games_flipped', false);
   end if;
