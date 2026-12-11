@@ -107,6 +107,17 @@ jobs:
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
+      - name: Wait for the database functions this image calls
+        # DB Migrate (ci.yml) runs independently of this workflow. An image that calls a function PostgREST does not
+        # serve yet answers valid game actions with 503, so this gate runs BEFORE ECR login, build, push and redeploy
+        # (the `latest` and SHA tags are what fresh/replaced instances pull). It waits (25 min, fail closed) for every
+        # listed function to be visible; if one never appears the workflow fails with no new tag published and the
+        # previous image still running. Later changes that make the app call a new function append it here as
+        # <function>:<param>,<param>... (PostgREST resolves an RPC by its parameter names).
+        run: |
+          scripts/ci/wait-for-db-functions.sh "$NEXT_PUBLIC_SUPABASE_URL" "$NEXT_PUBLIC_SUPABASE_ANON_KEY" \
+            claim_game_start:p_game_id,p_token
+
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
