@@ -1057,7 +1057,7 @@ export async function POST(req: NextRequest) {
     if (gameRow.status === 'active' && !isSpectator) {
       const { role, error: assignError } = await assignCodewordsLateJoinOperative(getSupabaseAdmin(), gameId, player.id)
       if (assignError) {
-        await getSupabaseAdmin().from('players').delete().eq('id', player.id)
+        await rollbackLateJoinSeat(gameId, player.id)
         return NextResponse.json({ error: assignError }, { status: 500 })
       }
       return jsonPlayerJoin(roomMemberId, player, gameRow as Game, role ? { codewordsRole: role } : {}, joinerUserId)
@@ -1112,7 +1112,7 @@ export async function POST(req: NextRequest) {
     if (gameRow.status === 'active' && !isSpectator) {
       const { error: assignError } = await assignDescribeItLateJoinTeam(getSupabaseAdmin(), gameId, player.id)
       if (assignError) {
-        await getSupabaseAdmin().from('players').delete().eq('id', player.id)
+        await rollbackLateJoinSeat(gameId, player.id)
         return NextResponse.json({ error: assignError }, { status: 500 })
       }
     }
@@ -1165,7 +1165,7 @@ export async function POST(req: NextRequest) {
     if (gameRow.status === 'active' && !isSpectator) {
       const { error: assignError } = await assignWordRushLateJoinTeam(getSupabaseAdmin(), gameId, player.id)
       if (assignError) {
-        await getSupabaseAdmin().from('players').delete().eq('id', player.id)
+        await rollbackLateJoinSeat(gameId, player.id)
         return NextResponse.json({ error: assignError }, { status: 500 })
       }
     }
@@ -1225,7 +1225,7 @@ export async function POST(req: NextRequest) {
     if (isQuickDrawGame(gameType) && game.status === 'active' && !joinSpectator) {
       const { error: assignError } = await registerQuickDrawLateJoinPlayer(getSupabaseAdmin(), id, player.id)
       if (assignError) {
-        await getSupabaseAdmin().from('players').delete().eq('id', player.id)
+        await rollbackLateJoinSeat(id, player.id)
         return NextResponse.json({ error: assignError }, { status: 500 })
       }
     }
@@ -1901,13 +1901,7 @@ type LeaveContext = {
   resumeToken?: string | null
   /** The removal's own error when its seat read-backs were unreadable (the answer was 'unknown'); a later successful read decides. */
   unconfirmedRemovalError?: string
-  /**
-   * A Word Rush roster change whose seat delete was rejected while every seat read-back was unreadable: restored by DELETE once a later
-   * read confirms the seat remains (never when the delete committed), and only while the session still holds that provisional roster.
-   */
-  pendingWordRushRollback?: { gameId: string; playerId: string; snapshot: WordRushRollback }
 }
-type WordRushRollback = { roster: string[]; prompt_setter_player_id: string | null }
 
 /**
  * DELETE is a removal followed by ONE database call that settles the host handoff.
@@ -1932,17 +1926,6 @@ type WordRushRollback = { roster: string[]; prompt_setter_player_id: string | nu
 export async function DELETE(req: NextRequest) {
   const ctx: LeaveContext = { handoff: null }
   const res = await removePlayer(req, ctx)
-  if (ctx.pendingWordRushRollback) {
-    const { gameId, playerId, snapshot } = ctx.pendingWordRushRollback
-    // A final read decides: only a seat that is still there (under any credential) gets its roster entry back.
-    const now = await seatPresence(gameId, playerId, ctx.resumeToken)
-    if (now === 'present' || now === 'rekeyed') {
-      await revertWordRushRosterAfterFailedPlayerDelete(getSupabaseAdmin(), gameId, {
-        ...snapshot,
-        expectedRoster: snapshot.roster.filter((rid) => rid !== playerId),
-      })
-    }
-  }
   if (!ctx.handoff) return res
   const settled = await settleHostLeave(ctx.handoff, res.status < 400)
   if (settled === 'ok') {
@@ -2161,7 +2144,8 @@ async function codewordsNoRetryResponse(
   gameId: string,
   gameType: string | null | undefined,
   endedMessage: string = CODEWORDS_ENDED_REMOVAL_MESSAGE,
-  handoff = true
+  handoff = true,
+  endedStatus = 500
 ): Promise<NextResponse | null> {
   if (!isCodewordsGame(parseGameType(gameType))) return null
   const { data, error } = await getSupabaseAdmin().from('games').select('status').eq('id', gameId).maybeSingle()
@@ -2178,7 +2162,7 @@ async function codewordsNoRetryResponse(
     )
   }
   if (codewordsAllowsPlayerChanges(data.status)) return null
-  return NextResponse.json({ error: endedMessage, ...marker }, { status: 500 })
+  return NextResponse.json({ error: endedMessage, ...marker }, { status: endedStatus })
 }
 
 /** Whether a player's seat still exists (`unknown` when it cannot be read). */
@@ -2422,6 +2406,18 @@ async function cleanupHostEndedFinish(h: HostHandoff, finishedAt: string): Promi
   const cleanup = await completeHostLeftCleanup(getSupabaseAdmin(), h.gameId, finishedAt)
   if (cleanup.error) console.error(`players: cleanup after host-left finish failed for ${h.gameId}`, cleanup.error)
   return !!cleanup.error
+}
+
+/**
+ * Undoes the seat a late join just created when its follow-up step (a role / team assignment) failed. The delete goes through the guarded
+ * database function, which takes the games row BEFORE the seat (the order the host-leave functions use): a bare `DELETE` holds the seat and
+ * then asks for the games row (the activity trigger), which can cross with a host leave that holds the games row and is locking this seat as
+ * the oldest eligible successor (PostgreSQL then aborts one of them). A failure is logged, never silent: the join already answers an error.
+ */
+async function rollbackLateJoinSeat(gameId: string, playerId: string): Promise<void> {
+  const removal = await removePlayerIfGameOpen(getSupabaseAdmin(), gameId, playerId)
+  if (removal.error)
+    console.error(`players: could not remove the seat of a failed late join in ${gameId}`, removal.error)
 }
 
 /** Word Rush's seat delete, as on dev: no database guard (see the Word Rush note in removePlayer). */
@@ -2769,11 +2765,14 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
         }
         // The seat is still there. A guarded removal refused because the round finished keeps it, and the repeat is then refused up
         // front: the answer depends on the round's current status (an open round keeps the removal error).
+        // A host KICK whose refusal reply was lost reports the target's disposition, the same 409 an acknowledged refusal gives (it is not
+        // the host's own seat that was kept), never the self-leave wording.
         const noRetry = await codewordsNoRetryResponse(
           id,
           (game as { game_type?: string }).game_type,
-          CODEWORDS_ENDED_REMOVAL_MESSAGE,
-          false
+          hostToken ? KICK_REFUSED_BY_FINISH_MESSAGE : CODEWORDS_ENDED_REMOVAL_MESSAGE,
+          false,
+          hostToken ? 409 : 500
         )
         if (noRetry) return noRetry
       }
@@ -2917,7 +2916,8 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
 
   // Word Rush keeps its own leave exactly as on dev (its durable leave is a later slice, H3a): the roster / letter-setter sync runs BEFORE
   // the seat delete, so a pending round scoring is resumed while the leaver's answers still exist, then a plain (unguarded) delete, and
-  // the roster is restored when the seat is KNOWN to remain. Accepted limits, all as on dev: the seat delete has no finished-game or
+  // the roster is restored when the seat is KNOWN to remain (a seat that stays unreadable after every read-back is NOT restored and the answer says
+  // the outcome is unconfirmed; no late compensation: it would have to be bound to the exact turn state and could still strand a round). Accepted limits, all as on dev: the seat delete has no finished-game or
   // generation guard, so a stale leave can still rewrite a replayed session's roster and a finish that lands in between can lose the seat.
   let wordRushRollback: { roster: string[]; prompt_setter_player_id: string | null } | undefined
   if (isWordRushGame(gameType)) {
@@ -2983,10 +2983,6 @@ async function removePlayer(req: NextRequest, ctx: LeaveContext) {
     }
     seat = presence === 'present' || presence === 'rekeyed' ? 'retained' : presence === 'absent' ? 'deleted' : 'unknown'
     seatRekeyed = presence === 'rekeyed'
-    // Unreadable after every attempt: keep the compensation for DELETE's final disposition read instead of dropping it.
-    if (seat === 'unknown' && wordRushRollback) {
-      ctx.pendingWordRushRollback = { gameId: id, playerId, snapshot: wordRushRollback }
-    }
   } else if (removal.gameFinished) {
     seat = 'retained'
   }

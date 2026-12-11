@@ -57,9 +57,9 @@
 --     commits first and is seen by the locking read. It can never be part of a wait cycle: it holds one lock and waits on none.
 --   * A BARE `DELETE` of a seat locks the seat first and then needs the games row (the trigger, ON DELETE SET NULL): against a
 --     transaction that holds the games row and wants that seat it is the one inversion left, and PostgreSQL aborts one of the two
---     (a transient, retryable error, never a wrong outcome). Only remove_player_if_game_open (the generic and Codewords removals)
---     deletes with the games row first; every other bare delete (the per-game engines' seat deletes, their forfeits, Rummy, Whot, UNO,
---     Ludo, Yahtzee, ...) is exposed to it. The engines' open-game seat delete stays bare in this change (see the PR description).
+--     (a transient, retryable error, never a wrong outcome). Only remove_player_if_game_open (the generic and Codewords removals, and the
+--     rollback of a seat whose late join failed to assign a role / team) deletes with the games row first; every other bare delete
+--     (the per-game engines' seat deletes, their forfeits, Rummy, Whot, UNO, Ludo, Yahtzee, ...) is exposed to it. The engines' open-game seat delete stays bare in this change (see the PR description).
 --   * A spectator PROMOTION (spectator := false) is an UPDATE of the seat like any other: it takes no games lock and is not guarded here
 --     (promotion into a room a host-leave finished is deferred, see the PR description). The same race exists in the other direction: a
 --     promotion that commits between the successor check and the finish leaves an eligible seat in a room that finishes `host_ended`.
@@ -258,13 +258,13 @@ begin
   end if;
   v_id := upper(p_game_id);
 
-  -- Lock order: the active rounds BEFORE the games row. Matching Pairs' flip (and the Two Truths guess trigger, Pick a Number's submit)
-  -- lock their round row (a shared or update lock) and then insert a row whose foreign key needs KEY SHARE on the games row; closing the rounds
-  -- below while holding the games row FOR UPDATE would cross with them (each waits for the other, PostgreSQL aborts one, the flip answers
-  -- a 500). NO KEY UPDATE conflicts with those round locks but not with the KEY SHARE a child insert takes on the round row. A submit
-  -- that follows the finish finds its round closed and gets the normal closed-round answer.
-  perform 1 from public.rounds where game_id = v_id and status = 'active' order by id for no key update;
-
+  -- Lock order: the games row FIRST (the rule of this whole migration), then the rounds it closes. ACCEPTED LIMIT (S2/F1): a round-first
+  -- submit (Matching Pairs' flip, the Two Truths guess trigger, Pick a Number's submit lock their round row and THEN insert a row whose
+  -- foreign key needs KEY SHARE on the games row) that is in flight when a host-alone leave finishes the game crosses with this finish
+  -- (it holds the games row FOR UPDATE and closes the rounds): each waits for the other, PostgreSQL aborts one (the submit answers a
+  -- 500 or the leave a retryable error) and nothing is half-written. Locking the rounds first would cure that but cross with a hard game
+  -- deletion (games row, then the cascade to the rounds) and a lock upgrade after it would cross with any transaction that holds KEY SHARE
+  -- on the games row and then updates it; closing that race needs the submits to take the games row first (the F1 fence).
   select * into v_game from public.games where id = v_id for update;
   if not found then
     return jsonb_build_object('status', 'game_missing');
@@ -530,14 +530,8 @@ begin
   if p_game_id is null or p_player_id is null or p_host_leave is null then
     raise exception 'remove_player_if_game_open: game id, player id and host-leave flag are required';
   end if;
-  if p_host_leave then
-    -- Lock order: the active rounds BEFORE the games row. Matching Pairs' flip (and the Two Truths guess trigger, Pick a Number's submit)
-    -- lock their round row (a shared or update lock) and then insert a row whose foreign key needs KEY SHARE on the games row; closing the rounds
-    -- below while holding the games row FOR UPDATE would cross with them (each waits for the other, PostgreSQL aborts one, the flip answers
-    -- a 500). NO KEY UPDATE conflicts with those round locks but not with the KEY SHARE a child insert takes on the round row. A submit
-    -- that follows the finish finds its round closed and gets the normal closed-round answer.
-    perform 1 from public.rounds where game_id = upper(p_game_id) and status = 'active' order by id for no key update;
-  end if;
+  -- (A host leave that finishes the game closes the rounds under the games row lock: the accepted flip-vs-finish limit described in
+  -- end_game_if_host_alone, S2/F1.)
   -- A host leave that may FINISH the game needs the strongest row lock: a join only takes KEY SHARE on the games row (its
   -- foreign key), which FOR NO KEY UPDATE does not conflict with, so a join could commit between the successor check
   -- below and the finish and leave an eligible player seated in a finished game. FOR UPDATE conflicts with it (and is

@@ -35,11 +35,11 @@ describe('isCompetitiveRoomGame', () => {
 })
 
 describe('awardRoomGamePoints — roster reads', () => {
-  function client(failed: 'players' | 'room_members' | null) {
+  function client(failed: 'players' | 'room_members' | 'trivia_answers' | null, gameType = 'custom') {
     const rpc = vi.fn().mockResolvedValue({ data: 'awarded', error: null })
     const rows: Record<string, unknown> = {
       room_games: { id: 'RG', room_id: 'R', points_awarded_at: null },
-      games: { game_type: 'custom', status: 'finished' },
+      games: { game_type: gameType, status: 'finished' },
     }
     const from = (table: string) => {
       const chain: Record<string, unknown> = {}
@@ -68,6 +68,18 @@ describe('awardRoomGamePoints — roster reads', () => {
 
   it('still submits when the roster read succeeds', async () => {
     const { supabase, rpc } = client(null)
+    await expect(awardRoomGamePoints(supabase, 'g1')).resolves.toBe('done')
+    expect(rpc).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not stamp a fallback award when the standings read failed (a failed read is not an empty standing)', async () => {
+    const { supabase, rpc } = client('trivia_answers', 'trivia')
+    await expect(awardRoomGamePoints(supabase, 'g1')).rejects.toThrow('standings read failed')
+    expect(rpc).not.toHaveBeenCalled()
+  })
+
+  it('keeps the fallback award for a standings read that succeeded with no rows', async () => {
+    const { supabase, rpc } = client(null, 'trivia')
     await expect(awardRoomGamePoints(supabase, 'g1')).resolves.toBe('done')
     expect(rpc).toHaveBeenCalledTimes(1)
   })

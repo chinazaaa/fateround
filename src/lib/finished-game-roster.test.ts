@@ -73,18 +73,26 @@ function unclassifiedRemovalNames(calls: ts.CallExpression[]): string[] {
 
 /**
  * Every call reachable from `roots`: the calls written in them (nested functions included) and, transitively, the calls in the body of
- * any same-file function they call by name (a function declaration or a `const x = (...) => ...`). `stop` names are reported but not
+ * any same-file function they call by name (a function declaration or a `const x = (...) => ...`, at module level or nested in another function). `stop` names are reported but not
  * entered (the one deliberate exception is not followed into). A helper that hides a removal one call down is therefore still seen.
  */
 function reachableCalls(file: ts.SourceFile, roots: ts.Node[], stop: string[] = []): ts.CallExpression[] {
-  const bodies = new Map<string, ts.Node>()
-  for (const st of file.statements) {
-    if (ts.isFunctionDeclaration(st) && st.name && st.body) bodies.set(st.name.text, st.body)
-    else if (ts.isVariableStatement(st))
-      for (const d of st.declarationList.declarations)
-        if (ts.isIdentifier(d.name) && d.initializer && ts.isFunctionLike(d.initializer))
-          bodies.set(d.name.text, d.initializer)
+  // Every function declared ANYWHERE in the file, nested ones included: a local `function leaveMahjong() {...}` declared below its call is
+  // hoisted and still runs, and a name that two scopes both declare is followed in both (conservative: a removal in either is reported).
+  const bodies = new Map<string, ts.Node[]>()
+  const addBody = (name: string, body: ts.Node) => bodies.set(name, [...(bodies.get(name) ?? []), body])
+  const index = (node: ts.Node) => {
+    if (ts.isFunctionDeclaration(node) && node.name && node.body) addBody(node.name.text, node.body)
+    else if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      ts.isFunctionLike(node.initializer)
+    )
+      addBody(node.name.text, node.initializer)
+    ts.forEachChild(node, index)
   }
+  index(file)
   const out: ts.CallExpression[] = []
   const entered = new Set<string>()
   const visit = (node: ts.Node) => {
@@ -92,10 +100,9 @@ function reachableCalls(file: ts.SourceFile, roots: ts.Node[], stop: string[] = 
       out.push(node)
       if (ts.isIdentifier(node.expression)) {
         const name = node.expression.text
-        const body = bodies.get(name)
-        if (body && !entered.has(name) && !stop.includes(name)) {
+        if (bodies.has(name) && !entered.has(name) && !stop.includes(name)) {
           entered.add(name)
-          visit(body)
+          bodies.get(name)!.forEach(visit)
         }
       }
     }
@@ -400,6 +407,36 @@ describe('removal from a finished game', () => {
     expect(deleteCalls.preGuardRemovals).toEqual([])
   })
 
+  it('a hoisted LOCAL helper declared below its call site (inside removePlayer) is followed like a module-level one', () => {
+    const calls = (src: string) => {
+      const f = ts.createSourceFile('x.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+      const fn = f.statements.find(
+        (st) => ts.isFunctionDeclaration(st) && st.name?.text === 'removePlayer'
+      ) as ts.FunctionDeclaration
+      const guard = fn.body!.statements.find(
+        (st) => ts.isIfStatement(st) && st.getText(f).includes("'finished'")
+      ) as ts.IfStatement
+      const before = fn.body!.statements.slice(0, fn.body!.statements.indexOf(guard))
+      return seatRemovalsIn(reachableCalls(f, before), f)
+    }
+    // Local helper hoisted below the guard, called above it: the removal runs before the guard.
+    expect(
+      calls(`async function removePlayer(a) {
+        if (isMahjongGame(t)) { return leaveMahjong(a) }
+        if (g.status === 'finished') { return retainedLeaveResponse(a) }
+        async function leaveMahjong(b) { await removeMahjongPlayer(b) }
+      }`)
+    ).toEqual(['removeMahjongPlayer'])
+    // Control: the same helper at module level.
+    expect(
+      calls(`async function leaveMahjong(b) { await removeMahjongPlayer(b) }
+      async function removePlayer(a) {
+        if (isMahjongGame(t)) { return leaveMahjong(a) }
+        if (g.status === 'finished') { return retainedLeaveResponse(a) }
+      }`)
+    ).toEqual(['removeMahjongPlayer'])
+  })
+
   it('the pre-guard walk sees a removal reached through a helper that the direct-call position check misses', () => {
     const f = ts.createSourceFile(
       'x.ts',
@@ -641,5 +678,15 @@ describe('removal from a finished game', () => {
     // The guard must key on 'finished' alone. Widening it to 'active' would leave abandoned
     // seats blocking turn order for the rest of the game.
     expect(deleteHandler).not.toMatch(/status === 'active'[\s\S]{0,120}?retained: true/)
+  })
+})
+
+describe('the rollback of a late join whose role / team assignment failed', () => {
+  it('removes the new seat through the guarded database function (games row first), never a bare seat delete', () => {
+    // A bare DELETE holds the seat and then asks for the games row (the activity trigger): it can cross with a host leave that holds the games row
+    // and is locking this seat as the oldest eligible successor. The join handlers' own seat rollbacks therefore go through the helper.
+    expect(ROUTE).not.toMatch(/getSupabaseAdmin\(\)\.from\('players'\)\.delete\(\)\.eq\('id', player\.id\)/)
+    expect((ROUTE.match(/await rollbackLateJoinSeat\(/g) ?? []).length).toBeGreaterThanOrEqual(4)
+    expect(ROUTE).toMatch(/async function rollbackLateJoinSeat[\s\S]{0,300}removePlayerIfGameOpen\(/)
   })
 })

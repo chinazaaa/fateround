@@ -2100,26 +2100,14 @@ describe('DELETE /api/players: a finish that lands after the status was read nev
     expect(wordRushSync.reverts).toBe(0)
   })
 
-  it('a Word Rush delete rejected while every seat read-back failed restores the roster once the final read confirms the seat remains', async () => {
+  it('a Word Rush delete rejected while every seat read-back failed restores nothing late and claims no outcome', async () => {
     setup('word_rush')
     failPlayerDelete = true
     readsFailAfterRejectedDelete = 3
     const res = await leave()
+    // No late compensation (it could not be bound to the exact turn state): the answer is the uncertainty, the roster is left to the next leave.
     expect(res.status).toBe(500)
     expect(tables.players.map((p) => p.id)).toContain(HOST_PID)
-    expect(wordRushSync.reverts).toBe(1)
-  })
-
-  it('a Word Rush delete that committed with every seat read-back failing is not restored by the final read', async () => {
-    setup('word_rush')
-    playerDeleteLosesResponse = true
-    afterPlayerDelete = () => {
-      failPlayersReadCount = 3
-    }
-    const res = await leave()
-    // The final read finds the seat gone: a confirmed departure, and the roster stays without them.
-    expect(res.status).toBe(200)
-    expect(tables.players.map((p) => p.id)).not.toContain(HOST_PID)
     expect(wordRushSync.reverts).toBe(0)
   })
 
@@ -3508,6 +3496,23 @@ describe('DELETE /api/players: a host-token removal of the current host seat', (
       expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
     }
   )
+
+  it('codewords: a host kick refused by a finish whose reply was LOST reports the target as not removed (409), not the self-leave wording', async () => {
+    setup('codewords', { host_token: HOST_TOKEN })
+    removalRejected = 'present'
+    beforeSeatDelete = () => Object.assign(tables.games[0], { status: 'finished', result_reason: 'admin_ended' })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await removeWithHostToken(OTHER_PID)
+      expect(res.status).toBe(409)
+      const body = (await res.json()) as { error: string }
+      expect(body.error).toMatch(/not removed/i)
+      expect(body.error).not.toMatch(/your seat was kept/i)
+      expect(tables.players.map((p) => p.id)).toContain(OTHER_PID)
+    } finally {
+      log.mockRestore()
+    }
+  })
 
   it.each(['codewords', 'trivia'])(
     '%s: a player leaving their own seat that loses to a finish is still a retained 200',

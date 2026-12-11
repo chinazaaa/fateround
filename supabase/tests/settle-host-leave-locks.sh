@@ -78,12 +78,11 @@
 # The nominee is a HINT: the stale nomination on the new spectator exists for a moment but is re-validated where it is used, so the
 # settlement that follows the delete replaces it with the eligible third player (asserted at the end of the case).
 #
-# Case R (lock order: the rounds BEFORE the games row, for a host-left finish): a round-first submit (Matching Pairs' flip locks its round FOR
-# SHARE and then inserts a submission whose foreign key needs KEY SHARE on the games row) is in flight when the host, who is alone, leaves.
-# The finish closes the active rounds, so it takes the round locks first (NO KEY UPDATE): it is observed WAITING on the submit, which then
-# completes (its KEY SHARE on the games row is not blocked, nothing holds the games row), and the finish commits afterwards with the round
-# closed and the submission kept. Taking the games row FOR UPDATE first (the old order) makes the two wait for each other: PostgreSQL aborts
-# one with a deadlock, and the flip answers a 500. R1 is end_game_if_host_alone, R2 is remove_player_if_game_open(p_host_leave).
+# Case D (lock order: the games row first, so a hard game DELETION and a host-left finish cannot deadlock): the deletion holds the games row and
+# has not yet cascaded to the rounds (it still holds its gate) when a host-alone leave starts. The finish must queue on the games row
+# HOLDING NO ROUND LOCK, so the deletion can take the rounds and commit; the finish then answers game_missing. Taking the rounds first
+# makes the two wait for each other: PostgreSQL aborts one with a deadlock. D1 is end_game_if_host_alone, D2 is
+# remove_player_if_game_open(p_host_leave). (The flip-vs-finish crossing this order leaves is an accepted limit, see end_game_if_host_alone.)
 #
 # Sessions are coordinated through pg_stat_activity and an advisory-lock gate, not timing. Fixtures are committed (two
 # sessions cannot share a transaction) and removed on exit. Every identifier is run-specific (worker names, fixture game
@@ -118,11 +117,11 @@ worker() { # name, then psql arguments. ALWAYS started with `&` by the caller: `
 RUN="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
 APP="shl-$RUN"
 GATE=$(( ((0x${RUN} * 131 + $$) % 2000000000) + 1 ))
-GT="SHT$RUN"; GU="SHU$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"; GV="SHV$RUN"; GX="SHX$RUN"; GM="SHM$RUN"; GN="SHN$RUN"; GH="SHH$RUN"; GR1="SR1$RUN"; GR2="SR2$RUN"
+GT="SHT$RUN"; GU="SHU$RUN"; GA="SHA$RUN"; GB="SHB$RUN"; GC="SHC$RUN"; GD="SHD$RUN"; GE="SHE$RUN"; GK="SHK$RUN"; GL="SHL$RUN"; GQ="SHQ$RUN"; GS="SHS$RUN"; GV="SHV$RUN"; GX="SHX$RUN"; GM="SHM$RUN"; GN="SHN$RUN"; GH="SHH$RUN"; GD1="SD1$RUN"; GD2="SD2$RUN"
 new_uuid() { psqlq -c "select gen_random_uuid()"; }
 HOST="$(new_uuid)"; OTHER="$(new_uuid)"; JOINER="$(new_uuid)"; GONE="$(new_uuid)"; OTHER2="$(new_uuid)"; SEATED="$(new_uuid)"; NOMINEE="$(new_uuid)"; HOSTK="$(new_uuid)"; JOINERK="$(new_uuid)"; JOINERL="$(new_uuid)"; QSEAT="$(new_uuid)"; SHOST="$(new_uuid)"; SSUCC="$(new_uuid)"; VHOST="$(new_uuid)"; VSUCC="$(new_uuid)"
 TH="$(new_uuid)"; TN="$(new_uuid)"; TZ="$(new_uuid)"; UH="$(new_uuid)"; UN="$(new_uuid)"; UZ="$(new_uuid)"; XH="$(new_uuid)"; XN="$(new_uuid)"; XZ="$(new_uuid)"
-MH="$(new_uuid)"; MN="$(new_uuid)"; MZ="$(new_uuid)"; NH="$(new_uuid)"; NN="$(new_uuid)"; NZ="$(new_uuid)"; CLAIMANT="$(new_uuid)"; RH1="$(new_uuid)"; RH2="$(new_uuid)"; RR1="$(new_uuid)"; RR2="$(new_uuid)"
+MH="$(new_uuid)"; MN="$(new_uuid)"; MZ="$(new_uuid)"; NH="$(new_uuid)"; NN="$(new_uuid)"; NZ="$(new_uuid)"; CLAIMANT="$(new_uuid)"; DH1="$(new_uuid)"; DH2="$(new_uuid)"; DR1="$(new_uuid)"; DR2="$(new_uuid)"
 # Every worker's output lives in ONE run-specific directory that cleanup removes (no temp files are left behind).
 OUT_DIR="$(mktemp -d)"
 
@@ -135,7 +134,7 @@ cleanup() {
   rm -rf "$OUT_DIR"
   psqlq -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '$APP-%' and pid <> pg_backend_pid()" >/dev/null 2>&1 || true
   # Bounded: the cleanup must return even if another session holds a conflicting lock on a fixture row (its own deadlines below replace the foreground default). On timeout the fixtures of THIS run stay behind and are named, but the script still exits with its own status.
-  psqlq -c "set lock_timeout = '10s'" -c "set statement_timeout = '30s'" -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GX', '$GM', '$GN', '$GH', '$GR1', '$GR2')" >/dev/null 2>&1 \
+  psqlq -c "set lock_timeout = '10s'" -c "set statement_timeout = '30s'" -c "delete from public.games where id in ('$GA', '$GB', '$GC', '$GD', '$GE', '$GK', '$GL', '$GQ', '$GS', '$GT', '$GU', '$GV', '$GX', '$GM', '$GN', '$GH', '$GD1', '$GD2')" >/dev/null 2>&1 \
     || echo "WARN: fixture cleanup did not complete for run $RUN (fixture game ids end in $RUN); remove them by hand" >&2
 }
 trap cleanup EXIT
@@ -638,8 +637,8 @@ open_gate
 reap "$SEATLOCK_PID" "seat lock holder (case H2)"
 [ "$(psqlq -c "select host_token from public.games where id = '$GH'")" = "tok-$RUN-h" ] || fail "case H2: a refused claim wrote the host token"
 
-# ---- Case R: a round-first submit vs a host-left finish (both finish paths) ----------------------------------------------
-round_first_submit_vs_finish() { # label, game id, host id, round id, finish SQL (returns the status)
+# ---- Case D: a hard game deletion vs a host-left finish (both finish paths) ----------------------------------------------
+game_delete_vs_finish() { # label, game id, host id, round id, finish SQL (returns the status)
   local label="$1" game="$2" host="$3" round="$4" finish_sql="$5"
   psqlq <<SQL
 insert into public.games (id, title, host_token, game_type, status) values ('$game', 'lock test $label', 'tok-$RUN-$label', 'matching_pairs', 'active');
@@ -648,28 +647,26 @@ update public.games set host_player_id = '$host' where id = '$game';
 insert into public.rounds (id, game_id, round_number, status, memory_match_metadata) values ('$round', '$game', 1, 'active', '{"gridSizePairs":4,"pairs":[],"playerBoards":[]}');
 SQL
   start_gate
-  # The flip's order: the round first, then the child insert (whose foreign key takes KEY SHARE on the games row).
-  worker "flip$label" -v ON_ERROR_STOP=1 -X -q -c "
+  # The deletion's order: the games row first, the cascade to the rounds after (here separated by the gate).
+  worker "del$label" -v ON_ERROR_STOP=1 -X -q -c "
     begin;
-    select status from public.rounds where id = '$round' for share;
+    select 1 from public.games where id = '$game' for update;
     select pg_advisory_xact_lock($GATE);
-    insert into public.memory_match_submissions (game_id, round_id, player_id, pair_index, is_match) values ('$game', '$round', '$host', 0, true);
+    delete from public.games where id = '$game';
     commit;" >/dev/null 2>&1 &
-  local flip_pid=$!
-  wait_for "the flip holds its round lock ($label)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-flip$label' and wait_event_type = 'Lock' and wait_event = 'advisory')"
-  local out="$OUT_DIR/out_r$label"
-  worker "fin$label" -v ON_ERROR_STOP=1 -X -q -t -A -c "$finish_sql" >"$out" 2>&1 &
+  local del_pid=$!
+  wait_for "the deletion holds the games row ($label)" "select exists (select 1 from pg_stat_activity where application_name = '$APP-del$label' and wait_event_type = 'Lock' and wait_event = 'advisory')"
+  local out="$OUT_DIR/out_d$label"
+  worker "find$label" -v ON_ERROR_STOP=1 -X -q -t -A -c "$finish_sql" >"$out" 2>&1 &
   local fin_pid=$!
-  wait_blocked "the host-left finish waits for the in-flight submit ($label)" "fin$label" "flip$label"
+  wait_blocked "the host-left finish waits for the deletion ($label)" "find$label" "del$label"
   open_gate
-  reap "$flip_pid" "round-first submit ($label): it must not be a deadlock victim"
+  reap "$del_pid" "game deletion ($label): it must not be a deadlock victim"
   reap "$fin_pid" "host-left finish ($label): $(cat "$out")"
-  [ "$(tr -d '[:space:]' <"$out")" = "finished" ] || [ "$(tr -d '[:space:]' <"$out")" = "host_ended" ] || fail "case R ($label): expected the finish to answer, got '$(cat "$out")'"
-  [ "$(psqlq -c "select status from public.games where id = '$game'")" = "finished" ] || fail "case R ($label): the game was not finished"
-  [ "$(psqlq -c "select status from public.rounds where id = '$round'")" = "finished" ] || fail "case R ($label): the round was not closed"
-  [ "$(psqlq -c "select count(*) from public.memory_match_submissions where round_id = '$round'")" = "1" ] || fail "case R ($label): the submit that was in flight was lost"
+  [ "$(tr -d '[:space:]' <"$out")" = "game_missing" ] || fail "case D ($label): expected game_missing after the deletion, got '$(cat "$out")'"
+  [ "$(psqlq -c "select count(*) from public.games where id = '$game'")" = "0" ] || fail "case D ($label): the game was not deleted"
 }
-round_first_submit_vs_finish R1 "$GR1" "$RH1" "$RR1" "select public.end_game_if_host_alone('$GR1', '$RH1', null, 1, false)->>'status'"
-round_first_submit_vs_finish R2 "$GR2" "$RH2" "$RR2" "select public.remove_player_if_game_open('$GR2', '$RH2', null, true, 1, false)->>'status'"
+game_delete_vs_finish D1 "$GD1" "$DH1" "$DR1" "select public.end_game_if_host_alone('$GD1', '$DH1', null, 1, false)->>'status'"
+game_delete_vs_finish D2 "$GD2" "$DH2" "$DR2" "select public.remove_player_if_game_open('$GD2', '$DH2', null, true, 1, false)->>'status'"
 
 echo "ok"
