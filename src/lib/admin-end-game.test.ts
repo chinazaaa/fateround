@@ -16,17 +16,31 @@ vi.mock('@/lib/game-finish', () => ({ markGameFinished }))
 
 import { adminEndGame } from './admin-end-game'
 
-type Recorded = { gameUpdates: Array<Record<string, unknown>>; deletes: string[] }
+type Recorded = { gameUpdates: Array<Record<string, unknown>>; deletes: string[]; roundUpdates: number }
 
-function mockSupabase(opts: { deleteError?: { message: string } } = {}): {
+function mockSupabase(
+  opts: {
+    deleteError?: { message: string }
+    gameRow?: { status: string; session_started_at: string | null } | null
+  } = {}
+): {
   supabase: SupabaseClient
   recorded: Recorded
 } {
-  const recorded: Recorded = { gameUpdates: [], deletes: [] }
+  const recorded: Recorded = { gameUpdates: [], deletes: [], roundUpdates: 0 }
   const supabase = {
     from: (table: string) => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({
+            data: opts.gameRow === undefined ? { status: 'active', session_started_at: 's' } : opts.gameRow,
+            error: null,
+          }),
+        }),
+      }),
       update: (patch: Record<string, unknown>) => {
         if (table === 'games') recorded.gameUpdates.push(patch)
+        if (table === 'rounds') recorded.roundUpdates += 1
         const chain: Record<string, unknown> = {}
         chain.eq = () => chain
         chain.is = () => chain
@@ -211,5 +225,33 @@ describe('adminEndGame — round binding', () => {
     markGameFinished.mockClear()
     await adminEndGame(supabase, { id: 'G', status: 'active', game_type: 'scrabble' }, { onlySessionStartedAt: 's' })
     expect(markGameFinished.mock.calls[0][3]).not.toHaveProperty('onlySessionStartedAt')
+  })
+
+  it('leaves the rounds alone when the round it was bound to was replayed before the rounds update', async () => {
+    // The games-row guard alone would reject A only AFTER the bulk rounds update had finished B's active question.
+    for (const gameRow of [
+      { status: 'active', session_started_at: 'B' },
+      { status: 'waiting', session_started_at: 's' },
+      null,
+    ]) {
+      const { supabase, recorded } = mockSupabase({ gameRow })
+      const result = await adminEndGame(
+        supabase,
+        { id: 'G', status: 'active', game_type: 'trivia' },
+        { onlyIfActive: true, onlySessionStartedAt: 's' }
+      )
+      expect(result).toEqual({ error: null, won: false })
+      expect(recorded.roundUpdates).toBe(0)
+      expect(markGameFinished).not.toHaveBeenCalled()
+    }
+    // the round it read still current: rounds are finished and the flip runs as before
+    markGameFinished.mockResolvedValue({ error: null, won: true })
+    const { supabase, recorded } = mockSupabase()
+    await adminEndGame(
+      supabase,
+      { id: 'G', status: 'active', game_type: 'trivia' },
+      { onlyIfActive: true, onlySessionStartedAt: 's' }
+    )
+    expect(recorded.roundUpdates).toBe(1)
   })
 })

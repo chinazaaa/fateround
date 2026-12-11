@@ -29,6 +29,11 @@ const FORBIDDEN_PATCH_KEYS = [
 // one tile symbol: a single visible character (a letter of any edition, or '?')
 const isTile = (t: unknown) => typeof t === 'string' && /^\S$/u.test(t)
 
+// PostgreSQL compares uuid VALUES (an uppercase spelling is the same id once cast); short fixture ids are plain strings
+const canon = (v: unknown): unknown => (typeof v === 'string' && UUID_RE.test(v) ? v.toLowerCase() : v)
+const sameId = (a: unknown, b: unknown) => canon(a) === canon(b)
+const hasId = (list: unknown[], id: unknown) => list.some((x) => sameId(x, id))
+
 const isInt4 = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= -2147483648 && v <= 2147483647
 
 // mirrors scrabble_last_move_ok: {player_id: string, kind: play|exchange|pass, words: string[], score: int4, tiles: [{row, col}: int4]}
@@ -58,7 +63,7 @@ const nullsRequiredColumn = (patch: Row) => REQUIRED_SESSION_COLUMNS.some((k) =>
 const winnerOutsideRotation = (session: Row, patch: Row) =>
   'winner_player_id' in patch &&
   patch.winner_player_id !== null &&
-  !((session.turn_order as unknown[] | undefined) ?? []).includes(patch.winner_player_id)
+  !hasId((session.turn_order as unknown[] | undefined) ?? [], patch.winner_player_id)
 
 const ROUND_KEYS = ['session_started_at', 'sessions_played', 'game_duration_seconds']
 // mirrors the function's p_round validation (the snake_case keys only; sessions_played / game_duration_seconds null or an int4,
@@ -191,7 +196,7 @@ export function makeScrabbleDb(init: {
 
   function applyStateWrites(writes: Row[]) {
     for (const w of writes) {
-      const st = states.find((s) => s.player_id === w.player_id)
+      const st = states.find((s) => sameId(s.player_id, w.player_id))
       if (!st) continue
       for (const k of ['score', 'rack', 'clock_ms_remaining', 'timed_out', 'stats']) if (k in w) st[k] = w[k]
     }
@@ -221,8 +226,8 @@ export function makeScrabbleDb(init: {
       if (!w || typeof w !== 'object' || typeof w.player_id !== 'string') return null
       // PostgreSQL rejects an id that is not a uuid before anything else is compared (fixture seats use short ids and are exempt)
       if (!UUID_RE.test(w.player_id) && !seatIds.has(w.player_id)) return null
-      if (seen.has(w.player_id)) return null
-      seen.add(w.player_id)
+      if (seen.has(canon(w.player_id))) return null
+      seen.add(canon(w.player_id))
       if (stateWriteMalformed(w)) return null
     }
     return writes as Row[]
@@ -230,21 +235,21 @@ export function makeScrabbleDb(init: {
 
   function validWrites(writes: unknown): Row[] | null {
     const w = wellFormedWrites(writes)
-    return w && w.every((x) => states.some((s) => s.player_id === x.player_id)) ? w : null
+    return w && w.every((x) => states.some((s) => sameId(s.player_id, x.player_id))) ? w : null
   }
 
   const rotation = () => ((session.turn_order as string[] | undefined) ?? []) as unknown[]
 
   // mirrors the function's own rule for BOTH entry points: a write names a seat of the locked rotation (a seat a half-done leave
   // dropped is no part of the round; a finish deletes its row)
-  const writesOutsideRotation = (writes: Row[]) => writes.some((w) => !rotation().includes(w.player_id))
+  const writesOutsideRotation = (writes: Row[]) => writes.some((w) => !hasId(rotation(), w.player_id))
 
   // the racks are counted over the rotation's seats only (the rows a finish keeps), on both sides of the comparison
   function tilesConserved(patch: Row, writes: Row[]): boolean {
-    const seated = states.filter((s) => rotation().includes(s.player_id))
+    const seated = states.filter((s) => hasId(rotation(), s.player_id))
     const after = { ...session, ...patch }
     const afterStates = seated.map((s) => {
-      const w = writes.find((x) => x.player_id === s.player_id)
+      const w = writes.find((x) => sameId(x.player_id, s.player_id))
       return w && 'rack' in w ? { ...s, rack: w.rack } : s
     })
     return totalTiles(session, seated) === totalTiles(after, afterStates)
@@ -253,7 +258,7 @@ export function makeScrabbleDb(init: {
   /** The completion of an interrupted departure: a leave wrote the shrunken rotation and stopped before deleting the seat's state row. */
   function deleteDepartedSeats() {
     const rotation = (session.turn_order as string[] | undefined) ?? []
-    const keep = states.filter((st) => rotation.includes(st.player_id as string))
+    const keep = states.filter((st) => hasId(rotation, st.player_id))
     states.splice(0, states.length, ...keep)
   }
 
@@ -413,9 +418,12 @@ export function makeScrabbleDb(init: {
       return { data: null, error: null }
     }
     function many(): Row {
+      // a read names its game: another game's rows are none of these
+      const ofThisGame = filters.game_id === undefined || filters.game_id === game.id
       if (op === 'select' && table === 'scrabble_player_state')
-        return { data: states.map((s) => ({ ...s })), error: null }
-      if (op === 'select' && table === 'players') return { data: players.map((p) => ({ ...p })), error: null }
+        return { data: ofThisGame ? states.map((s) => ({ ...s })) : [], error: null }
+      if (op === 'select' && table === 'players')
+        return { data: ofThisGame ? players.map((p) => ({ ...p })) : [], error: null }
       if (op !== 'select') directWrites.push(`${op} ${table}`)
       if (op === 'update' && table === 'games') {
         // a `.eq('status', ...)` compare-and-set only matches while the row still has that value

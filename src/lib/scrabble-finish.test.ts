@@ -832,6 +832,46 @@ describe('the in-memory database answers like the real functions', () => {
     expect((await finishCall(db, [], {}, 'g')).data).toMatchObject({ status: 'finished' })
   })
 
+  it('matches a write target by uuid value: an uppercase spelling is the same seat, and the same seat twice is a duplicate', async () => {
+    const [ua, ub] = ['0aaaaaaa-0000-4000-8000-00000000000a', '0bbbbbbb-0000-4000-8000-00000000000b']
+    const seated = () =>
+      makeScrabbleDb({
+        session: scrabbleSession({ turn_order: [ua, ub], bag: ['X'] }),
+        states: [
+          scrabbleState('sa', ua, 0, { rack: ['A'], score: 1 }),
+          scrabbleState('sb', ub, 1, { rack: ['B'], score: 2 }),
+        ],
+        players: [
+          { id: ua, name: 'Alice' },
+          { id: ub, name: 'Bob' },
+        ],
+      })
+    const db = seated()
+    expect((await finishCall(db, [{ player_id: ua.toUpperCase(), score: 9 }])).data).toMatchObject({
+      status: 'finished',
+    })
+    expect(db.states[0].score).toBe(9)
+    const dup = seated()
+    expect(
+      (
+        await finishCall(dup, [
+          { player_id: ua, score: 3 },
+          { player_id: ua.toUpperCase(), score: 4 },
+        ])
+      ).data
+    ).toMatchObject({ status: 'invalid', reason: 'state_write' })
+  })
+
+  it('answers a player-state read for another game with no rows, and the matching read with the racks', async () => {
+    const db = setup()
+    const read = (gameId: string) => db.supabase.from('scrabble_player_state').select('*').eq('game_id', gameId)
+    expect((await read('OTHER')).data).toEqual([])
+    expect((await read('G')).data).toHaveLength(2)
+    const players = (gameId: string) => db.supabase.from('players').select('id').eq('game_id', gameId)
+    expect((await players('OTHER')).data).toEqual([])
+    expect((await players('G')).data).toHaveLength(2)
+  })
+
   it('a malformed scalar or tile in a state write is invalid and publishes nothing', async () => {
     for (const bad of [
       { player_id: 'A', score: '9' },

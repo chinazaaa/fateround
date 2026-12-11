@@ -68,17 +68,24 @@ cq() {
 }
 
 cleanup() {
-  # stop and reap every background client this run started (they may never have reached the server)
-  for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
-  for w in ${WORKERS[@]+"${WORKERS[@]}"}; do wait "$w" 2>/dev/null || true; done
-  # a failed removal of the worker output is reported and kept in the exit status; the database cleanup below still runs
-  local rc=0
-  if [ -n "$TMPD" ] && ! rm -rf "$TMPD"; then echo "cleanup: could not remove the worker output ($TMPD)" >&2; rc=1; fi
-  # The WHOLE cleanup has ONE elapsed-time budget (CLEANUP_BUDGET seconds, plus at most the 5s kill grace of the last call): every
-  # database call below gets min(60, what is left) as its external deadline, so a database that stopped answering costs one
-  # timeout, never one per retry. A FAILED call (timeout, connection loss) ends the retries with its own error preserved; only a
-  # query that ran and showed the run's backends still present is retried.
+  # The WHOLE cleanup has ONE elapsed-time budget (CLEANUP_BUDGET seconds, plus at most the 5s kill grace of the last call), started
+  # HERE: stopping the workers and removing their output spend it too, and the database calls below get min(60, what is left) as
+  # their external deadline, so a database that stopped answering costs one timeout, never one per retry. A FAILED call (timeout,
+  # connection loss) ends the retries with its own error preserved; only a query that ran and showed the run's backends still
+  # present is retried.
   CLEANUP_DEADLINE=$((SECONDS + CLEANUP_BUDGET))
+  # stop and reap every background client this run started (they may never have reached the server). A client that ignores TERM is
+  # killed once its share of the budget (10s at most) is spent, so the shutdown never outlives the cleanup budget.
+  local w grace=$((SECONDS + (CLEANUP_BUDGET < 10 ? CLEANUP_BUDGET : 10)))
+  for w in ${WORKERS[@]+"${WORKERS[@]}"}; do kill "$w" 2>/dev/null || true; done
+  for w in ${WORKERS[@]+"${WORKERS[@]}"}; do
+    while kill -0 "$w" 2>/dev/null && [ "$SECONDS" -lt "$grace" ]; do sleep 0.1; done
+    kill -0 "$w" 2>/dev/null && kill -9 "$w" 2>/dev/null
+    wait "$w" 2>/dev/null || true
+  done
+  # a failed removal of the worker output is reported and kept in the exit status; the database cleanup below still runs
+  local rc=0 rem=$((CLEANUP_DEADLINE - SECONDS))
+  if [ -n "$TMPD" ] && ! timeout -k 1 "$((rem > 1 ? rem : 1))" rm -rf "$TMPD"; then echo "cleanup: could not remove the worker output ($TMPD)" >&2; rc=1; fi
   local gone=0 left err
   # The run's backends must be GONE (not merely signalled) before the reservation can be released: a termination that failed, or a
   # backend that is still listed after it, is RETURNED just like a failed fixture delete (the reservation then stays and the run
@@ -116,8 +123,18 @@ exit_cleanup() {
 }
 for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   cand="$(printf '%04x' $((RANDOM % 65536)))"
+  # every attempt carries its OWN owner token (the reservation's host_token), so an attempt whose answer was lost can tell its own row
+  # from another run's reservation of the same candidate
+  token="tok-slkr-$cand-$$-$RANDOM$RANDOM"
   # ON CONFLICT DO NOTHING returns no row when the candidate is already reserved by another run
-  got="$(psqlq -c "insert into public.games (id, title, host_token, game_type, status) values ('SLKR${cand^^}', 'finish lock test reservation', 'tok-slkr-$cand', 'scrabble', 'waiting') on conflict (id) do nothing returning id")" || { echo "FAIL: could not reserve a run id" >&2; exit 1; }
+  got="$(psqlq -c "insert into public.games (id, title, host_token, game_type, status) values ('SLKR${cand^^}', 'finish lock test reservation', '$token', 'scrabble', 'waiting') on conflict (id) do nothing returning id")" || {
+    # ambiguous: the INSERT may have committed before the answer was lost. Release only a row that carries THIS attempt's token (never
+    # one that merely has the same id), so the next run does not read it as another run's reservation and skip it.
+    psqlq -c "delete from public.games where id = 'SLKR${cand^^}' and host_token = '$token'" >/dev/null 2>&1 \
+      || echo "WARN: could not release a possibly committed reservation SLKR${cand^^} (owner token $token)" >&2
+    echo "FAIL: could not reserve a run id" >&2
+    exit 1
+  }
   if [ -n "$got" ]; then RUN="$cand"; break; fi
 done
 [ -n "$RUN" ] || { echo "FAIL: could not reserve a free run id" >&2; exit 1; }
@@ -147,16 +164,18 @@ reap() { # pid, description
   untrack "$1"
   [ "$rc" -eq 0 ] || fail "worker failed: $2"
 }
+WAIT_BUDGET="${WAIT_BUDGET:-60}" # seconds for ONE wait_for (every poll and the pauses between them)
 wait_for() { # description, sql returning t when satisfied
-  local out
-  for _ in $(seq 1 200); do
+  local out deadline=$((SECONDS + WAIT_BUDGET)) rem
+  while :; do
+    rem=$((deadline - SECONDS))
+    [ "$rem" -gt 0 ] || fail "timed out waiting for: $1"
     # a FAILED query (the database went away, a timeout) stops the wait with its own message: only a query that ran and
-    # answered "not yet" is retried
-    out="$(psqlq -c "$2")" || fail "the database query failed while waiting for: $1"
+    # answered "not yet" is retried. Each poll is capped by what is left of the wait, so a slow database cannot stretch it.
+    out="$(PSQLQ_TIMEOUT=$((rem < 60 ? rem : 60)) psqlq -c "$2")" || fail "the database query failed while waiting for: $1"
     [ "$out" = "t" ] && return 0
     sleep 0.1
   done
-  fail "timed out waiting for: $1"
 }
 start_gate() {
   PGAPPNAME=slk-$RUN-gate psqlw -c "select pg_advisory_lock($GATE); select pg_sleep(120)" >/dev/null 2>&1 &

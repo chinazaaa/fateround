@@ -64,6 +64,22 @@ export async function adminEndGame(
   const gameId = game.id
   const now = new Date().toISOString()
 
+  // A caller that bound the flip to the round it read must not touch THAT round's neighbours either: the rounds update below
+  // is not covered by the games-row guard, so a request that resumed after a replay started a new session would finish the new
+  // round's active question first and only then lose the flip. Re-read the round and stop before writing anything when it moved.
+  // (The check and the update are separate statements, so a replay landing between them is an accepted limit: it needs a
+  // Play Again plus a new round inside that gap, and the flip guard below still leaves the new game row untouched.)
+  if (onlyIfActive && onlySessionStartedAt !== undefined) {
+    const { data: current, error: currentError } = await supabase
+      .from('games')
+      .select('status, session_started_at')
+      .eq('id', gameId)
+      .maybeSingle()
+    if (currentError) return { error: internalErrorMessage('admin-end-game', currentError), won: false }
+    if (!current || current.status !== 'active' || (current.session_started_at ?? null) !== onlySessionStartedAt)
+      return { error: null, won: false }
+  }
+
   const { error: roundError } = await supabase
     .from('rounds')
     .update({ status: 'finished', ended_at: now })
