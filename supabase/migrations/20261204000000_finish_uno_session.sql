@@ -143,6 +143,7 @@ declare
   v_total bigint;
   v_flipped boolean;
   v_recipient_held boolean;
+  v_refs_held integer;
 begin
   if p_game_id is null or p_expected_updated_at is null or p_session_patch is null or p_hand_writes is null then
     raise exception 'finish_uno_session: game id, expected version, session patch and hand writes are required';
@@ -252,6 +253,17 @@ begin
   if p_session_patch ? 'direction'
      and (jsonb_populate_record(v_session, p_session_patch)).direction not in (1, -1) then
     return jsonb_build_object('status', 'invalid', 'reason', 'direction', 'games_flipped', false);
+  end if;
+
+  -- The spectator list is checked for SHAPE here too (a one-dimensional list without a NULL or a repeated id), before the repair
+  -- below can publish anything, so a payload a live session rejects as `invalid/spectators` cannot publish a repair either. It reads
+  -- no table: the membership check stays on the path that writes the flags, so a repair never depends on old player rows.
+  if p_spectator_ids is not null and (
+       array_ndims(p_spectator_ids) > 1
+       or exists (select 1 from unnest(p_spectator_ids) sid where sid is null)
+       or (select count(distinct sid) from unnest(p_spectator_ids) sid) <> cardinality(p_spectator_ids)
+     ) then
+    return jsonb_build_object('status', 'invalid', 'reason', 'spectators', 'games_flipped', false);
   end if;
 
   -- Every hand write is checked for SHAPE here, before the repair below can publish anything: an object, a non-null uuid-shaped
@@ -431,6 +443,32 @@ begin
   if p_session_patch ? 'left_player_ids'
      and (jsonb_populate_record(v_session, p_session_patch)).left_player_ids is distinct from v_session.left_player_ids then
     return jsonb_build_object('status', 'invalid', 'reason', 'departures_changed', 'games_flipped', false);
+  end if;
+
+  -- The player rows the patch publishes (winner_player_id, uno_pending_player, wd4_player_id) are key-share locked here, SKIP LOCKED,
+  -- instead of by the foreign-key check of the update below. A leave's `delete from players` holds that row's lock and then waits for the
+  -- GAMES row in the activity trigger, while this transaction already holds the games row (order games -> session -> hands): letting the
+  -- foreign key wait on the deleting leave would close a cycle (the lock manager aborts one of the two, and an aborted leave keeps the
+  -- hand delete it had already committed). A row that is locked by such a delete (or gone) answers `lost` (reason `player_leaving`)
+  -- before anything is written, so this transaction releases the games row and the leave completes. The key-share lock is the one the
+  -- foreign key would take anyway, taken after every hand lock above, so no new lock order is introduced. The caller ranks again.
+  select count(*) into v_refs_held from (
+    select 1 from public.players p
+     where p.game_id = v_id
+       and p.id in (
+         select ref from unnest(array[
+           case when p_session_patch ? 'winner_player_id' then (jsonb_populate_record(v_session, p_session_patch)).winner_player_id end,
+           case when p_session_patch ? 'uno_pending_player' then (jsonb_populate_record(v_session, p_session_patch)).uno_pending_player end,
+           case when p_session_patch ? 'wd4_player_id' then (jsonb_populate_record(v_session, p_session_patch)).wd4_player_id end
+         ]) as t(ref) where ref is not null)
+     for key share skip locked
+  ) held;
+  if v_refs_held <> (select count(distinct ref) from unnest(array[
+       case when p_session_patch ? 'winner_player_id' then (jsonb_populate_record(v_session, p_session_patch)).winner_player_id end,
+       case when p_session_patch ? 'uno_pending_player' then (jsonb_populate_record(v_session, p_session_patch)).uno_pending_player end,
+       case when p_session_patch ? 'wd4_player_id' then (jsonb_populate_record(v_session, p_session_patch)).wd4_player_id end
+     ]) as t(ref) where ref is not null) then
+    return jsonb_build_object('status', 'lost', 'reason', 'player_leaving', 'games_flipped', false);
   end if;
 
   -- ---- apply, atomically ----

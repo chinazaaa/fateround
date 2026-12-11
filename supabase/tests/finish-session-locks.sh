@@ -32,6 +32,11 @@
 # Case L (a scoring-on finish whose series recipient's hand is being deleted): the finish takes the recipient's hand row lock, waits for a
 # leave's uncommitted delete and, once it commits, answers `lost` (reason `award_recipient`): the award is never applied to a vanished seat.
 #
+# Case M (a finish naming the winner whose player row a leave is deleting): the finish holds the games row, the leave's DELETE holds the
+# winner's player row and waits for the games row (activity trigger). The finish must not wait for the player row (a lock cycle: the lock
+# manager would abort one of the two, and an aborted leave keeps its earlier hand delete): it answers `lost` (reason `player_leaving`)
+# and the leave completes.
+#
 # Sessions are coordinated through pg_stat_activity and an advisory-lock gate, not timing. The second worker is observed
 # BLOCKED BY THE FIRST WORKER'S BACKEND (pg_blocking_pids), not merely waiting on some lock, before the gate opens. Fixtures are committed
 # (two sessions cannot share a transaction) and removed on exit.
@@ -157,7 +162,7 @@ cleanup_fixtures() {
       raise exception 'the namespace reservation is no longer held';
     end if;
     perform pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name like 'fin-$RUN-%' and pid <> pg_backend_pid();
-    delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S', 'FINLI$S', 'FINLJ$S', 'FINLK$S', 'FINLL$S');
+    delete from public.games where id in ('FINLU$S', 'FINLB$S', 'FINLC$S', 'FINLD$S', 'FINLE$S', 'FINLF$S', 'FINLG$S', 'FINLH$S', 'FINLI$S', 'FINLJ$S', 'FINLK$S', 'FINLL$S', 'FINLM$S');
   end \$cleanup\$" >/dev/null 2>&1 || {
     echo "cleanup: the run's sessions and fixtures (FINL*$S) were left alone or could not be removed (reservation lost, mutex busy, a locked fixture row or a database error)" >&2
     return 1
@@ -301,6 +306,8 @@ P30=00000000-0000-0000-$RUN-00000000f030
 P31=00000000-0000-0000-$RUN-00000000f031
 P32=00000000-0000-0000-$RUN-00000000f032
 P33=00000000-0000-0000-$RUN-00000000f033
+P34=00000000-0000-0000-$RUN-00000000f034
+P35=00000000-0000-0000-$RUN-00000000f035
 
 # ---- Self-check: the claim mutex ------------------------------------------------------------------------------
 # A claim (the statement every run uses to reserve its RUN) must be refused while the claim mutex of that RUN is held: this is what keeps
@@ -779,7 +786,9 @@ W1=$!
 track $W1
 wait_for "the leave holds the recipient's hand row" "$(gate_waiter "fin-$RUN-$CASE-first")"
 OUT_L="$TMPD/out_L"
-PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "select public.finish_uno_session('FINLL$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[]'::jsonb, '{\"winner_id\":\"$P33\",\"points\":50}'::jsonb)->>'status'" >"$OUT_L" 2>&1 &
+# ONE finish call: status and reason are read from the SAME result (`lost/round` would mean a different stale-round answer, which the
+# expiry route handles differently from a stale ranking)
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "with r as materialized (select public.finish_uno_session('FINLL$S', '$VER', '{\"status_message\":\"done\"}'::jsonb, '[]'::jsonb, '{\"winner_id\":\"$P33\",\"points\":50}'::jsonb) as j) select (j->>'status') || '/' || coalesce(j->>'reason', '') from r" >"$OUT_L" 2>&1 &
 W_L=$!
 track $W_L
 wait_for "the finish waits on the recipient's hand row" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
@@ -787,7 +796,46 @@ open_gate
 wait_for "the finish answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
 reap "$W_L" "case L"
 reap "$W1" "case L first backend"
-[ "$(cat "$OUT_L")" = "lost" ] || fail "case L: expected the award to a seat whose hand was deleted to be 'lost', got '$(cat "$OUT_L")'"
+[ "$(cat "$OUT_L")" = "lost/award_recipient" ] || fail "case L: expected the award to a seat whose hand was deleted to be 'lost' (reason award_recipient), got '$(cat "$OUT_L")'"
 [ "$(psqlq -c "select (select status from public.games where id = 'FINLL$S') || '/' || (select phase from public.uno_sessions where game_id = 'FINLL$S') || '/' || (select uno_series_scores = '{}'::jsonb from public.games where id = 'FINLL$S')")" = "active/playing/true" ] || fail "case L: the finish published a result or an award although the recipient's hand was gone"
+
+# ---- Case M: a finish naming a winner whose player row a leave is deleting ----------------------------------------
+CASE=M
+ns_held || fail "the run namespace reservation was lost before case ${CASE}"
+# T (first) only LOCKS the games row (it writes nothing) so that the finish F (second) queues on the games row FIRST and the leave D
+# (third) queues behind it. D is a raw writer, so it runs behind the namespace fence; T takes no fence (the fence's mutex would block D's).
+# When T commits, F gets the games row, and D already holds the winner's player row (it deletes it first, then waits in the activity trigger
+# for the games row). F must answer `lost`/`player_leaving` instead of waiting for D's row, and D must complete.
+fixture <<SQL
+insert into public.games (id, title, host_token, game_type, status, uno_series_scoring, uno_series_target)
+  values ('FINLM$S', 'lock test M', 'tok-finlm$S', 'uno', 'waiting', false, 1000);
+insert into public.players (id, game_id, name) values ('$P34', 'FINLM$S', 'A'), ('$P35', 'FINLM$S', 'B');
+update public.games set status = 'active' where id = 'FINLM$S';
+insert into public.uno_sessions (game_id, turn_order, phase) values ('FINLM$S', array['$P34'::uuid, '$P35'::uuid], 'playing');
+insert into public.uno_player_hands (game_id, player_id, cards, player_order) values ('FINLM$S', '$P34', '[{"id":"a"}]', 0), ('FINLM$S', '$P35', '[{"id":"x"}]', 1);
+SQL
+VER=$(psqlq -c "select updated_at from public.uno_sessions where game_id = 'FINLM$S'")
+ns_held || fail "the run namespace reservation was lost before case ${CASE} started its workers"
+start_gate
+PGAPPNAME=fin-$RUN-$CASE-first psqlw -v ON_ERROR_STOP=1 -c "begin; select 1 from public.games where id = 'FINLM$S' for update; select pg_advisory_xact_lock($GATE); commit;" >/dev/null 2>&1 &
+W1=$!
+track $W1
+wait_for "the lock holder holds the games row" "$(gate_waiter "fin-$RUN-$CASE-first")"
+OUT_M="$TMPD/out_M"
+PGAPPNAME=fin-$RUN-$CASE-second psqlw -v ON_ERROR_STOP=1 -t -A -c "with r as materialized (select public.finish_uno_session('FINLM$S', '$VER', '{\"status_message\":\"done\",\"winner_player_id\":\"$P35\"}'::jsonb, '[]'::jsonb) as j) select (j->>'status') || '/' || coalesce(j->>'reason', '') from r" >"$OUT_M" 2>&1 &
+W_M=$!
+track $W_M
+wait_for "the finish waits on the games row" "select exists (select 1 from pg_stat_activity w where w.datname = current_database() and w.application_name = 'fin-$RUN-$CASE-second' and (select f.pid from pg_stat_activity f where f.datname = current_database() and f.application_name = 'fin-$RUN-$CASE-first' limit 1) = any (pg_blocking_pids(w.pid)))"
+PGAPPNAME=fin-$RUN-$CASE-third psqlw -v ON_ERROR_STOP=1 -c "begin; $(ns_fence_sql) delete from public.players where id = '$P35' and game_id = 'FINLM$S'; commit;" >/dev/null 2>&1 &
+W_D=$!
+track $W_D
+wait_for "the leave holds the winner's player row and waits for the games row" "select exists (select 1 from pg_stat_activity d where d.datname = current_database() and d.application_name = 'fin-$RUN-$CASE-third' and d.wait_event_type = 'Lock' and pg_blocking_pids(d.pid) && array(select p.pid from pg_stat_activity p where p.datname = current_database() and p.application_name in ('fin-$RUN-$CASE-first', 'fin-$RUN-$CASE-second')))"
+open_gate
+wait_for "the finish answered" "select not exists (select 1 from pg_stat_activity where datname = current_database() and application_name = 'fin-$RUN-$CASE-second')"
+reap "$W_M" "case M"
+reap "$W1" "case M first backend"
+reap "$W_D" "case M leave"
+[ "$(cat "$OUT_M")" = "lost/player_leaving" ] || fail "case M: expected the finish naming a leaving winner to be 'lost' (reason player_leaving), got '$(cat "$OUT_M")'"
+[ "$(psqlq -c "select (select status from public.games where id = 'FINLM$S') || '/' || (select phase from public.uno_sessions where game_id = 'FINLM$S') || '/' || (select count(*) from public.players where id = '$P35') || '/' || (select count(*) from public.uno_player_hands where player_id = '$P35')")" = "active/playing/0/0" ] || fail "case M: the finish published a result, or the leave did not complete"
 
 echo "finish-session-locks: ok"

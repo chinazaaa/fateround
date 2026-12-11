@@ -3744,13 +3744,26 @@ async function expireUnoTurn(
   let last: UnoExpiryAttempt = { skipped: true }
   // the overdue turn the previous attempt asked to be retried for: the retry must not act on a different turn
   let expectTurn: UnoObservedTurn | undefined
+  // The round (games.session_started_at) the FIRST attempt loaded: a later attempt that finds another round (Play Again + Start
+  // while a claim was lost) answers a conflict instead of acting on that round's turn or deadline with its own version.
+  let expectRound: { startedAt: string | null } | undefined
   for (let attempt = 0; attempt < UNO_EXPIRY_MAX_ATTEMPTS; attempt++) {
-    last = await expireUnoTurnOnce(supabase, gameId, expectTurn, attempt > 0, (turn) => {
-      // The FIRST overdue turn any attempt observes is the identity for every later attempt, however that attempt ends (an idle
-      // answer for a not-yet-due replacement included): a later attempt that finds a REPLACEMENT turn overdue is a conflict,
-      // never an expiry of the turn nobody observed. A version-only change keeps the same identity and is still retried.
-      expectTurn ??= turn
-    })
+    last = await expireUnoTurnOnce(
+      supabase,
+      gameId,
+      expectTurn,
+      attempt > 0,
+      expectRound,
+      (startedAt) => {
+        expectRound ??= { startedAt }
+      },
+      (turn) => {
+        // The FIRST overdue turn any attempt observes is the identity for every later attempt, however that attempt ends (an idle
+        // answer for a not-yet-due replacement included): a later attempt that finds a REPLACEMENT turn overdue is a conflict,
+        // never an expiry of the turn nobody observed. A version-only change keeps the same identity and is still retried.
+        expectTurn ??= turn
+      }
+    )
     if (last.retry && last.turn) expectTurn = last.turn
     if (last.retry) {
       last = { skipped: true }
@@ -3807,6 +3820,10 @@ async function expireUnoTurnOnce(
   expectTurn?: UnoObservedTurn,
   /** a retry: an earlier attempt of this request already observed a round, so a session that is gone now was reset under it */
   observedRound = false,
+  /** the round the request's first attempt loaded: a different one now is a lost claim (conflict), never an expiry of the new round */
+  expectRound?: { startedAt: string | null },
+  /** called with the round (games.session_started_at) this attempt loaded, once its session exists */
+  onRound?: (startedAt: string | null) => void,
   /** called with the overdue turn this attempt observed, before it acts on it */
   onObservedTurn?: (turn: UnoObservedTurn) => void
 ): Promise<UnoExpiryAttempt> {
@@ -3824,6 +3841,8 @@ async function expireUnoTurnOnce(
   // Play Again cleared the session between this request's attempts: a lost claim (a conflict, as the rechecks answer it), not a
   // refusal. An initial request with no session keeps 'Session not found'; a failed read above stays an error.
   if (!session) return observedRound ? { skipped: true } : { error: 'Session not found' }
+  onRound?.(sessionStartedAt)
+  if (expectRound && expectRound.startedAt !== sessionStartedAt) return { skipped: true }
   if (session.phase === 'finished') return { skipped: true, idle: true }
 
   // The expiry's own outcome decides the answer: a committed finish is success, a lost claim is a conflict and a failed

@@ -283,4 +283,12 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
   return NextResponse.json({ success: true })
 }
 
-export const POST = withGameNotification('game_ended', handlePost)
+// A UNO host request can save round A's snapshot after a terminal leave already published A's finish, so Play Again and Start
+// may open round B before this response returns. The push is evaluated when it runs: "Game over" is dropped unless the room is
+// still finished. The snapshot and the 200 are unaffected.
+async function stillFinished(code: string): Promise<boolean> {
+  const { data } = await getSupabaseAdmin().from('games').select('status').eq('id', code).maybeSingle()
+  return data?.status === 'finished'
+}
+
+export const POST = withGameNotification('game_ended', handlePost, stillFinished)

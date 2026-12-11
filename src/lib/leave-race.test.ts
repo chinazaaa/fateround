@@ -1925,6 +1925,29 @@ describe('review round fixes: the game timer answers with the expiry outcome', (
     expect(t.uno_sessions[0].phase).toBe('finished')
   })
 
+  it("a retry never acts on the NEXT round: a rematch started after the claim was lost answers a conflict, not B's overdue first turn", async () => {
+    const t = timedTurn()
+    let reads = 0
+    const db = makeDb(t, {
+      afterSessionRead: (table) => {
+        if (table !== 'uno_sessions') return
+        // 1: the first load. A standalone call then moves the version (a plain lost claim: same round), so the finish is lost.
+        if (++reads === 1) t.uno_sessions[0].updated_at = '2026-01-01T00:00:07.000Z'
+        // 2: the phase reread after the lost claim. Play Again + Start open round B (new start, not yet expired), whose first turn is already due.
+        if (reads === 2) {
+          t.games[0].session_started_at = new Date().toISOString()
+          t.uno_sessions[0].updated_at = '2026-01-01T00:00:08.000Z'
+          t.uno_sessions[0].turn_deadline_at = '2020-06-01T00:00:00.000Z'
+        }
+      },
+    })
+    const rec = recordWrites(db)
+    expect(await processUnoExpireTurn(db.supabase, 'G')).toEqual({ skipped: true, conflict: true })
+    expect(rec.mutations).toEqual([])
+    expect(rec.rpcs.filter((r) => r.name === 'apply_uno_move')).toEqual([])
+    expect(t.uno_sessions[0].phase).toBe('playing')
+  })
+
   it('a game finished by someone else in the meantime is idle (the round is over), not a conflict', async () => {
     const t = timedTurn()
     const db = makeDb(t, {

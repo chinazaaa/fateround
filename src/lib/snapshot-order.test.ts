@@ -16,8 +16,25 @@ describe('orderSnapshots', () => {
     const rows = [row(1, 'a'), row(2, 'b'), row(2, 'c'), row(3, 'd', '2026-01-01T00:00:00Z')]
     expect(orderSnapshots(rows)).toEqual(rows)
   })
-  it('keeps insertion order when a tied row has no start marker', () => {
-    const rows = [row(2, 'x', '2026-01-01T00:10:00Z'), row(2, 'y', null)]
-    expect(orderSnapshots(rows)).toEqual(rows)
+  it('sorts an unmarked tied row before marked ones, keeping unmarked rows in ordinal order', () => {
+    const marked = row(2, 'x', '2026-01-01T00:10:00Z')
+    const legacy = row(2, 'y', null)
+    expect(orderSnapshots([marked, legacy])).toEqual([legacy, marked])
+    const legacy2 = row(2, 'z')
+    expect(orderSnapshots([legacy, marked, legacy2])).toEqual([legacy, legacy2, marked])
+  })
+  it('is order-independent for [late, unmarked, early] (the comparator is a total order)', () => {
+    const late = row(2, 'late', '2026-01-01T00:10:00Z')
+    const none = row(2, 'none')
+    const early = row(2, 'early', '2026-01-01T00:05:00Z')
+    const perms = [
+      [late, none, early],
+      [late, early, none],
+      [none, late, early],
+      [none, early, late],
+      [early, late, none],
+      [early, none, late],
+    ]
+    for (const p of perms) expect(orderSnapshots(p)).toEqual([none, early, late])
   })
 })

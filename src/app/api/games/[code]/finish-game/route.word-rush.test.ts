@@ -37,6 +37,8 @@ let votes: unknown[] = [{ id: 'v1' }]
 // winner ids as resolved per call (the last entry repeats), and the players table name rows
 let winnerReads: (string[] | null)[] = [null]
 let winnerCalls = 0
+let roomStatusAtPush = 'finished'
+const notifyGameEvent = vi.fn(async () => {})
 const supabase = makeSupabaseStub({
   games: ({ op, payload, selects }) => {
     if (op === 'update') {
@@ -44,6 +46,8 @@ const supabase = makeSupabaseStub({
       return { data: null, error: null }
     }
     // the generation check that follows a UNO winner read is its own select (it must not consume the lost-CAS reread)
+    // the push's staleness re-check (run when the notification runs, after the response)
+    if (selects[0] === 'status') return { data: { status: roomStatusAtPush }, error: null }
     if (selects[0] === 'session_started_at, sessions_played') return { data: afterWinnerRead ?? game, error: null }
     gameSelects += 1
     return { data: gameSelects > 1 && reread ? reread : game, error: null }
@@ -71,7 +75,9 @@ const supabase = makeSupabaseStub({
 })
 vi.mock('@/lib/supabase-admin', () => ({ getSupabaseAdmin: () => supabase }))
 vi.mock('@/lib/supabase-anon', () => ({ getSupabaseAnon: () => supabase }))
-vi.mock('@/lib/push', () => ({ notifyGameEvent: async () => {} }))
+vi.mock('@/lib/push', () => ({
+  notifyGameEvent: (...a: unknown[]) => (notifyGameEvent as (...x: unknown[]) => unknown)(...a),
+}))
 vi.mock('@/lib/word-rush-server', () => ({ finishWordRushGameEarly: async () => ({}) }))
 
 const markGameFinished = vi.fn()
@@ -97,6 +103,8 @@ beforeEach(() => {
   votes = [{ id: 'v1' }]
   winnerReads = [null]
   winnerCalls = 0
+  roomStatusAtPush = 'finished'
+  notifyGameEvent.mockClear()
   markGameFinished.mockReset()
   markGameFinished.mockResolvedValue({ error: null, won: true })
 })
@@ -108,6 +116,21 @@ describe('POST /api/games/[code]/finish-game — Word Rush bookkeeping', () => {
     const res = await post()
     expect(res.status).toBe(200)
     expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: true })
+  })
+
+  it('sends "Game over" while the room is still finished', async () => {
+    const res = await post()
+    await Promise.all(deferred)
+    expect(res.status).toBe(200)
+    expect(notifyGameEvent).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the 200 but drops "Game over" when a rematch already left the finished state', async () => {
+    roomStatusAtPush = 'active'
+    const res = await post()
+    await Promise.all(deferred)
+    expect(res.status).toBe(200)
+    expect(notifyGameEvent).not.toHaveBeenCalled()
   })
 
   it('does not track the bookkeeping of any other game type', async () => {

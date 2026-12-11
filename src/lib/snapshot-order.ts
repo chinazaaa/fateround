@@ -9,7 +9,7 @@ function startedAt(row: SnapshotRow): number | null {
 /**
  * Orders a game's snapshots by `session_number`; rows that tie on it (two UNO rounds can reuse the replay counter after a
  * delayed Play Again) are ordered by the recorded round start (`snapshot_data.unoStartedAt`) when both carry one. Legacy
- * rows without the marker keep their ordinal (stable) order.
+ * rows without the marker sort before marked ones (they predate the marker) and keep their ordinal (stable) order.
  */
 export function orderSnapshots<T extends SnapshotRow>(rows: T[]): T[] {
   return rows
@@ -19,6 +19,10 @@ export function orderSnapshots<T extends SnapshotRow>(rows: T[]): T[] {
       if (n !== 0) return n
       const sa = startedAt(a.row)
       const sb = startedAt(b.row)
+      // Total order: an unmarked (legacy) row predates every marked one, unmarked rows keep ordinal order, marked rows sort by
+      // start. (Comparing only when BOTH carry a marker is not transitive: late < unmarked < early < late.)
+      if (sa === null && sb !== null) return -1
+      if (sa !== null && sb === null) return 1
       if (sa !== null && sb !== null && sa !== sb) return sa - sb
       return a.i - b.i
     })

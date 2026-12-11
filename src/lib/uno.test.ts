@@ -870,6 +870,9 @@ function makeSupabase(tables: Record<string, Row[]>): SupabaseClient {
         JSON.stringify(mvPatch.left_player_ids ?? []) !== JSON.stringify(sess.left_player_ids ?? [])
       )
         return invalid('departures_changed')
+      // the column only holds 1 or -1: the RESULTING direction (a supplied one, else the stored one) is judged before any write
+      const mvDirection = 'direction' in mvPatch ? mvPatch.direction : sess.direction
+      if (mvDirection !== 1 && mvDirection !== -1) return invalid('direction')
       const mvOrder = (mvPatch.turn_order ?? sess.turn_order) as string[]
       const mvSeat = mvOrder[Number(mvPatch.current_turn_index ?? sess.current_turn_index)]
       const mvSeatWrite = mvWrites.find((w) => w.player_id === mvSeat && 'cards' in w)
@@ -1478,6 +1481,7 @@ describe('in-memory apply_uno_move: rejections leave the session version and han
       game_id: 'G',
       turn_order: ['A', 'B', 'C'],
       current_turn_index: 0,
+      direction: 1,
       phase: 'playing',
       eliminated_player_ids: [],
       left_player_ids: [],
@@ -1515,6 +1519,25 @@ describe('in-memory apply_uno_move: rejections leave the session version and han
     const w = world()
     const r = await w.move({ status_message: 'x' }, [{ player_id: 'A', stats: { n: 1 } }])
     expect(r.data).toEqual({ status: 'applied' })
+    // the exempt write actually persists: the stats land on the row, whose cards are untouched
+    expect(w.hands[0]).toMatchObject({ player_id: 'A', stats: { n: 1 }, cards: [{ id: 'A1' }] })
+  })
+
+  it('a direction other than 1 or -1 is refused before any write, a valid or omitted one is not', async () => {
+    const w = world()
+    const bad = await w.move({ direction: 0, current_turn_index: 1 }, [{ player_id: 'B', cards: [{ id: 'B2' }] }])
+    expect(bad.data).toEqual({ status: 'invalid', reason: 'direction' })
+    untouched(w)
+    expect((await w.move({ direction: -1 })).data).toEqual({ status: 'applied' })
+    expect(w.sess.direction).toBe(-1)
+    // omitted keeps the stored (valid) direction
+    const kept = world()
+    expect((await kept.move({ status_message: 'y' })).data).toEqual({ status: 'applied' })
+    expect(kept.sess.direction).toBe(1)
+    // a stored direction that is not 1/-1 is refused when the patch omits it
+    const broken = world()
+    broken.sess.direction = 0
+    expect((await broken.move({ status_message: 'z' })).data).toEqual({ status: 'invalid', reason: 'direction' })
   })
 
   it('a cards write to a missing hand is refused before the board patch applies', async () => {
@@ -1538,5 +1561,6 @@ describe('in-memory apply_uno_move: rejections leave the session version and han
     w.sess.left_player_ids = ['C']
     const r = await w.move({ status_message: 'x' }, [{ player_id: 'C', stats: { n: 1 } }])
     expect(r.data).toEqual({ status: 'applied' })
+    expect(w.hands[2]).toMatchObject({ player_id: 'C', stats: { n: 1 }, cards: [{ id: 'C1' }] })
   })
 })

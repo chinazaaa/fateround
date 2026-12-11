@@ -270,6 +270,22 @@ begin
   perform pg_temp.assert_eq('6b2 published', (pg_temp.g('GUY')).status, 'finished');
 end $$;
 
+-- 6b3. A malformed spectator list (NULL element, repeated id, 2-d) cannot publish an already-finished repair either: it is shape-checked
+-- before the repair and reads no table. A valid list (even one naming a seat that is gone) leaves the repair independent of old player rows.
+do $$
+declare
+  v_v timestamptz := pg_temp.mk('GUY3', 46, false);
+begin
+  update public.uno_sessions set phase = 'finished' where game_id = 'GUY3';
+  perform pg_temp.assert_eq('6b3 null spectator', public.finish_uno_session('GUY3', v_v, '{}'::jsonb, '[]'::jsonb, null, array[null]::uuid[])->>'status', 'invalid');
+  perform pg_temp.assert_eq('6b3 repeated spectator', public.finish_uno_session('GUY3', v_v, '{}'::jsonb, '[]'::jsonb, null, array[pg_temp.pid(461), pg_temp.pid(461)])->>'status', 'invalid');
+  perform pg_temp.assert_eq('6b3 2-d spectators', public.finish_uno_session('GUY3', v_v, '{}'::jsonb, '[]'::jsonb, null, array[[pg_temp.pid(461)], [pg_temp.pid(462)]]::uuid[])->>'status', 'invalid');
+  perform pg_temp.assert_eq('6b3 not published', ((pg_temp.g('GUY3')).status, (pg_temp.g('GUY3')).finish_bookkeeping)::text, '(active,)');
+  -- a well-formed list naming a seat that no longer exists still repairs (membership is checked only where flags are written)
+  perform pg_temp.assert_eq('6b3 valid list repairs', public.finish_uno_session('GUY3', v_v, '{}'::jsonb, '[]'::jsonb, null, array[pg_temp.pid(999)])->>'status', 'already_finished');
+  perform pg_temp.assert_eq('6b3 published', (pg_temp.g('GUY3')).status, 'finished');
+end $$;
+
 -- 6c. Payload identity hardening: a JSON null / non-string / duplicated / foreign player id is invalid and writes nothing.
 do $$
 declare
