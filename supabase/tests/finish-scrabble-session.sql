@@ -555,6 +555,11 @@ begin
   perform pg_temp.assert_eq('13 a string isBlank', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":"false"}')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 a missing isBlank', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A"}')), '[]')->>'reason', 'json_shape');
   perform pg_temp.assert_eq('13 finish: a string isBlank', public.finish_scrabble_session('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":"false"}')), '[]')->>'reason', 'json_shape');
+  -- an occupied square names the letter a blank stands for: '?' (the unassigned blank of a rack / the bag) is not a board letter
+  perform pg_temp.assert_eq('13 a board cell holding the unassigned blank', public.apply_scrabble_move('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"?","isBlank":true}')), '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 finish: a board cell holding the unassigned blank', public.finish_scrabble_session('GJ1', v_v, jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"?","isBlank":true}')), '[]')->>'reason', 'json_shape');
+  perform pg_temp.assert_eq('13 an assigned blank on the board is a valid shape', public.scrabble_patch_shapes_ok(jsonb_build_object('board', jsonb_set(pg_temp.grid(), '{0,0}', '{"letter":"A","isBlank":true}'))), true);
+  perform pg_temp.assert_eq('13 the unassigned blank stays valid in a bag', public.scrabble_patch_shapes_ok('{"bag":["?","A"]}'), true);
   perform pg_temp.assert_eq('13 last_move as a number', pg_temp.move('GJ1', v_v, '{"last_move":5}', '[]'), 'invalid');
   -- last_move is validated against ScrabbleLastMove (the board reads last_move.tiles): an object missing a field or with a mistyped one
   -- is rejected; omitted and an explicit null stay valid.

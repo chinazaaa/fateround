@@ -165,14 +165,15 @@ as $fn$
             where case when jsonb_typeof(r) = 'array' then jsonb_array_length(r) <> 15 else true end)
           -- a cell is empty (null) or a tile object with ONE visible letter (the next word read upper-cases it; an occupied square
           -- with an empty or multi-character letter contributes no / the wrong letter to a word) and a BOOLEAN isBlank (a string
-          -- "false" is truthy to the client and would draw a normal tile as a blank)
+          -- "false" is truthy to the client and would draw a normal tile as a blank). A blank on the board names the letter it stands
+          -- for: '?' is the UNASSIGNED blank of a rack / the bag, and an occupied square holding it would read as '?' in later words
           and not exists (
             select 1
             from jsonb_array_elements(p_payload->'board') r,
               lateral jsonb_array_elements(case when jsonb_typeof(r) = 'array' then r else '[]'::jsonb end) cell
             where jsonb_typeof(cell) is distinct from 'null'
               and (jsonb_typeof(cell) is distinct from 'object' or jsonb_typeof(cell->'letter') is distinct from 'string'
-                   or not public.scrabble_is_tile(cell->>'letter')
+                   or not public.scrabble_is_tile(cell->>'letter') or cell->>'letter' = '?'
                    or jsonb_typeof(cell->'isBlank') is distinct from 'boolean'))
         else false end)
     -- omitted and an explicit null are valid; an object must carry every field the clients read

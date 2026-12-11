@@ -39,6 +39,9 @@ export function roundPayload(round?: FinishRound): Record<string, unknown> | nul
   }
 }
 
+/** How long a committed finish waits for its post-finish bookkeeping before answering anyway. */
+export const FINISH_RECOVERY_WAIT_MS = 8000
+
 type FinishRpcOutcome = { status?: string; games_flipped?: boolean; reason?: string }
 
 /**
@@ -80,10 +83,25 @@ export async function callFinishRpc(
     }
   }
   if (outcome.games_flipped) {
-    const bookkeeping = await recoverFinishBookkeeping(supabase, gameId)
+    // The round is already committed: its response must not wait on a stalled bookkeeping claim (the admin client sets no request
+    // timeout). Past the bound the host answers success and the run is left to the marker's lease and the sweep.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const bookkeeping = await Promise.race([
+      recoverFinishBookkeeping(supabase, gameId),
+      new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), FINISH_RECOVERY_WAIT_MS)
+      }),
+    ])
+      .catch((e: unknown) => ({ state: 'error' as const, error: e instanceof Error ? e.message : String(e) }))
+      .finally(() => clearTimeout(timer))
     // internalErrorMessage LOGS (console.error) and returns the generic line; the finish itself stays a success and the retained
     // marker is retried by the sweep, so the log is the only trace of a failed attempt: name the game in it.
-    if (bookkeeping.error)
+    if (bookkeeping === 'timeout')
+      internalErrorMessage(
+        context,
+        `finish bookkeeping for game ${gameId} still running after ${FINISH_RECOVERY_WAIT_MS}ms`
+      )
+    else if (bookkeeping.error)
       internalErrorMessage(context, `finish bookkeeping for game ${gameId} failed: ${bookkeeping.error}`)
   }
   return { won: true }

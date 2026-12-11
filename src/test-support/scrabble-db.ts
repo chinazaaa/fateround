@@ -60,10 +60,12 @@ const REQUIRED_SESSION_COLUMNS = ['turn_order', 'current_turn_index', 'board', '
 const nullsRequiredColumn = (patch: Row) => REQUIRED_SESSION_COLUMNS.some((k) => k in patch && patch[k] === null)
 
 // a winner is a seat of the locked rotation (mirrors the RPC's winner check; null, a tie, stays valid)
-const winnerOutsideRotation = (session: Row, patch: Row) =>
+// and a player of this game (mirrors both checks)
+const winnerOutsideRotation = (session: Row, patch: Row, players: Row[]) =>
   'winner_player_id' in patch &&
   patch.winner_player_id !== null &&
-  !hasId((session.turn_order as unknown[] | undefined) ?? [], patch.winner_player_id)
+  (!hasId((session.turn_order as unknown[] | undefined) ?? [], patch.winner_player_id) ||
+    !players.some((p) => sameId(p.id, patch.winner_player_id)))
 
 const ROUND_KEYS = ['session_started_at', 'sessions_played', 'game_duration_seconds']
 // mirrors the function's p_round validation (the snake_case keys only; sessions_played / game_duration_seconds null or an int4,
@@ -132,7 +134,9 @@ function shapeProblem(patch: Row): boolean {
         if (cell === null) continue
         const c = cell as Row
         // an occupied square carries ONE visible letter (an empty or multi-character letter adds no / the wrong letter to a word)
-        if (typeof cell !== 'object' || !isTile(c.letter) || typeof c.isBlank !== 'boolean') return true
+        // ('?' is the unassigned blank of a rack / the bag: a board square names the letter it stands for)
+        if (typeof cell !== 'object' || !isTile(c.letter) || c.letter === '?' || typeof c.isBlank !== 'boolean')
+          return true
       }
     }
   }
@@ -187,10 +191,13 @@ export function makeScrabbleDb(init: {
     rpcResult?: Row
   } = {}
 
-  // the trigger ALWAYS advances the version: a token equal to the stored one (a seeded `v1`) is skipped
-  const bump = () => {
+  // the trigger ALWAYS advances the version from the version the row held BEFORE the update (greatest(now, OLD + 1us)), whatever
+  // timestamp the write supplied: the new token is never the old one, and stays above a seeded `vN`
+  const bump = (before: unknown) => {
+    const seeded = /^v(\d+)$/.exec(String(before))
+    if (seeded) version = Math.max(version, Number(seeded[1]))
     do version += 1
-    while (`v${version}` === session.updated_at)
+    while (`v${version}` === before)
     return `v${version}`
   }
 
@@ -218,24 +225,20 @@ export function makeScrabbleDb(init: {
     return 'stats' in w && !(w.stats && typeof w.stats === 'object' && !Array.isArray(w.stats))
   }
 
-  // shape only (well-formed, no player twice); `validWrites` adds the target lookup against the current rows
-  function wellFormedWrites(writes: unknown): Row[] | null {
-    if (!Array.isArray(writes)) return null
-    const seen = new Set<unknown>()
+  // mirrors the function's checks on the list: every write well-formed first (`state_write`), then no seat named twice by uuid VALUE
+  // (`state_write_duplicate`); `withSeats` adds the target lookup against the current rows, which the move answers BEFORE the duplicate
+  // check (the finish looks the targets up later, after the version guard)
+  function writesProblem(writes: unknown, withSeats: boolean): 'state_write' | 'state_write_duplicate' | null {
+    if (!Array.isArray(writes)) return 'state_write'
     for (const w of writes as Row[]) {
-      if (!w || typeof w !== 'object' || typeof w.player_id !== 'string') return null
+      if (!w || typeof w !== 'object' || typeof w.player_id !== 'string') return 'state_write'
       // PostgreSQL rejects an id that is not a uuid before anything else is compared (fixture seats use short ids and are exempt)
-      if (!UUID_RE.test(w.player_id) && !seatIds.has(w.player_id)) return null
-      if (seen.has(canon(w.player_id))) return null
-      seen.add(canon(w.player_id))
-      if (stateWriteMalformed(w)) return null
+      if (!UUID_RE.test(w.player_id) && !seatIds.has(w.player_id)) return 'state_write'
+      if (stateWriteMalformed(w)) return 'state_write'
+      if (withSeats && !states.some((s) => sameId(s.player_id, w.player_id))) return 'state_write'
     }
-    return writes as Row[]
-  }
-
-  function validWrites(writes: unknown): Row[] | null {
-    const w = wellFormedWrites(writes)
-    return w && w.every((x) => states.some((s) => sameId(s.player_id, x.player_id))) ? w : null
+    const ids = (writes as Row[]).map((w) => canon(w.player_id))
+    return new Set(ids).size === ids.length ? null : 'state_write_duplicate'
   }
 
   const rotation = () => ((session.turn_order as string[] | undefined) ?? []) as unknown[]
@@ -270,7 +273,7 @@ export function makeScrabbleDb(init: {
     if (nullsRequiredColumn(patch as Row)) return 'null_required_column'
     if (shapeProblem(patch as Row)) return 'json_shape'
     if (scalarProblem(patch as Row)) return 'patch_value'
-    if (checkWinner && winnerOutsideRotation(session, patch as Row)) return 'winner'
+    if (checkWinner && winnerOutsideRotation(session, patch as Row, players)) return 'winner'
     return null
   }
 
@@ -308,8 +311,10 @@ export function makeScrabbleDb(init: {
       const problem = patchProblem(args.p_session_patch)
       if (problem) return ok({ status: 'invalid', reason: problem })
       const patch = normalizeScalars(args.p_session_patch as Row)
-      const writes = validWrites(args.p_state_writes)
-      if (!writes || writesOutsideRotation(writes)) return ok({ status: 'invalid', reason: 'state_write' })
+      const writeProblem = writesProblem(args.p_state_writes, true)
+      if (writeProblem) return ok({ status: 'invalid', reason: writeProblem })
+      const writes = args.p_state_writes as Row[]
+      if (writesOutsideRotation(writes)) return ok({ status: 'invalid', reason: 'state_write' })
       const prevIndex = session.current_turn_index
       const next = { ...session, ...patch }
       const order = next.turn_order as string[]
@@ -326,7 +331,7 @@ export function makeScrabbleDb(init: {
           session.clock_mode !== 'chess' && timer > 0 ? new Date(Date.now() + timer * 1000).toISOString() : null
         session.turn_started_at = session.clock_mode === 'chess' ? new Date().toISOString() : null
       }
-      session.updated_at = bump()
+      session.updated_at = bump(session.updated_at)
       return ok({ status: 'applied' })
     }
     if (name === 'finish_scrabble_session') {
@@ -343,17 +348,17 @@ export function makeScrabbleDb(init: {
           return ok({ status: 'lost', reason: 'round', games_flipped: false })
       }
       // a finished round is never re-tallied or published again; a stale version lost its claim (both checked before the payload)
-      const malformed =
-        patchProblem(args.p_session_patch, false) ?? (wellFormedWrites(args.p_state_writes) ? null : 'state_write')
+      const malformed = patchProblem(args.p_session_patch, false) ?? writesProblem(args.p_state_writes, false)
       if (malformed) return ok({ status: 'invalid', reason: malformed, games_flipped: false })
       if (session.phase === 'finished' || session.updated_at !== args.p_expected_updated_at)
         return ok({ status: 'lost', games_flipped: false })
       // every write must name a player with a state row (SQL checks this right after the version guard, before the winner, the waiting and the game-status checks)
-      const writes = validWrites(args.p_state_writes)
-      if (!writes) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
+      if (writesProblem(args.p_state_writes, true))
+        return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
+      const writes = args.p_state_writes as Row[]
       // the winner is judged against the LOCKED rotation only once the call is known to be current (a seat that left and published
       // the finish makes this call `lost`, not `invalid`)
-      if (winnerOutsideRotation(session, args.p_session_patch as Row))
+      if (winnerOutsideRotation(session, args.p_session_patch as Row, players))
         return ok({ status: 'invalid', reason: 'winner', games_flipped: false })
       if (game.status === 'waiting') return ok({ status: 'invalid', reason: 'game_waiting', games_flipped: false })
       const patch = normalizeScalars((args.p_session_patch ?? {}) as Row)
@@ -361,13 +366,12 @@ export function makeScrabbleDb(init: {
         return ok({ status: 'lost', reason: 'game_ended', games_flipped: false })
       const problem = patchProblem(args.p_session_patch)
       if (problem) return ok({ status: 'invalid', reason: problem, games_flipped: false })
-      if (!writes || writesOutsideRotation(writes))
-        return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
+      if (writesOutsideRotation(writes)) return ok({ status: 'invalid', reason: 'state_write', games_flipped: false })
       if ('turn_order' in patch && JSON.stringify(patch.turn_order) !== JSON.stringify(session.turn_order))
         return ok({ status: 'invalid', reason: 'turn_order', games_flipped: false })
       if (!tilesConserved(patch, writes)) return ok({ status: 'invalid', reason: 'tiles', games_flipped: false })
       Object.assign(session, patch, { phase: 'finished', turn_deadline_at: null, turn_started_at: null })
-      session.updated_at = bump()
+      session.updated_at = bump(session.updated_at)
       applyStateWrites(writes)
       deleteDepartedSeats()
       const flipped = game.status === 'active'
@@ -434,9 +438,10 @@ export function makeScrabbleDb(init: {
       if (op === 'update' && table === 'scrabble_sessions') {
         // every filter (the game id, the `updated_at` version of a compare-and-set) must match the row, else nothing is written
         if (Object.entries(filters).some(([col, val]) => session[col] !== val)) return { data: [], error: null }
+        const before = session.updated_at
         Object.assign(session, payload as Row)
-        // the database trigger advances the version on EVERY write, even when the write supplies the stored timestamp
-        session.updated_at = bump()
+        // the database trigger advances the version on EVERY write from the version the row held, whatever timestamp the write supplied
+        session.updated_at = bump(before)
         return { data: [{ id: session.id }], error: null }
       }
       return { data: [], error: null }
@@ -449,6 +454,7 @@ export function makeScrabbleDb(init: {
     supabase: { from: (t: string) => builder(t), rpc: async (n: string, a: Row) => rpc(n, a) } as any,
     session,
     states,
+    players,
     game,
     rpcCalls,
     directWrites,

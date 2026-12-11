@@ -45,17 +45,12 @@ export type AdminEndGameOptions = {
    * Defaults to false, preserving every existing caller's behaviour.
    */
   onlyIfActive?: boolean
-  /**
-   * With `onlyIfActive`, also bind the flip to the round the caller read (the plain-update path only): a round that finished and
-   * was replayed under the same game id since the read is not ended. `null` matches only a game whose session_started_at is null.
-   */
-  onlySessionStartedAt?: string | null
 }
 
 export async function adminEndGame(
   supabase: SupabaseClient,
   game: AdminGameToEnd,
-  { onlyIfActive = false, onlySessionStartedAt }: AdminEndGameOptions = {}
+  { onlyIfActive = false }: AdminEndGameOptions = {}
 ): Promise<FinishGameResult> {
   if (game.status !== 'active' && game.status !== 'waiting') {
     return { error: 'Only waiting or active games can be ended', won: false }
@@ -63,22 +58,6 @@ export async function adminEndGame(
 
   const gameId = game.id
   const now = new Date().toISOString()
-
-  // A caller that bound the flip to the round it read must not touch THAT round's neighbours either: the rounds update below
-  // is not covered by the games-row guard, so a request that resumed after a replay started a new session would finish the new
-  // round's active question first and only then lose the flip. Re-read the round and stop before writing anything when it moved.
-  // (The check and the update are separate statements, so a replay landing between them is an accepted limit: it needs a
-  // Play Again plus a new round inside that gap, and the flip guard below still leaves the new game row untouched.)
-  if (onlyIfActive && onlySessionStartedAt !== undefined) {
-    const { data: current, error: currentError } = await supabase
-      .from('games')
-      .select('status, session_started_at')
-      .eq('id', gameId)
-      .maybeSingle()
-    if (currentError) return { error: internalErrorMessage('admin-end-game', currentError), won: false }
-    if (!current || current.status !== 'active' || (current.session_started_at ?? null) !== onlySessionStartedAt)
-      return { error: null, won: false }
-  }
 
   const { error: roundError } = await supabase
     .from('rounds')
@@ -116,7 +95,6 @@ export async function adminEndGame(
   // durable and recoverable (see markGameFinished's `trackBookkeeping`) on this path too.
   const { error, won } = await markGameFinished(supabase, gameId, now, {
     onlyIfActive,
-    ...(onlyIfActive && onlySessionStartedAt !== undefined ? { onlySessionStartedAt } : {}),
     trackBookkeeping: isWordRushGame(gameType),
   })
   if (error) return { error: internalErrorMessage('admin-end-game', error), won: false }

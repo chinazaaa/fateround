@@ -764,6 +764,28 @@ describe('the fixture mirrors the database on version and rotation', () => {
     expect(stale.data).toMatchObject({ status: 'lost' })
   })
 
+  it('a direct write that supplies a DIFFERENT timestamp advances from the stored token, above a seeded vN', async () => {
+    const db = setup({ session: { updated_at: 'v1' } })
+    await db.supabase.from('scrabble_sessions').update({ updated_at: 'other', status_message: 'x' }).eq('game_id', 'G')
+    const after = db.session.updated_at
+    expect(after).not.toBe('v1')
+    expect(after).not.toBe('other')
+    const move = (version: unknown) =>
+      db.supabase.rpc('apply_scrabble_move', {
+        p_game_id: 'G',
+        p_expected_updated_at: version,
+        p_session_patch: {},
+        p_state_writes: [],
+        p_start_turn_clock: false,
+      })
+    expect((await move('v1')).data).toEqual({ status: 'lost' })
+    // a seeded v7 stays below every token the fixture generates afterwards
+    const seeded = setup({ session: { updated_at: 'v7' } })
+    await seeded.supabase.from('scrabble_sessions').update({ status_message: 'x' }).eq('game_id', 'G')
+    expect(seeded.session.updated_at).toBe('v8')
+    expect((await move(after)).data).toEqual({ status: 'applied' })
+  })
+
   it('a finish rejects a changed rotation and a changed clock mode and accepts the stored rotation', async () => {
     const db = setup()
     const call = (patch: Row) =>
@@ -859,7 +881,34 @@ describe('the in-memory database answers like the real functions', () => {
           { player_id: ua.toUpperCase(), score: 4 },
         ])
       ).data
-    ).toMatchObject({ status: 'invalid', reason: 'state_write' })
+    ).toMatchObject({ status: 'invalid', reason: 'state_write_duplicate' })
+    // the move answers the same reason, after it has looked the targets up (a duplicate of a MISSING seat is a missing target)
+    const dupMove = seated()
+    const moveWith = (db: ReturnType<typeof seated>, writes: Row[]) =>
+      db.supabase.rpc('apply_scrabble_move', {
+        p_game_id: 'G',
+        p_expected_updated_at: db.session.updated_at,
+        p_session_patch: {},
+        p_state_writes: writes,
+        p_start_turn_clock: false,
+      })
+    expect(
+      (
+        await moveWith(dupMove, [
+          { player_id: ua, score: 3 },
+          { player_id: ua.toUpperCase(), score: 4 },
+        ])
+      ).data
+    ).toEqual({ status: 'invalid', reason: 'state_write_duplicate' })
+    const ghost = '0ccccccc-0000-4000-8000-00000000000c'
+    expect(
+      (
+        await moveWith(seated(), [
+          { player_id: ghost, score: 3 },
+          { player_id: ghost, score: 4 },
+        ])
+      ).data
+    ).toEqual({ status: 'invalid', reason: 'state_write' })
   })
 
   it('answers a player-state read for another game with no rows, and the matching read with the racks', async () => {
@@ -1024,6 +1073,35 @@ describe('the in-memory database answers like the real functions', () => {
       expect((await move(db, { winner_player_id: 'C' })).data).toMatchObject({ status: 'invalid', reason: 'winner' })
       expect((await finishCall(db, [], { winner_player_id: null, is_tie: true })).data).toMatchObject({
         status: 'finished',
+      })
+    })
+
+    it('a winner must also be a player of the game: a rotation seat without a players row is invalid/winner', async () => {
+      const db = setup()
+      db.players.splice(0, db.players.length, ...db.players.filter((p) => p.id !== 'B'))
+      expect((await finishCall(db, [], { winner_player_id: 'B' })).data).toMatchObject({
+        status: 'invalid',
+        reason: 'winner',
+      })
+      expect((await move(db, { winner_player_id: 'B' })).data).toMatchObject({ status: 'invalid', reason: 'winner' })
+      expect(db.game.status).toBe('active')
+      expect((await finishCall(db, [], { winner_player_id: 'A' })).data).toMatchObject({ status: 'finished' })
+    })
+
+    it("an occupied board square names its letter: '?' (the unassigned blank) is a malformed board, assigned letters are valid", async () => {
+      const db = setup()
+      const boardWith = (letter: string) => {
+        const board = (db.session.board as unknown[][]).map((r) => [...r])
+        board[7][7] = { letter, isBlank: true }
+        return board
+      }
+      expect((await finishCall(db, [], { board: boardWith('?') })).data).toMatchObject({
+        status: 'invalid',
+        reason: 'json_shape',
+      })
+      expect((await move(db, { board: boardWith('?') })).data).toMatchObject({
+        status: 'invalid',
+        reason: 'json_shape',
       })
     })
 
