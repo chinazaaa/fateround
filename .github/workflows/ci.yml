@@ -1457,6 +1457,15 @@ jobs:
           DB="postgresql://postgres:postgres@127.0.0.1:54322/postgres" \
             supabase/tests/settle-host-leave-locks.sh
 
+      # The start claim: the locked games row decides (waiting only, one holder, expiry, server-only), and in
+      # several sessions a claim waits on a concurrent finish and then loses; a stampede has one winner.
+      - name: Game start claim
+        run: |
+          psql "postgresql://postgres:postgres@127.0.0.1:54322/postgres" -v ON_ERROR_STOP=1 \
+            -f supabase/tests/games-start-claim.sql
+          DB="postgresql://postgres:postgres@127.0.0.1:54322/postgres" \
+            supabase/tests/games-start-claim-lock.sh
+
   security:
     name: Security Scan
     runs-on: ubuntu-latest
