@@ -7,9 +7,9 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "node init && next dev",
-    "build": "node init && next build --webpack",
-    "start": "node init && next start",
+    "dev": "next dev",
+    "build": "next build --webpack",
+    "start": "next start",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write 'src/**/*.{ts,tsx}'",
