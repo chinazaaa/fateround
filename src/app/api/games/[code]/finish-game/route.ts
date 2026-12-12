@@ -58,7 +58,9 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     return NextResponse.json({ error: internalErrorMessage('games/code/finish-game', roundError) }, { status: 500 })
 
   if (isAnonymousMessagesGame(gameType)) {
-    const { error, cleanupError } = await finishAnonymousRoomSession(admin, gameId)
+    // A host ending the room is an aborted finish: stamp `host_ended` in the finishing UPDATE so the
+    // join guard (trigger + early 409) covers this branch too.
+    const { error, cleanupError } = await finishAnonymousRoomSession(admin, gameId, { resultReason: 'host_ended' })
     if (error) return NextResponse.json({ error }, { status: 500 })
     // The game IS finished; only the post-finish data wipe failed. Reporting that as a
     // 500 tells the host their finish failed and invites a retry that can only 400
@@ -157,24 +159,18 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
 
   // Word Rush's Play Again deletes the rows the post-finish bookkeeping reads, so the host's finish takes
   // the same durable lease as every other Word Rush finish (see markGameFinished's `trackBookkeeping`).
-  const { error, won } = await markGameFinished(admin, gameId, now, { trackBookkeeping: isWordRushGame(gameType) })
+  // A no-winner force-end carries `host_ended` in the finishing UPDATE itself (see below).
+  const { error } = await markGameFinished(admin, gameId, now, {
+    trackBookkeeping: isWordRushGame(gameType),
+    ...(winnerNames.length === 0 ? { resultReason: 'host_ended' } : {}),
+  })
   if (error) return NextResponse.json({ error: internalErrorMessage('games/code/finish-game', error) }, { status: 500 })
 
-  // Host force-ended without a natural winner → tag as an aborted finish so the
-  // trophy/coin pass skips "play N games" / streak / first-mode credit. A game
-  // the host ended AFTER a winner was decided keeps result_reason NULL (natural
-  // finish) so those credits still apply. See ABORT_REASONS in
-  // src/lib/trophies/award.ts. Best-effort.
-  // A tracked finish that lost the flip means another request already finished the game (e.g. a round
-  // finalizer, naturally): it is not ours to label as host-ended.
-  if (winnerNames.length === 0 && won) {
-    const { error: reasonError } = await admin
-      .from('games')
-      .update({ result_reason: 'host_ended' })
-      .eq('id', gameId)
-      .is('result_reason', null)
-    if (reasonError) console.error(`finish-game: result_reason update failed for ${gameId}`, reasonError)
-  }
+  // (A host force-end without a natural winner is tagged as an aborted finish, `result_reason = 'host_ended'`, by the finishing UPDATE
+  // itself, passed above: the trophy/coin pass skips "play N games" / streak / first-mode credit for it, and a join that reads the
+  // finished room never sees it without the reason. A game the host ended AFTER a winner was decided keeps result_reason NULL (natural
+  // finish) so those credits still apply. See ABORT_REASONS in src/lib/trophies/award.ts. A tracked finish that lost the flip is
+  // another request's finish and is not labelled.)
 
   try {
     await awardTournamentPlacements(admin, gameId)

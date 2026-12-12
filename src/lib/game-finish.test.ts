@@ -28,12 +28,24 @@ import { markGameFinished, recoverAllFinishBookkeeping, recoverFinishBookkeeping
 // Minimal Supabase stand-in: the games update builder is chainable and awaitable,
 // resolving to the rows the (optional) CAS `.select()` would return.
 function makeSupabase(rows: unknown[] | null, error: unknown = null) {
-  const calls = { eqs: [] as Array<[string, unknown]>, selected: false }
+  const calls = {
+    eqs: [] as Array<[string, unknown]>,
+    ins: [] as Array<[string, unknown]>,
+    selected: false,
+    patches: [] as unknown[],
+  }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const b: any = {}
-  b.update = () => b
+  b.update = (patch: unknown) => {
+    calls.patches.push(patch)
+    return b
+  }
   b.eq = (col: string, val: unknown) => {
     calls.eqs.push([col, val])
+    return b
+  }
+  b.in = (col: string, val: unknown) => {
+    calls.ins.push([col, val])
     return b
   }
   b.is = (col: string, val: unknown) => {
@@ -119,6 +131,23 @@ describe('markGameFinished', () => {
     expect(award).toHaveBeenCalledTimes(1)
     // No CAS was attempted, so every unguarded caller keeps reading a win.
     expect(res.won).toBe(true)
+  })
+})
+
+describe('markGameFinished — result reason', () => {
+  it('writes the reason in the same update that flips the status', async () => {
+    const { supabase, calls } = makeSupabase([{ id: 'GAME' }])
+    await markGameFinished(supabase, 'GAME', '2026-01-01T00:00:00.000Z', { resultReason: 'host_ended' })
+    expect(calls.patches).toEqual([expect.objectContaining({ status: 'finished', result_reason: 'host_ended' })])
+  })
+
+  it('is a compare-and-set on a live game, so it cannot replace the reason of a finish that already committed', async () => {
+    const lost = makeSupabase([])
+    const r = await markGameFinished(lost.supabase, 'GAME', '2026-01-01T00:00:00.000Z', { resultReason: 'host_ended' })
+    expect(lost.calls.ins).toEqual([['status', ['waiting', 'active']]])
+    expect(lost.calls.selected).toBe(true)
+    expect(r.won).toBe(false)
+    expect(award).not.toHaveBeenCalled()
   })
 })
 

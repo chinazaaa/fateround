@@ -1453,6 +1453,11 @@ jobs:
           DB="postgresql://postgres:postgres@127.0.0.1:54322/postgres" \
             supabase/tests/games-start-claim-lock.sh
 
+      - name: Seats are refused in a host-ended game
+        run: |
+          psql "postgresql://postgres:postgres@127.0.0.1:54322/postgres" -v ON_ERROR_STOP=1 \
+            -f supabase/tests/players-require-unfinished-game.sql
+
       # uno_sessions / scrabble_sessions updated_at is bumped strictly on every update.
       - name: Session version triggers
         run: |
