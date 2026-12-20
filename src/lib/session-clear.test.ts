@@ -10,7 +10,11 @@ vi.mock('@/lib/game-finish', () => ({ markGameFinished }))
 
 import { clearSessionTables } from './session-clear'
 import { clearBingoSessionData } from './bingo'
-import { clearAnonymousRoomSessionData, finishExpiredAnonymousSession } from './anonymous-messages'
+import {
+  clearAnonymousRoomSessionData,
+  finishAnonymousRoomSession,
+  finishExpiredAnonymousSession,
+} from './anonymous-messages'
 import { clearLudoSessionData } from './ludo'
 import { clearMonopolySessionData } from './monopoly'
 import { clearNpatSessionData } from './npat'
@@ -143,5 +147,26 @@ describe('finishExpiredAnonymousSession surfaces a failed post-finish wipe', () 
     expect(await finishExpiredAnonymousSession(m.supabase, EXPIRED)).toBe(false)
     // No cleanup line: the finish failed, so there was no completed finish to report on.
     expect(spy.mock.calls.filter(([m]) => typeof m === 'string' && m.includes('not retried'))).toHaveLength(0)
+  })
+})
+
+describe('finishAnonymousRoomSession resultReason', () => {
+  afterEach(() => markGameFinished.mockClear())
+
+  it('threads resultReason into markGameFinished and keeps the wipe', async () => {
+    const m = makeMockSupabase()
+    const res = await finishAnonymousRoomSession(m.supabase, 'GAME', { resultReason: 'host_ended' })
+    expect(res.error).toBeNull()
+    expect(markGameFinished).toHaveBeenCalledWith(m.supabase, 'GAME', undefined, {
+      onlyIfActive: false,
+      resultReason: 'host_ended',
+    })
+    expect(m.deletedTables).toEqual(['anonymous_messages', 'anonymous_room_bans'])
+  })
+
+  it('omits resultReason by default', async () => {
+    const m = makeMockSupabase()
+    await finishAnonymousRoomSession(m.supabase, 'GAME', { onlyIfActive: true })
+    expect(markGameFinished).toHaveBeenCalledWith(m.supabase, 'GAME', undefined, { onlyIfActive: true })
   })
 })

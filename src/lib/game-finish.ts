@@ -282,6 +282,7 @@ export async function markGameFinished(
     roundGuard,
     onlySessionStartedAt,
     trackBookkeeping = false,
+    resultReason,
   }: {
     onlyIfActive?: boolean
     roundGuard?: RoundGuard
@@ -291,6 +292,9 @@ export async function markGameFinished(
     // still null.
     onlySessionStartedAt?: string | null
     trackBookkeeping?: boolean
+    // Written by the finishing UPDATE itself (plain-update path): a reason stamped afterwards leaves a window in which the
+    // finished room reads as an ordinary finish (the host-ended join refusal keys on it).
+    resultReason?: string
   } = {}
 ) {
   let result: { data?: unknown; error: { message: string } | null }
@@ -310,6 +314,7 @@ export async function markGameFinished(
       .update({
         status: 'finished',
         finished_at: finishedAt,
+        ...(resultReason ? { result_reason: resultReason } : {}),
         ...(trackBookkeeping ? { finish_bookkeeping: { finished_at: finishedAt, attempts: 0 } } : {}),
       })
       .eq('id', gameId)
@@ -322,10 +327,11 @@ export async function markGameFinished(
     }
     // A tracked flip is always a compare-and-set: an unguarded update would overwrite the marker (and
     // owner) of a finalizer that already finished the game and is mid-bookkeeping, and both would then
-    // run it. It still accepts a waiting game (the admin kill-switch may end one).
+    // run it. A finish carrying a reason is one too (it must not replace the reason of a finish that already committed).
+    // It still accepts a waiting game (the admin kill-switch may end one).
     result = guarded
       ? await guarded.select('id')
-      : trackBookkeeping
+      : trackBookkeeping || resultReason
         ? await update.in('status', ['waiting', 'active']).select('id')
         : await update
   }
@@ -333,7 +339,8 @@ export async function markGameFinished(
   // With the guard, only the request that actually flipped the row (non-empty data)
   // won the transition and should award points; losers get an empty set, no error.
   const won =
-    !(onlyIfActive || roundGuard || trackBookkeeping) || (Array.isArray(result.data) && result.data.length > 0)
+    !(onlyIfActive || roundGuard || trackBookkeeping || resultReason) ||
+    (Array.isArray(result.data) && result.data.length > 0)
 
   let bookkeeping: FinishBookkeepingState | undefined
   if (!result.error && won) {

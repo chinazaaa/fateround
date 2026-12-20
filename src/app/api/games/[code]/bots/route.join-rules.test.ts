@@ -100,6 +100,14 @@ describe('POST /api/games/[code]/bots — the trigger refuses the bot row', () =
     expect(rpcNames).toEqual(['Bot 2'])
   })
 
+  it('a room the host ended after the checks answers the same 409 as /api/players, with no name retry', async () => {
+    RPC_ERRORS = [{ code: 'P0001', message: 'game_finished: cannot seat a player in a game its host ended' }]
+    const res = await addBot()
+    expect(res.status).toBe(409)
+    await expect(res.json()).resolves.toEqual({ error: 'This session has ended' })
+    expect(rpcNames).toHaveLength(1)
+  })
+
   it('any other RPC failure is still a 500', async () => {
     RPC_ERRORS = [{ code: '57014', message: 'canceling statement' }]
     const res = await addBot()

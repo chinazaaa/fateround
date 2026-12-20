@@ -55,13 +55,13 @@ describe('POST /api/games/[code]/finish-game — Word Rush bookkeeping', () => {
   it('finishes a Word Rush game with the durable bookkeeping tracked', async () => {
     const res = await post()
     expect(res.status).toBe(200)
-    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: true })
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: true, resultReason: 'host_ended' })
   })
 
   it('does not track the bookkeeping of any other game type', async () => {
     game = gameRow({ status: 'active', game_type: 'trivia' })
     await post()
-    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: false })
+    expect(markGameFinished.mock.calls[0][3]).toEqual({ trackBookkeeping: false, resultReason: 'host_ended' })
   })
 
   it('does not stamp host_ended over a game another request already finished (lost flip)', async () => {
@@ -71,8 +71,9 @@ describe('POST /api/games/[code]/finish-game — Word Rush bookkeeping', () => {
     expect(resultReasonUpdates).toEqual([])
   })
 
-  it("stamps host_ended when the host's own finish won and there was no winner", async () => {
+  it('commits host_ended in the finishing update itself (no later write a join could read between)', async () => {
     await post()
-    expect(resultReasonUpdates).toEqual([{ result_reason: 'host_ended' }])
+    expect(markGameFinished.mock.calls[0][3]).toMatchObject({ resultReason: 'host_ended' })
+    expect(resultReasonUpdates).toEqual([])
   })
 })

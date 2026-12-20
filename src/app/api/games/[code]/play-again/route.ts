@@ -293,6 +293,9 @@ async function handlePost(req: NextRequest, { params }: { params: Promise<{ code
     current_round_number: 0,
     session_started_at: null,
     finished_at: null,
+    // A host_ended finish stamps result_reason; the reopened room must not stay "aborted" for
+    // the join refusal and trophy credit once it later finishes naturally.
+    result_reason: null,
     anonymous_messages_trimmed_at: null,
     // "Play again · same settings" reopens the lobby with the ready-up ring; a plain
     // "Return to lobby" reset (sameSettings falsy) lands in the standard lobby.

@@ -179,6 +179,23 @@ describe('POST /api/players — a join the database trigger refuses', () => {
     await expect(res.json()).resolves.toEqual({ error: 'Something went wrong. Please try again.' })
   })
 
+  const CLOSED = { code: 'P0001', message: 'game_finished: cannot seat a player in a game its host ended' }
+
+  it('a room the host ended after the route read it is the same 409 as the pre-check', async () => {
+    game('uno')
+    INSERT_RESULTS = [{ data: null, error: CLOSED }]
+    const res = await join()
+    expect(res.status).toBe(409)
+    await expect(res.json()).resolves.toEqual({ error: 'This session has ended' })
+  })
+
+  it('a room already read as host-ended is refused 409 before any insert', async () => {
+    game('uno', { status: 'finished', result_reason: 'host_ended' })
+    const res = await join()
+    expect(res.status).toBe(409)
+    expect(inserts).toHaveLength(0)
+  })
+
   it('anonymous room: full lobby is the room-full 400', async () => {
     game('anonymous_messages')
     INSERT_RESULTS = [{ data: null, error: FULL }]

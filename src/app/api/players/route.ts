@@ -102,6 +102,7 @@ import { linkPlayerToRoomMember, resolveRoomMemberForGame } from '@/lib/room-poi
 import { getSupabaseAdmin } from '@/lib/supabase-admin'
 import { parseJsonBody } from '@/lib/parse-body'
 import { playerJoinRejection } from '@/lib/player-join-errors'
+import { playerInsertFailure } from '@/lib/player-insert-failure'
 
 const supabase = getSupabaseAnon()
 
@@ -252,6 +253,10 @@ const ROOM_JOIN_MESSAGES: JoinMessages = {
 // between this refusal and the viewer retry (host turns viewers off, the game starts or finishes), so it can
 // never be promised: a race loser always gets the plain full error, with no `full: true` watch flag.
 function joinInsertFailure(error: unknown, context: string, messages: JoinMessages) {
+  // The BEFORE INSERT trigger also refuses a seat in a game its host just ended: the same answer as the closed-session check.
+  if ((error as { message?: string } | null)?.message?.startsWith('game_finished')) {
+    return playerInsertFailure(error as { message?: string })
+  }
   const rejection = playerJoinRejection(error)
   if (rejection === 'name_taken') return NextResponse.json({ error: messages.nameTaken }, { status: 400 })
   if (rejection === 'lobby_full') return NextResponse.json({ error: messages.full }, { status: 400 })
@@ -483,6 +488,12 @@ export async function POST(req: NextRequest) {
         )
       }
     }
+  }
+
+  // A room its host ended takes no new seat, whichever game it is: the BEFORE INSERT trigger refuses the same join with the same
+  // answer. Reconnects (above) are unaffected, and games that finished for any other reason keep taking late joiners.
+  if (gameRow.status === 'finished' && (gameRow as { result_reason?: string | null }).result_reason === 'host_ended') {
+    return NextResponse.json({ error: 'This session has ended' }, { status: 409 })
   }
 
   const rowGameType = parseGameType(gameRow.game_type)

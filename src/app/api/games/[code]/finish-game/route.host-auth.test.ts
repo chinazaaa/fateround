@@ -40,9 +40,12 @@ vi.mock('@/lib/supabase-anon', () => ({ getSupabaseAnon: () => supabase }))
 // The success path uses an anonymous-room game so the handler returns right after the
 // finish call — far enough to prove authorization passed without exercising snapshots,
 // trophies or tournament scoring.
+const finishAnonymousRoomSession = vi.hoisted(() =>
+  vi.fn(async (..._args: unknown[]) => ({ error: null, cleanupError: null }))
+)
 vi.mock('@/lib/anonymous-messages', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/anonymous-messages')>()),
-  finishAnonymousRoomSession: async () => ({ error: null, cleanupError: null }),
+  finishAnonymousRoomSession,
 }))
 vi.mock('@/lib/push', () => ({ notifyGameEvent: async () => {} }))
 
@@ -58,6 +61,7 @@ beforeAll(async () => {
 beforeEach(() => {
   game = gameRow({ status: 'active', game_type: 'anonymous_messages' })
   deferred.length = 0
+  finishAnonymousRoomSession.mockClear()
 })
 
 const post = (body: unknown) => POST(jsonRequest(`/api/games/${GAME_CODE}/finish-game`, body), codeParams())
@@ -112,5 +116,13 @@ describe('POST /api/games/[code]/finish-game — host authorization', () => {
     const res = await post({ hostToken: HOST_TOKEN })
     expect(res.status).toBe(200)
     await expect(res.json()).resolves.toEqual({ success: true })
+  })
+
+  it("stamps result_reason 'host_ended' when the host ends an anonymous room", async () => {
+    const res = await post({ hostToken: HOST_TOKEN })
+    expect(res.status).toBe(200)
+    expect(finishAnonymousRoomSession).toHaveBeenCalledWith(supabase, GAME_CODE.toUpperCase(), {
+      resultReason: 'host_ended',
+    })
   })
 })
