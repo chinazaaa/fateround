@@ -40,30 +40,70 @@ const ALL_STATUSES = ['pending', 'approved', 'rejected']
 const STATUSES = ['pending', 'approved', 'rejected'] as const
 type Status = (typeof STATUSES)[number]
 
+const REQUEST_TIMEOUT_MS = 20_000
+
+/** fetch that always settles: a hung, failed or non-2xx request throws a readable message. */
+async function requestJson(url: string, init?: RequestInit): Promise<Record<string, unknown>> {
+  let res: Response
+  try {
+    res = await fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
+  } catch (e) {
+    throw new Error((e as Error).name === 'TimeoutError' ? 'the server took too long to answer' : 'network error', {
+      cause: e,
+    })
+  }
+  const body = await res.json().catch(() => null)
+  if (!res.ok || !body) throw new Error(body?.error ?? `server error (${res.status})`)
+  return body
+}
+
 export default function AdminLibraryPage() {
   const [tab, setTab] = useState<Status>('pending')
   const [packs, setPacks] = useState<QuestionPack[]>([])
   const [loading, setLoading] = useState(true)
-
-  const load = (status: Status) => {
-    setLoading(true)
-    fetch(`/api/admin/library?status=${status}`)
-      .then((r) => r.json())
-      .then((d) => setPacks(d.packs ?? []))
-      .finally(() => setLoading(false))
-  }
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
-    load(tab)
-  }, [tab])
+    // Ignore the answer for a tab the admin has already left.
+    let stale = false
+    requestJson(`/api/admin/library?status=${tab}`)
+      .then((d) => {
+        if (!stale) setPacks((d.packs as QuestionPack[]) ?? [])
+      })
+      .catch((e: Error) => {
+        if (stale) return
+        setPacks([])
+        setLoadError(e.message)
+      })
+      .finally(() => {
+        if (!stale) setLoading(false)
+      })
+    return () => {
+      stale = true
+    }
+  }, [tab, reloadKey])
+
+  const resetForLoad = () => {
+    setLoading(true)
+    setLoadError(null)
+    setActionError(null)
+  }
 
   const handleAction = async (id: string, act: 'approve' | 'reject') => {
-    setPacks((prev) => prev.filter((p) => p.id !== id))
-    await fetch(`/api/admin/library/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: act }),
-    })
+    setActionError(null)
+    try {
+      await requestJson(`/api/admin/library/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: act }),
+      })
+      // Only drop the card once the server has confirmed the change.
+      setPacks((prev) => prev.filter((p) => p.id !== id))
+    } catch (e) {
+      setActionError(`Couldn't ${act} that pack: ${(e as Error).message}`)
+    }
   }
 
   const handleSave = (updated: QuestionPack) => {
@@ -79,11 +119,25 @@ export default function AdminLibraryPage() {
 
       <div className="flex gap-2">
         {STATUSES.map((s) => (
-          <Chip key={s} active={tab === s} onClick={() => setTab(s)}>
+          <Chip
+            key={s}
+            active={tab === s}
+            onClick={() => {
+              if (s === tab) return
+              resetForLoad()
+              setTab(s)
+            }}
+          >
             <span className="capitalize">{s}</span>
           </Chip>
         ))}
       </div>
+
+      {actionError && (
+        <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+          {actionError}
+        </p>
+      )}
 
       {loading ? (
         <div className="space-y-4">
@@ -94,6 +148,21 @@ export default function AdminLibraryPage() {
               <div className="h-3 bg-[var(--border)] rounded-full w-2/3" />
             </div>
           ))}
+        </div>
+      ) : loadError ? (
+        <div role="alert" className="glass-card p-8 text-center space-y-3">
+          <p className="text-muted text-sm">
+            Couldn&apos;t load {tab} packs: {loadError}
+          </p>
+          <Chip
+            active
+            onClick={() => {
+              resetForLoad()
+              setReloadKey((k) => k + 1)
+            }}
+          >
+            Try again
+          </Chip>
         </div>
       ) : packs.length === 0 ? (
         <div className="glass-card p-8 text-center">
